@@ -1,0 +1,161 @@
+"""Proje CI'ının fabrikaya ait kısmı: factory.yaml'daki komutları çalıştırır.
+
+  python -m checks.ci_runner ci      --work-item <id> --commit <sha>   # unit test'ler + preview + acceptance
+  python -m checks.ci_runner deploy  --env test --commit <sha>          # build → deploy → seed → health → url
+
+Fabrika projenin altyapısını bilmez: test komutları ve deploy adapter'ı factory.yaml'dan gelir.
+Çıktı: reports/ci-summary.json. Test raporları factory.yaml'daki yollara yazılır; tests-red ilk koşunun
+raporunu okur.
+
+Flakiness kuralı (F1): başarısız olan acceptance koşusu aynı commit'te bir kez daha çalıştırılır;
+sonuç değişirse test flaky'dir ve CI başarısız sayılır.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import yaml
+
+
+def sh(command: str, env: dict | None = None, timeout: int = 1200) -> int:
+    print(f"$ {command}", flush=True)
+    argv = shlex.split(command)
+    if argv and argv[0] in ("python", "python3"):
+        argv[0] = sys.executable  # çalıştırıcının kendi yorumlayıcısı (Windows'ta venv için de gerekli)
+    child = {**os.environ, **(env or {})}
+    child.pop("PYTHONPATH", None)  # fabrika kodu projenin testlerine sızmaz
+    try:
+        return subprocess.run(argv, env=child, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        print("timeout", flush=True)
+        return 124
+
+
+def adapter(fy: dict, command: str, env_name: str, work_item: str, commit: str, out_dir: Path) -> dict:
+    path = fy["deploy"]["adapter"]
+    out = out_dir / f"deploy-{command}.json"
+    cmd = ([sys.executable, path] if path.endswith(".py") else [path]) + [command, "--env", env_name, "--work-item", work_item, "--commit", commit, "--out", str(out)]
+    print("$ " + " ".join(cmd), flush=True)
+    try:
+        rc = subprocess.run(cmd, timeout=600).returncode
+    except subprocess.TimeoutExpired:
+        rc = 124
+    try:
+        data = json.loads(out.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    data["ok"] = rc == 0 and data.get("ok", True)  # yalnızca çıkış koduna ve çıktı dosyasına bakılır (G7)
+    return data
+
+
+def failed_tests(report: Path) -> set[str] | None:
+    try:
+        root = ET.parse(report).getroot()
+    except Exception:
+        return None
+    return {f"{c.get('classname')}::{c.get('name')}" for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None}
+
+
+def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str) -> dict:
+    summary: dict = {"schema": "factory/ci-summary@1", "commit": commit, "work_item": work_item, "unit": {}, "preview": {}, "acceptance": {}, "ok": True}
+    if branch.endswith("/archive"):
+        # Archive PR'ı ürün koduna dokunmaz; preview kurulmaz ve acceptance çalışmaz (F1, R3-M8)
+        summary["skipped"] = "archive PR'ı"
+        return summary
+    for name, svc in fy["services"].items():
+        rc = sh(svc["test"]["command"])
+        summary["unit"][name] = {"rc": rc, "report": svc["test"]["report"]}
+        summary["ok"] &= rc == 0
+    env_name = f"preview-{work_item or 'ci'}"
+    steps = {}
+    healthy = True
+    url = ""
+    for step in ("build", "deploy", "seed", "health", "url"):
+        r = adapter(fy, step, env_name, work_item, commit, reports)
+        steps[step] = r.get("ok", False)
+        if step == "url":
+            url = r.get("url", "")
+        if not r.get("ok"):
+            healthy = False
+            steps["reason"] = r.get("reason", "")
+            break
+    summary["preview"] = {"environment": env_name, "health": healthy, "steps": steps}
+    if not healthy:
+        summary["ok"] = False
+        summary["acceptance"] = {"skipped": "environment_unavailable"}
+    else:
+        acc = fy["acceptance"]
+        report = Path(acc["report"])
+        rc = sh(acc["command"], {"PREVIEW_URL": url})
+        flaky: list[str] = []
+        if rc != 0 and report.is_file():
+            first = failed_tests(report)
+            keep = report.with_suffix(".first.xml")
+            shutil.copy(report, keep)
+            rc2 = sh(acc["command"], {"PREVIEW_URL": url})
+            second = failed_tests(report)
+            shutil.copy(report, report.with_suffix(".rerun.xml"))
+            shutil.copy(keep, report)  # tests-red her zaman ilk koşuyu okur
+            if first is not None and second is not None:
+                flaky = sorted(first ^ second)
+            if rc2 == 0 and not flaky:
+                flaky = sorted(first or [])
+        summary["acceptance"] = {"rc": rc, "report": acc["report"], "flaky": flaky}
+        summary["ok"] &= rc == 0 and not flaky
+    adapter(fy, "destroy", env_name, work_item, commit, reports)
+    return summary
+
+
+def run_deploy(fy: dict, env_name: str, commit: str, reports: Path, kill_switch: str | None) -> dict:
+    from .gate_policy import kill_switch_on
+    summary: dict = {"schema": "factory/deploy-summary@1", "environment": env_name, "commit": commit, "ok": False}
+    if kill_switch_on(kill_switch):
+        summary["reason"] = "kill switch açık (ya da okunamadı); hiçbir komut çağrılmadı"
+        return summary
+    for step in ("build", "deploy", "seed", "health", "url"):
+        r = adapter(fy, step, env_name, "", commit, reports)
+        if not r.get("ok"):
+            summary["reason"] = f"{step}: {r.get('reason', 'başarısız')}"
+            return summary
+        if step == "url":
+            summary["url"] = r.get("url", "")
+            summary["ephemeral"] = r.get("ephemeral", False)
+    summary["ok"] = True
+    return summary
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="ci-runner")
+    ap.add_argument("mode", choices=["ci", "deploy"])
+    ap.add_argument("--work-item", default="")
+    ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
+    ap.add_argument("--branch", default=os.environ.get("GITHUB_HEAD_REF", ""))
+    ap.add_argument("--env", default="test")
+    ap.add_argument("--kill-switch", default=os.environ.get("FACTORY_KILL_SWITCH"))
+    a = ap.parse_args(argv)
+    fy = yaml.safe_load(Path("factory.yaml").read_text(encoding="utf-8"))
+    reports = Path("reports")
+    reports.mkdir(exist_ok=True)
+    if a.mode == "ci":
+        wi = a.work_item
+        if not wi and a.branch.startswith("wi/"):
+            wi = a.branch.split("/")[1]
+        summary = run_ci(fy, wi, a.commit, reports, a.branch)
+        (reports / "ci-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        summary = run_deploy(fy, a.env, a.commit, reports, a.kill_switch)
+        (reports / "deploy-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0 if summary["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

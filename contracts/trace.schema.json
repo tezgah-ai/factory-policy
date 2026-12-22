@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory/trace@1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "scenarios"],
+  "properties": {
+    "schema": {"const": "factory/trace@1"},
+    "scenarios": {
+      "type": "object",
+      "propertyNames": {"pattern": "^AC-[a-z0-9]+(-[a-z0-9]+)*-[0-9]{3}$"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["level", "then"],
+        "properties": {
+          "level": {"enum": ["ui", "api"]},
+          "then": {
+            "type": "array", "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["line", "kind", "test", "file"],
+              "properties": {
+                "line": {"type": "integer", "minimum": 1},
+                "kind": {"enum": ["positive", "negative"]},
+                "test": {"type": "string", "minLength": 1},
+                "file": {"type": "string", "pattern": "^acceptance/"}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

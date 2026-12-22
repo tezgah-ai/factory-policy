@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory/review-findings@1",
+  "description": "Verifier ve code reviewer'ın verdict dosyası. gate-policy yalnızca commit status'e bakar; status'ü gateway bu dosyadan türetir.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "verdict", "summary", "findings"],
+  "properties": {
+    "schema": {"const": "factory/review-findings@1"},
+    "verdict": {"enum": ["pass", "fail"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "category", "severity", "summary"],
+        "properties": {
+          "id": {"type": "string"},
+          "category": {"enum": ["security", "test_specific_code", "out_of_spec", "fidelity", "green_on_main", "test_change", "out_of_scope_note"]},
+          "severity": {"enum": ["critical", "high", "medium", "low"]},
+          "target": {"enum": ["code", "test"]},
+          "repo": {"type": "string"},
+          "path": {"type": "string"},
+          "line": {"type": "integer"},
+          "summary": {"type": "string"},
+          "acceptance_example_id": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,125 @@
+"""Orchestrator CLI (yerel profil).
+
+  python -m orchestrator run [--once] [--until-idle]   poll döngüsü
+  python -m orchestrator status [WI]                   işlerin durumu / bir işin audit log'u
+  python -m orchestrator kill-switch on|off|show       organization variable'ı
+  python -m orchestrator resume WI                     park edilmiş işe `resume` label'ı ekler
+  python -m orchestrator doctor                        kurulum kontrolü
+
+Kayıtlar FACTORY_HOME klasöründe durur (varsayılan: ~/.factory).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from checks.common.policy import Policy
+
+from .machine import Orchestrator
+
+
+def home() -> Path:
+    return Path(os.environ.get("FACTORY_HOME") or Path.home() / ".factory")
+
+
+def cmd_run(o: Orchestrator, a) -> int:
+    poll = o.policy.limits["orchestrator"]["poll_seconds"]
+    while True:
+        o.tick()
+        active = o.store.all(active_only=True)
+        if a.once or (a.until_idle and all(w.state == "parked" or w.step == "waiting_answer" or (w.state == "spec" and w.step == "") for w in active)):
+            break
+        time.sleep(poll)
+    return cmd_status(o, a)
+
+
+def cmd_status(o: Orchestrator, a) -> int:
+    wid = getattr(a, "work_item", None)
+    if wid:
+        for r in o.store.audit_rows(wid, 500):
+            print(f"{r['ts']}  {r['actor']:14} {r['event']:24} {r['detail']}")
+        return 0
+    print(f"{'WORK ITEM':30} {'STATE':24} {'USD':>6}  ISSUE")
+    for w in o.store.all():
+        print(f"{w.id:30} {w.state + ('/' + w.step if w.step else ''):24} {w.cost_usd:6.2f}  {w.repo}#{w.issue}" + (f"  [{w.parked_reason[:80]}]" if w.state == "parked" else ""))
+    return 0
+
+
+def cmd_kill(o: Orchestrator, a) -> int:
+    name = o.policy.limits["orchestrator"]["kill_switch_variable"]
+    path = f"orgs/{o.org}/actions/variables/{name}"
+    if a.value == "show":
+        print(o.gh.get(path)["value"])
+        return 0
+    o.gh.patch(path, {"value": a.value})
+    o.store.audit(None, "human", "kill_switch.set", {"value": a.value})
+    return 0
+
+
+def cmd_resume(o: Orchestrator, a) -> int:
+    wi = o.store.get(a.work_item)
+    if not wi:
+        print("böyle bir work item yok")
+        return 1
+    o.label(wi.repo, wi.issue, add=["resume"])
+    return 0
+
+
+def cmd_doctor(o: Orchestrator, a) -> int:
+    ok = True
+
+    def check(name, good, detail=""):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"{'✅' if good else '❌'} {name} {detail}")
+    check("claude CLI", shutil.which("claude"))
+    check("git", shutil.which("git"))
+    check("npx (OpenSpec CLI için)", shutil.which("npx"))
+    check("agents.yaml", not o.policy.validate_agents(), str(o.policy.validate_agents()))
+    check("humans.yaml", not o.policy.validate_humans(), str(o.policy.validate_humans()))
+    try:
+        user = o.gh.get("user")
+        check("GitHub token", True, f"({user['login']})")
+        if o.policy.identity["mode"] == "bootstrap":
+            check("operator hesabı identity.yaml'da", user["id"] in {x["id"] for x in o.policy.identity["bootstrap_operators"]})
+    except Exception as e:
+        check("GitHub token", False, str(e))
+    try:
+        check("kill switch okunuyor", True, f"(açık: {o.kill_switch()})")
+    except Exception as e:
+        check("kill switch", False, str(e))
+    for p in o.policy.projects["projects"]:
+        for r in p["repos"]:
+            try:
+                o.gh.get(f"repos/{o.org}/{r}")
+                check(f"repo {r}", True)
+            except Exception as e:
+                check(f"repo {r}", False, str(e)[:100])
+    print(f"kimlik modu: {o.policy.identity['mode']}; kayıtlar: {o.home}")
+    return 0 if ok else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="orchestrator")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--once", action="store_true")
+    r.add_argument("--until-idle", action="store_true", help="bütün işler insan bekleyene ya da bitene kadar")
+    s = sub.add_parser("status")
+    s.add_argument("work_item", nargs="?")
+    k = sub.add_parser("kill-switch")
+    k.add_argument("value", choices=["on", "off", "show"])
+    rs = sub.add_parser("resume")
+    rs.add_argument("work_item")
+    sub.add_parser("doctor")
+    a = ap.parse_args(argv)
+    o = Orchestrator(home(), Policy())
+    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "doctor": cmd_doctor}[a.cmd](o, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

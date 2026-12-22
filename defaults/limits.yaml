@@ -1,0 +1,28 @@
+# Fabrika varsayılanları ve üst sınırları. Proje factory.yaml'da yalnızca daraltabilir (F0).
+schema: factory/limits@1
+budget:
+  work_item_usd_cap: 10.0        # iş başına sert budget cap (fabrika üst sınırı)
+  work_item_usd_default: 5.0     # factory.yaml değer vermezse
+session:
+  timeout_minutes: 30
+  max_turns: 80
+  allow_bash: false             # yerel profilde container yok: agent komut çalıştıramaz, geri bildirimi CI'dan alır
+  lost_session_restarts: 3
+rounds:                           # döngü sınırları; aşılınca iş park edilir
+  intent: 6                       # olgunlaştırma turu
+  tests_fix: 3                    # invalid red sonrası test writer turu
+  build: 5                        # CI kırmızı ya da verify reddi sonrası coder turu
+  archive: 3
+nondeterministic_repeat_min: 3
+holdout:
+  per_example: 1
+  per_work_item: 5
+code_reviewer:
+  fail_severity: high             # bu seviye ve üstü check'i başarısız yapar
+intent_lint:
+  stale_days: 14                  # etki analizi bu süreden eskiyse yeniden yazılır (F2-S6)
+orchestrator:
+  poll_seconds: 30
+  kill_switch_variable: FACTORY_KILL_SWITCH
+  kill_switch_cache_seconds: 30
+  ci_wait_minutes: 20             # bir CI sonucunun beklenme süresi; aşılınca iş park edilir

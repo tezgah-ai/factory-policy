@@ -1,0 +1,11 @@
+# Onay parametreleri (F2, factory/approval-policy@1).
+schema: factory/approval-policy@1
+product_paths:
+  - roles/humans.yaml
+  - approvals/**
+factory_yaml_product_keys:
+  - protected_rules
+reminder_hours:
+  first: 48
+  repeat: 168
+daily_intent_limit: 5

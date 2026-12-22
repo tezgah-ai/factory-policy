@@ -1,0 +1,72 @@
+# Varsayılan path ownership tablosu (F0, Daraltma kuralı; çatı belge, Path ownership).
+# Desen: `*` tek yol parçası, `**` her derinlik. Öncelik: unbindable, projenin human yolları,
+# varsayılan tablo (en uzun eşleşen desen), geri kalan her şey human.
+schema: factory/path-ownership@1
+classes:
+  spec:
+    - openspec/changes/**
+  archive:
+    - openspec/specs/**
+    - openspec/changes/archive/**
+  test:
+    - acceptance/**
+    - tests/**
+    - services/*/tests/**
+    - apps/*/tests/**
+  code:
+    - src/**
+    - services/*/src/**
+    - apps/*/src/**
+    - migrations/**
+    - services/*/migrations/**
+    - apps/*/migrations/**
+# Dependency manifest'leri ve lockfile'lar code class'ındadır; manifest'lerde yalnızca
+# dependency listeleri değişebilir (manifest-scope kuralı, M2).
+manifests:
+  - pyproject.toml
+  - package.json
+  - services/*/pyproject.toml
+  - services/*/package.json
+  - apps/*/pyproject.toml
+  - apps/*/package.json
+lockfiles:
+  - requirements*.txt
+  - uv.lock
+  - package-lock.json
+  - pnpm-lock.yaml
+  - services/*/requirements*.txt
+  - services/*/uv.lock
+  - services/*/package-lock.json
+  - apps/*/requirements*.txt
+  - apps/*/package-lock.json
+# Hiçbir agent class'ına bağlanamayan yollar; her zaman human (F0, Bağlanamayan yollar).
+unbindable:
+  - .github/**
+  - factory.yaml
+  - CODEOWNERS
+  - "**/CODEOWNERS"
+  - Dockerfile
+  - "**/Dockerfile"
+  - deploy/**
+  - infra/**
+  - pytest.ini
+  - "**/pytest.ini"
+  - "**/conftest.py"
+  - conftest.py
+  - tox.ini
+  - vitest.config.*
+  - "**/vitest.config.*"
+  - playwright.config.*
+  - "**/playwright.config.*"
+  - openspec/config.yaml
+# Manifest'lerde coder'ın değiştirebildiği anahtarlar (noktalı yol; M2).
+manifest_dependency_keys:
+  pyproject.toml:
+    - project.dependencies
+    - project.optional-dependencies
+    - dependency-groups
+  package.json:
+    - dependencies
+    - devDependencies
+    - peerDependencies
+    - optionalDependencies

@@ -1,0 +1,18 @@
+[project]
+name = "factory-policy"
+version = "0.1.0"
+description = "AI-native yazılım fabrikasının kuralları, kontrolleri ve orchestrator'ı"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0",
+    "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["checks*", "orchestrator*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

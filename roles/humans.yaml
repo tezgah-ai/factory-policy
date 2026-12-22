@@ -1,0 +1,15 @@
+# İnsan rolleri (F2, factory/roles@1). Her zaman factory-policy main'inden okunur; pin'e girmez.
+schema: factory/roles@1
+roles:
+  product:
+    mode: single
+    members:
+      - login: sahinaksoy
+        id: 34480726
+        decides: true
+  technical:
+    mode: single
+    members:
+      - login: sahinaksoy
+        id: 34480726
+        decides: true

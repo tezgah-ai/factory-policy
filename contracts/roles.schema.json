@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory/roles@1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "roles"],
+  "properties": {
+    "schema": {"const": "factory/roles@1"},
+    "roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["product", "technical"],
+      "properties": {
+        "product": {"$ref": "#/$defs/role"},
+        "technical": {"$ref": "#/$defs/role"}
+      }
+    }
+  },
+  "$defs": {
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["login", "id", "decides"],
+      "properties": {
+        "login": {"type": "string", "minLength": 1},
+        "id": {"type": "integer", "minimum": 1},
+        "decides": {"type": "boolean"}
+      }
+    },
+    "role": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "members"],
+      "properties": {
+        "mode": {"enum": ["single", "dual"]},
+        "members": {
+          "type": "array", "minItems": 1,
+          "items": {"$ref": "#/$defs/member"},
+          "contains": {"properties": {"decides": {"const": true}}, "required": ["decides"]},
+          "minContains": 1
+        }
+      },
+      "if": {"properties": {"mode": {"const": "dual"}}},
+      "then": {"properties": {"members": {"minContains": 2}}}
+    }
+  }
+}
