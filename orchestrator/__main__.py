@@ -50,13 +50,28 @@ def cmd_status(o: Orchestrator, a) -> int:
 
 
 def cmd_kill(o: Orchestrator, a) -> int:
+    """Organization variable'ını ve her proje reposunun aynı adlı variable'ını yazar.
+
+    Repo variable'ı gerekir çünkü Free planda private repolar organization variable'ını okuyamaz.
+    """
     name = o.policy.limits["orchestrator"]["kill_switch_variable"]
-    path = f"orgs/{o.org}/actions/variables/{name}"
+    targets = [f"orgs/{o.org}"] + [f"repos/{o.org}/{r}" for p in o.policy.projects["projects"] for r in p["repos"]]
     if a.value == "show":
-        print(o.gh.get(path)["value"])
+        for t in targets:
+            try:
+                print(f"{t}: {o.gh.get(f'{t}/actions/variables/{name}')['value']}")
+            except Exception as e:
+                print(f"{t}: okunamadı ({str(e)[:80]})")
         return 0
-    o.gh.patch(path, {"value": a.value})
-    o.store.audit(None, "human", "kill_switch.set", {"value": a.value})
+    for t in targets:
+        try:
+            o.gh.patch(f"{t}/actions/variables/{name}", {"value": a.value})
+        except Exception:
+            body = {"name": name, "value": a.value}
+            if t.startswith("orgs/"):
+                body["visibility"] = "all"
+            o.gh.post(f"{t}/actions/variables", body)
+    o.store.audit(None, "human", "kill_switch.set", {"value": a.value, "targets": targets})
     return 0
 
 
