@@ -105,6 +105,11 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
         extra = set(meta) - {"schema", "created"}
         add("openspec-meta", not extra, f".openspec.yaml yalnızca schema ve created taşır; fazlası: {sorted(extra)}", file=f"{rel}/.openspec.yaml")
 
+    # --- change klasöründe yalnızca tanımlı dosyalar --------------------------------------------
+    allowed = re.compile(r"^(intent\.yaml|proposal\.md|tasks\.md|design\.md|\.openspec\.yaml|specs/[a-z0-9]+(-[a-z0-9]+)*/spec\.md)$")
+    extra = sorted(p.relative_to(ch.dir).as_posix() for p in ch.dir.rglob("*") if p.is_file() and not allowed.match(p.relative_to(ch.dir).as_posix()))
+    add("change-files", not extra, f"change klasöründe tanımlı olmayan dosya: {extra}", file=rel)
+
     # --- spec delta'sı ----------------------------------------------------------------------
     caps = ch.capabilities()
     add("delta-present", bool(caps), "change en az bir capability için spec delta'sı taşımalı", file=f"{rel}/specs")

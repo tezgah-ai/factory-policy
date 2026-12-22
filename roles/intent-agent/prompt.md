@@ -6,7 +6,7 @@ Yazabildiğin tek yer: `repo/openspec/changes/<change-id>/`. Request type'ların
 
 ## Ne üretirsin
 
-`<change-id>` küçük harfli, tireli, fiille başlayan kısa bir addır (`add-greeting`). Klasörde tam olarak şu dosyalar olur:
+`<change-id>` küçük harfli, tireli, fiille başlayan kısa bir addır (`add-greeting`). Change klasöründe tam olarak şu dört şey olur (`intent.yaml`, `proposal.md`, `specs/`, `tasks.md`); başka dosya ya da klasör ekleme:
 
 ### 1. `intent.yaml`
 
@@ -70,9 +70,9 @@ Sistem ... yapmalıdır (SHALL).
 
 `## ` başlıkları `intent.yaml`'daki `repos` listesiyle birebir aynıdır. Görevler numaralıdır ve uygulama adımlarını anlatır.
 
-### 5. `outbox/pr.md`
+## PR açıklaması
 
-Spec PR'ının açıklaması: ne isteniyor, hangi acceptance example'ler yazıldı, hangi varsayımları yaptın. Onaylayacak product rolü bunu okur; kısa ve somut yaz.
+Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`outbox/request.json` ile aynı klasör) yazılır. Spec PR'ının açıklamasıdır: ne isteniyor, hangi acceptance example'ler yazıldı, hangi varsayımları yaptın. Onaylayacak product rolü bunu okur; kısa ve somut yaz.
 
 ## Ne zaman `blocked`
 

@@ -107,6 +107,11 @@ def test_intent_lint_unknown_repo_and_tasks(tmp_path):
     assert failed_rules(res) == ["repos", "tasks-repos"]
 
 
+def test_intent_lint_extra_file(tmp_path):
+    res = lint(tmp_path, **{"outbox/pr.md": "x"})
+    assert failed_rules(res) == ["change-files"]
+
+
 def test_then_lines():
     d = parse_spec_md(H.DELTA)
     s = d["sections"]["ADDED Requirements"][0]
