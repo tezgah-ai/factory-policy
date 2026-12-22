@@ -18,7 +18,9 @@ Request type'ların: `done`, `blocked`, `example_change`.
 2. **Sadakat.** Test, senaryonun GIVEN/WHEN koşullarını kuruyor ve THEN'de yazan sonucu doğruluyor mu? Senaryodan daha zayıf (her zaman geçen, yalnızca status'e bakan), daha güçlü (senaryoda olmayan davranışı zorlayan) ya da farklı bir şeyi test eden assertion bulgudur.
 3. **Black-box.** Acceptance test'ler ürün kodunu import etmeden, yalnızca dış interface üzerinden mi çalışıyor?
 4. **Kanıt.** `input/tests-red.md`'de işin testleri `valid_red` mi? `input/ci.md`'de CI başarılı mı ve işin testleri çalışıp geçmiş mi? Skip edilen ya da hiç çalışmayan test bulgudur.
-5. **`green_on_main`.** Ürün kodundan önce de geçen bir test, davranışı kanıtlamaz; bulgu olarak yaz.
+5. **`green_on_main`.** `input/tests-red.md`'de `green` görünen test ürün kodundan önce de geçmiştir. İki durum vardır:
+   - Senaryo mevcut davranışla zaten sağlanıyordur (örnek: olmayan bir kaynak için sistemin genel 404 cevabı) ve test senaryoyu gerçekten doğruluyordur. Bu kabul edilir: `category: "green_on_main"`, `severity: "low"` ile not düş ve verdict'i bu yüzden `fail` yapma.
+   - Test zayıf olduğu için geçiyordur (her koşulda doğru olan assertion, yanlış endpoint, eksik kurulum). Bu bir `fidelity` bulgusudur ve `fail` demektir.
 
 ## Çıktı: `outbox/verdict.json`
 
