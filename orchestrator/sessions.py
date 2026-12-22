@@ -94,15 +94,13 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
     exe = shutil.which("claude")
     if not exe:
         return {"is_error": True, "result": "claude CLI bulunamadı"}
-    tools = []
+    # Dosya araçları klasörle sınırlanır: herkes workspace'i okur ve outbox/'a yazar; yalnızca push
+    # işlevi olan roller repo/'ya yazar. (CLI'de Write ve Edit'in izni `Edit(...)` kuralıyla verilir.)
+    tools = ["Read(./**)", "Edit(./outbox/**)"]
+    if "push" in role.get("gateway", []):
+        tools.append("Edit(./repo/**)")
     for t in role.get("tools", []):
-        if t in ("Read", "Edit", "Write"):
-            tools.append(f"{t}(./**)")
-        elif t.startswith("Bash") and not lim.get("allow_bash", False):
-            continue
-        elif t in ("Glob", "Grep"):
-            continue  # klasör sınırı uygulanamıyor; input/tree.txt verilir
-        else:
+        if t.startswith("Bash") and lim.get("allow_bash", False):
             tools.append(t)
     cmd = [exe, "-p", "--model", role["models"][0], "--output-format", "json", "--max-turns", str(lim["max_turns"]),
            "--setting-sources", "", "--allowedTools", *tools]
