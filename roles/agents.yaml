@@ -20,7 +20,8 @@ roles:
     request_types: [comment, done, blocked]
     ci_checks: [intent-lint]
     tools: [Read, Write, Edit, Glob, Grep]
-    sees: {ref: main, classes: [spec, archive, test, code, human]}
+    # main'in tamamı + kendi spec branch'indeki change (düzeltme turlarında önceki hâlini görür)
+    sees: {ref: main, classes: [spec, archive, test, code, human], branch_overlay: [spec]}
   test-writer:
     app_id: 0
     actor: "tezgah-test-writer[bot]"

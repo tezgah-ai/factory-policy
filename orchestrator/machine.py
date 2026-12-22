@@ -205,8 +205,7 @@ class Orchestrator:
             if fails >= self.policy.limits["session"]["lost_session_restarts"]:
                 self.park(wi, f"`{role}` session'ı {fails} kez başarısız oldu: {res.error}")
             else:
-                wi.data["feedback"] = f"Önceki session geçersiz sonuçlandı: {res.error}"
-                self.store.save(wi)
+                self.store.save(wi)  # geri bildirim korunur; aynı görev yeniden denenir
             return None
         wi.data["session_failures"] = 0
         return res
@@ -300,6 +299,7 @@ class Orchestrator:
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
                 + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma.\n" if existing else "")
+                + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
         res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md")},
                            branch=branch)
@@ -345,7 +345,7 @@ class Orchestrator:
         pr_no, sha = wi.data["spec_pr"], wi.data["spec_head"]
         pr = self.gh.get(f"repos/{wi.repo}/pulls/{pr_no}")
         if pr["merged"]:
-            wi.data.update(feedback="", gate_dispatched=None)
+            wi.data.update(feedback="", revise="", gate_dispatched=None)
             self.label(wi.repo, wi.issue, remove=["needs:product"])
             return self.store.transition(wi, "tests_red", "", "spec PR'ı merge oldu")
         if pr["state"] == "closed":
@@ -379,7 +379,8 @@ class Orchestrator:
             if body.startswith("/revise"):
                 wi.data["spec_seen"] = when
                 wi.data["rounds"] = {}
-                wi.data["feedback"] = f"Product rolü düzeltme istedi ({ev['user']['login']}):\n\n{body[len('/revise'):].strip()}"
+                wi.data["revise"] = (wi.data.get("revise", "") + f"\n- ({ev['user']['login']}) {body[len('/revise'):].strip()}").strip()
+                wi.data["feedback"] = ""
                 self.label(wi.repo, wi.issue, remove=["needs:product"])
                 return self.store.transition(wi, "intent", "", "düzeltme istendi")
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))

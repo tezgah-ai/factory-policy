@@ -104,6 +104,8 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
             tools.append(t)
     cmd = [exe, "-p", "--model", role["models"][0], "--output-format", "json", "--max-turns", str(lim["max_turns"]),
            "--setting-sources", "", "--allowedTools", *tools]
+    denied = ["WebFetch", "WebSearch", "Agent", "Task", "NotebookEdit"] + ([] if lim.get("allow_bash", False) else ["Bash", "PowerShell"])
+    cmd += ["--disallowedTools", *denied]
     t0 = time.time()
     try:
         p = subprocess.run(cmd, input=prompt, cwd=ws, env=clean_env(home), capture_output=True, text=True,
@@ -145,6 +147,12 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
     if rtype not in role.get("request_types", []):
         res.ok, res.error = False, f"request type `{rtype}` bu rol için tanımlı değil ({role.get('request_types')})"
         return res
+    # Agent dosya silemez; silinecek yolları request'te bildirir ve gateway uygular (path ownership'e tabidir)
+    root = (ws / "repo").resolve()
+    for rel in res.request.get("delete") or []:
+        target = (root / str(rel).replace("\\", "/").removeprefix("repo/")).resolve()
+        if root in target.parents and target.is_file():
+            target.unlink()
     pr = ws / "outbox" / "pr.md"
     res.pr_body = pr.read_text(encoding="utf-8") if pr.is_file() else ""
     vf = ws / "outbox" / "verdict.json"
