@@ -55,7 +55,7 @@ def cmd_kill(o: Orchestrator, a) -> int:
     Repo variable'ı gerekir çünkü Free planda private repolar organization variable'ını okuyamaz.
     """
     name = o.policy.limits["orchestrator"]["kill_switch_variable"]
-    targets = [f"orgs/{o.org}"] + [f"repos/{o.org}/{r}" for p in o.policy.projects["projects"] for r in p["repos"]]
+    targets = [f"orgs/{o.org}"] + [f"repos/{full}" for _, full in o.project_repos()]
     if a.value == "show":
         for t in targets:
             try:
@@ -107,18 +107,20 @@ def cmd_doctor(o: Orchestrator, a) -> int:
         check("kill switch okunuyor", True, f"(açık: {o.kill_switch()})")
     except Exception as e:
         check("kill switch", False, str(e))
-    for p in o.policy.projects["projects"]:
-        for r in p["repos"]:
-            try:
-                o.gh.get(f"repos/{o.org}/{r}")
-                check(f"repo {r}", True)
-            except Exception as e:
-                check(f"repo {r}", False, str(e)[:100])
+    for _, full in o.project_repos():
+        try:
+            o.gh.get(f"repos/{full}")
+            check(f"repo {full}", True)
+        except Exception as e:
+            check(f"repo {full}", False, str(e)[:100])
     print(f"kimlik modu: {o.policy.identity['mode']}; kayıtlar: {o.home}")
     return 0 if ok else 1
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="orchestrator")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")

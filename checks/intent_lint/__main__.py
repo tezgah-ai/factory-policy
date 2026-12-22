@@ -10,6 +10,9 @@ from . import run
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="intent-lint")
     ap.add_argument("--pr-dir", required=True)
     ap.add_argument("--base-dir", required=True)

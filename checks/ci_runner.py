@@ -133,6 +133,9 @@ def run_deploy(fy: dict, env_name: str, commit: str, reports: Path, kill_switch:
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="ci-runner")
     ap.add_argument("mode", choices=["ci", "deploy"])
     ap.add_argument("--work-item", default="")

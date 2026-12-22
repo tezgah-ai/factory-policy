@@ -159,6 +159,9 @@ def run_one(gh: GitHub, policy: Policy, repo: str, number: int, kill_switch: str
 
 
 def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="gate-policy")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--pr", type=int)

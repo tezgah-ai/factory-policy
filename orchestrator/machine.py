@@ -212,17 +212,19 @@ class Orchestrator:
         return res
 
     # --- keşif -------------------------------------------------------------------------
+    def project_repos(self) -> list[tuple[str, str]]:
+        """(proje, repo) çiftleri. Faz 1: tek repolu işler; intent issue'ları projenin hub reposunda açılır."""
+        return [(name, f"{self.org}/{p['hub']}") for name, p in self.policy.projects["projects"].items()]
+
     def discover(self) -> None:
-        for project in self.policy.projects["projects"]:
-            for name in project["repos"]:
-                full = f"{self.org}/{name}"
-                for issue in self.gh.paginate(f"repos/{full}/issues", params={"labels": "intent", "state": "open"}):
-                    if "pull_request" in issue or self.store.by_issue(full, issue["number"]):
-                        continue
-                    if not self.policy.human_roles(user_id=issue["user"]["id"]):
-                        continue  # yalnızca rol dosyasındaki insanlar intent açar
-                    wi = self.store.create(project["name"], full, issue["number"], self.policy_sha)
-                    self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. Intent agent spec'i hazırlıyor.")
+        for project_name, full in self.project_repos():
+            for issue in self.gh.paginate(f"repos/{full}/issues", params={"labels": "intent", "state": "open"}):
+                if "pull_request" in issue or self.store.by_issue(full, issue["number"]):
+                    continue
+                if not self.policy.human_roles(user_id=issue["user"]["id"]):
+                    continue  # yalnızca rol dosyasındaki insanlar intent açar
+                wi = self.store.create(project_name, full, issue["number"], self.policy_sha)
+                self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. Intent agent spec'i hazırlıyor.")
 
     # --- tick --------------------------------------------------------------------------
     def tick(self) -> None:
