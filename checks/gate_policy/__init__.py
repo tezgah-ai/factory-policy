@@ -176,7 +176,7 @@ def evaluate(d: PRData, policy: Policy) -> Result:
     for sha, name, msg in viol[:20]:
         res.add("path-ownership", False, msg, mode=M("path-ownership"), file=name, ref=sha[:7])
     if not viol:
-        res.add("path-ownership", True, f"{len(d.commits)} commit, {len(changed)} dosya")
+        res.add("path-ownership", True, ok_message=f"{len(d.commits)} commit, {len(changed)} dosya")
     unverified = sorted({w.name for w in whos.values() if not w.verified})
     if unverified:
         res.add("identity-verified", False, f"rol trailer'dan okundu, push eden kimlikle doğrulanmadı: {unverified}", mode=M("identity-verified"))
@@ -227,7 +227,7 @@ def evaluate(d: PRData, policy: Policy) -> Result:
         d.intent_lint = il
         res.add("intent-lint", il.ok, il.summary_line() + (": " + "; ".join(f"{i.rule}: {i.message}" for i in il.failed[:4]) if not il.ok else ""), mode=M("intent-lint"))
         ok, msg = point1_approval(d, policy, ident)
-        res.add("point1-approval", ok, msg, mode=M("point1-approval"))
+        res.add("point1-approval", ok, msg, mode=M("point1-approval"), ok_message=msg)
         return res
 
     # --- work item PR'ı ----------------------------------------------------------------------
@@ -295,7 +295,7 @@ def evaluate(d: PRData, policy: Policy) -> Result:
         elif not ident.may_write_verdict(role, st.get("creator")):
             res.add(rule, False, f"`{ctx[role]}` sonucunu rolün kendi kimliği yazmamış ({(st.get('creator') or {}).get('login')}); sayılmaz", mode=M(rule))
         else:
-            res.add(rule, st.get("state") == "success", f"`{ctx[role]}`: {st.get('state')} — {st.get('description') or ''}", mode=M(rule))
+            res.add(rule, st.get("state") == "success", f"`{ctx[role]}`: {st.get('state')} — {st.get('description') or ''}", mode=M(rule), ok_message=(st.get("description") or "")[:80])
 
     # holdout (observe): varsa raporla
     hs = d.statuses.get(policy.identity["status_contexts"]["holdout"])

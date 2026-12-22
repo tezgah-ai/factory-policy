@@ -31,13 +31,15 @@ class Result:
     notes: list[str] = field(default_factory=list)
     data: dict = field(default_factory=dict)
 
-    def add(self, rule: str, ok: bool, message: str = "", *, mode: str = "enforce", file: str = "", ref: str = "") -> bool:
-        """Maddeyi kuralın moduna göre ekler. `ok` False ise enforce→fail, observe→observe, off→skip."""
+    def add(self, rule: str, ok: bool, message: str = "", *, mode: str = "enforce", file: str = "", ref: str = "", ok_message: str = "") -> bool:
+        """Maddeyi kuralın moduna göre ekler. `ok` False ise enforce→fail, observe→observe, off→skip.
+
+        `message` kural bozulduğunda gösterilir; kural sağlandığında yalnızca `ok_message` gösterilir."""
         if mode == "off":
             self.items.append(Item(rule, SKIP, "kural off modunda", file, ref))
             return True
         if ok:
-            self.items.append(Item(rule, PASS, message, file, ref))
+            self.items.append(Item(rule, PASS, ok_message, file, ref))
             return True
         self.items.append(Item(rule, FAIL if mode == "enforce" else OBSERVE, message, file, ref))
         return mode != "enforce"
@@ -65,15 +67,21 @@ class Result:
 
     def markdown(self) -> str:
         out = [f"### {ICON[PASS] if self.ok else ICON[FAIL]} {self.check}: {self.summary_line()}", ""]
-        shown = [i for i in self.items if i.status != SKIP]
-        # Önce başarısızlar, sonra gözlemler, en son geçenler
-        order = {FAIL: 0, OBSERVE: 1, PASS: 2}
-        shown.sort(key=lambda i: order[i.status])
+        shown = [i for i in self.items if i.status in (FAIL, OBSERVE)]
+        shown.sort(key=lambda i: 0 if i.status == FAIL else 1)
         if shown:
             out += ["| | Kural | Açıklama | Yer |", "| :-- | :-- | :-- | :-- |"]
             for i in shown:
                 where = " ".join(x for x in (f"`{i.file}`" if i.file else "", f"`{i.ref}`" if i.ref else "") if x)
-                out.append(f"| {ICON[i.status]} | `{i.rule}` | {i.message.replace('|', '\\|')} | {where} |")
+                out.append(f"| {ICON[i.status]} | `{i.rule}` | {i.message.replace('|', chr(92) + '|')} | {where} |")
+            out.append("")
+        bad = {i.rule for i in shown}
+        passed: dict[str, str] = {}
+        for i in self.items:
+            if i.status == PASS and i.rule not in bad:
+                passed[i.rule] = passed.get(i.rule) or i.message
+        if passed:
+            out.append("Geçen kurallar: " + ", ".join(f"`{r}`" + (f" ({m})" if m else "") for r, m in passed.items()))
         skipped = sorted({i.rule for i in self.items if i.status == SKIP})
         if skipped:
             out += ["", "Uygulanmayan kurallar: " + ", ".join(f"`{r}`" for r in skipped)]
