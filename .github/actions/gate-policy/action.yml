@@ -1,5 +1,5 @@
-# gate-policy ve intent-lint. Proje reposu bunu `pull_request_target` ve `workflow_dispatch` ile çağırır:
-# workflow base branch'ten okunur, PR'ın içeriği yalnızca veri olarak indirilir ve hiçbir şey çalıştırılmaz.
+# gate-policy ve intent-lint. Proje reposu bunu `workflow_dispatch` ile çağırır (orchestrator ister; insan PR'ında elle):
+# workflow main'den okunur, PR'ın içeriği yalnızca veri olarak indirilir ve hiçbir şey çalıştırılmaz.
 # Sonuç PR'ın head SHA'sına commit status (`gate-policy`, spec PR'ında ayrıca `intent-lint`) olarak yazılır.
 name: factory-gate-policy
 description: PR'ı fabrika kurallarına göre değerlendirir

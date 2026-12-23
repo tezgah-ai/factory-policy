@@ -2,7 +2,7 @@ name: selftest
 on:
   pull_request:
   push:
-    branches: [main, mvp-iskelet]
+    branches: [main]
 permissions:
   contents: read
 jobs:
