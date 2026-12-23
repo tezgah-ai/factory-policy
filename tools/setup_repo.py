@@ -1,6 +1,6 @@
 """Bir proje reposunu fabrikaya bağlar: label'lar, kill switch variable'ı ve (plan izin veriyorsa) main ruleset'i.
 
-  python tools/setup_repo.py tezgah-ai/<repo> [--ruleset]
+  python tools/setup_repo.py tezgah-ai/<repo> [--ruleset] [--security]
 
 Tekrar çalıştırılabilir. Reponun içeriği (factory.yaml, workflow'lar, issue formu) elle ya da şablondan eklenir;
 örnek: tezgah-ai/factory-drill-fixture.
@@ -31,6 +31,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("repo")
     ap.add_argument("--ruleset", action="store_true")
+    ap.add_argument("--security", action="store_true", help="public repoda ücretsiz güvenlik taramalarını açar")
     a = ap.parse_args()
     gh, policy = GitHub(), Policy()
     for name, (color, desc) in LABELS.items():
@@ -42,11 +43,26 @@ def main() -> int:
             gh.patch(f"repos/{a.repo}/labels/{name}", {"color": color, "description": desc})
         print(f"label: {name}")
     var = policy.limits["orchestrator"]["kill_switch_variable"]
-    try:
-        gh.get(f"repos/{a.repo}/actions/variables/{var}")
-    except GitHubError:
-        gh.post(f"repos/{a.repo}/actions/variables", {"name": var, "value": "off"})
-    print(f"variable: {var}")
+    if policy.limits["orchestrator"].get("kill_switch_repo_variables", False):
+        try:
+            gh.get(f"repos/{a.repo}/actions/variables/{var}")
+        except GitHubError:
+            gh.post(f"repos/{a.repo}/actions/variables", {"name": var, "value": "off"})
+        print(f"variable: {var}")
+    if a.security:
+        # Public repoda ücretsiz taramalar (M3): secret scanning + push protection, Dependabot uyarıları, CodeQL default setup.
+        # Hepsi observe'dur: uyarı üretir, merge'ü engellemez. Kurulamayan katman uyarıyla geçilir.
+        steps = {
+            "secret scanning": lambda: gh.patch(f"repos/{a.repo}", {"security_and_analysis": {"secret_scanning": {"status": "enabled"}, "secret_scanning_push_protection": {"status": "enabled"}}}),
+            "dependabot alerts": lambda: gh.put(f"repos/{a.repo}/vulnerability-alerts"),
+            "codeql default setup": lambda: gh.patch(f"repos/{a.repo}/code-scanning/default-setup", {"state": "configured"}),
+        }
+        for label, fn in steps.items():
+            try:
+                fn()
+                print(f"security: {label}")
+            except GitHubError as e:
+                print(f"UYARI: {label} açılamadı ({e.status}): {e.body[:160]}")
     if a.ruleset:
         sc = policy.identity["status_contexts"]
         body = {"name": "factory-main", "target": "branch", "enforcement": "active",

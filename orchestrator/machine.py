@@ -26,7 +26,7 @@ import yaml
 from checks import factory_yaml, tests_red
 from checks.common.github import GitHub, GitHubError
 from checks.common.policy import Policy
-from checks.common.spec import Change, find_change_by_work_item, list_changes
+from checks.common.spec import BRANCH, Change, find_change_by_work_item, list_changes
 from checks.gate_policy import kill_switch_on
 
 from . import sessions
@@ -50,6 +50,7 @@ class Orchestrator:
         self.org = self.policy.projects["org"]
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
+        self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
@@ -225,9 +226,39 @@ class Orchestrator:
                 wi = self.store.create(project_name, full, issue["number"], self.policy_sha)
                 self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. Intent agent spec'i hazırlıyor.")
 
+    def watch_untracked_prs(self) -> None:
+        """Bir work item'a ait olmayan açık PR'larda (insan PR'ı, drill) gate-policy'yi ister.
+
+        Public repoda pull_request_target engelli olduğu için kontrol kendiliğinden koşmaz; required check olduğundan
+        PR onsuz merge olamaz. Head SHA'da sonuç varsa yeniden istenmez. Kimin PR'ı için isteneceği veridir.
+        """
+        lim = self.policy.limits["orchestrator"]
+        mode = lim.get("human_pr_gate", "members")
+        if mode == "off" or self.kill_switch():
+            return
+        ctx = self.policy.identity["status_contexts"]["gate_policy"]
+        tracked = {w.id for w in self.store.all(active_only=True)}
+        for _, full in self.project_repos():
+            for pr in self.gh.paginate(f"repos/{full}/pulls", params={"state": "open"}):
+                m = BRANCH.match(pr["head"]["ref"])
+                if m and m.group(1) in tracked:
+                    continue
+                if mode == "members" and not self.policy.human_roles(user_id=pr["user"]["id"]):
+                    continue
+                sha = pr["head"]["sha"]
+                if time.time() - self._untracked_gate.get(sha, 0) < lim["ci_wait_minutes"] * 60 or self.status(full, sha, ctx) is not None:
+                    continue
+                self.gh.post(f"repos/{full}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr["number"])}})
+                self._untracked_gate[sha] = time.time()
+                self.store.audit(None, "orchestrator", "gate_policy.dispatched", {"repo": full, "pr": pr["number"], "sha": sha, "untracked": True})
+
     # --- tick --------------------------------------------------------------------------
     def tick(self) -> None:
         self.discover()
+        try:
+            self.watch_untracked_prs()
+        except Exception as e:
+            self.store.audit(None, "orchestrator", "error", {"where": "watch_untracked_prs", "error": f"{type(e).__name__}: {e}"[:500]})
         for wi in self.store.all(active_only=True):
             try:
                 self.advance(wi)
@@ -578,6 +609,25 @@ class Orchestrator:
                 wi.data["merge_sha"] = merged
                 self.store.transition(wi, "merged_test", "", "work item PR'ı merge oldu")
             return
+        if wi.step == "test_fix":
+            # Verify yalnızca testleri reddetti: test writer bulguları giderir (kodu görmez). tests_red'den sonraki
+            # test değişikliğidir; audit log'a ayrı event olarak yazılır ve verify baştan çalışır.
+            repo.sync()
+            _, ch = self.change(wi)
+            task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
+                    "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). Verifier ya da code reviewer testleri "
+                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n"
+                    f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
+            res = self.session(wi, "test-writer", task, {}, branch=branch)
+            if res is None:
+                return
+            if res.request["type"] != "done" or res.violations or not (res.changed or res.deleted):
+                return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
+            new = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy)
+            self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"sha": new, "previous": sha, "changed": res.changed, "deleted": res.deleted})
+            wi.data["work_head"], wi.data["feedback"] = new, ""
+            self.clear_wait(wi)
+            return self.store.transition(wi, "build", "ci", f"testler düzeltildi ({new[:7]})")
         repo.sync()
         fy = self.factory_yaml(repo)
         table = self.policy.path_table(fy)
@@ -624,7 +674,12 @@ class Orchestrator:
             f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in v["findings"]) for role, v in failures)
         targets = {f.get("target", "code") for _, v in failures for f in v["findings"]}
         if targets == {"test"}:
-            return self.park(wi, "bulgular yalnızca testleri hedefliyor; test düzeltme turu MVP'de insan kararıdır:\n\n" + fb)
+            rounds = wi.data.setdefault("rounds", {})
+            if rounds.get("verify_test_fix", 0) >= self.policy.limits["rounds"].get("verify_test_fix", 0):
+                return self.park(wi, "bulgular yalnızca testleri hedefliyor ve test düzeltme turu sınırı doldu (`rounds.verify_test_fix`):\n\n" + fb)
+            rounds["verify_test_fix"] = rounds.get("verify_test_fix", 0) + 1
+            wi.data["feedback"] = fb
+            return self.store.transition(wi, "verify", "test_fix", "verify reddi yalnızca testleri hedefliyor")
         if self.bump(wi, "build", fb):
             self.store.transition(wi, "build", "", "verify reddi")
 

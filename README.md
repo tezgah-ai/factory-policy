@@ -20,7 +20,8 @@ AI-native yazılım fabrikasının kuralları ve kendine ait kodu. Tasarım: `te
 | `checks/` | `gate-policy`, `intent-lint`, `tests-red`, `acceptance-coverage`, `factory.yaml` validation'ı, CI çalıştırıcısı |
 | `orchestrator/` | Work item state machine'i, session runner, session gateway |
 | `.github/actions/` | Proje repolarının çağırdığı action'lar: `ci`, `gate-policy`, `deploy` |
-| `tools/` | Kurulum yardımcıları |
+| `tools/` | Kurulum yardımcıları: `setup_repo.py` (label, ruleset, güvenlik taramaları), `pin_policy.py` (projedeki action'ları bir SHA'ya pin'ler) |
+| `drills/` | Elle koşulan drill'ler |
 
 Değerler veridir: bir eşiği, bir modu ya da bir izni değiştirmek kod değişikliği istemez.
 
@@ -72,4 +73,4 @@ Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'
 *   Container ve egress izolasyonu yoktur; agent'ın araçları workspace klasörüyle sınırlanır ve agent komut çalıştıramaz (`limits.yaml`, `session.allow_bash`).
 *   Deploy adapter'ı ephemeral'dır: preview ve test environment'ı CI job'ının içinde yaşar.
 *   Work item kayıtları SQLite'tadır; orchestrator GitHub'ı poll eder.
-*   Tek repolu işler desteklenir. Holdout, exploratory check ve güvenlik taramaları henüz yoktur.
+*   Tek repolu işler desteklenir. Holdout ve exploratory check henüz yoktur. Güvenlik taramaları GitHub'ın public repodaki ücretsiz taramalarıdır (`setup_repo.py --security`) ve `gate-policy`'nin `secret-scan` kuralıdır; ikisi de observe'dur.
