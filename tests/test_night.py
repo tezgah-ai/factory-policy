@@ -176,3 +176,43 @@ def test_app_jwt_and_token_cache(tmp_path):
 
     o = Orchestrator(tmp_path, P, FakeGH())
     assert o.role_token("coder", REPO) is None                    # bootstrap modunda operator token'ı kullanılır
+
+
+# --- reconciliation ------------------------------------------------------------------------
+def test_pr_merged_outside_orchestrator_continues_to_deploy(tmp_path):
+    gh = FakeGH()
+    o = orch(tmp_path, gh)
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    wi.data.update(work_head="a" * 40, work_pr=5, change_id="c")
+    o.store.transition(wi, "verify", "holdout")
+    gh.get = lambda path, **kw: {"merged": True, "merge_commit_sha": "m" * 40}
+    o.s_verify(wi, {"title": "t"})
+    assert (wi.state, wi.data["merge_sha"]) == ("merged_test", "m" * 40)
+    assert o.store.last_event("reconciled")["detail"]["pr"] == 5
+
+
+def test_cancel_after_spec_merge_reports_leftover_change(tmp_path):
+    gh = FakeGH()
+    o = orch(tmp_path, gh)
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    wi.data.update(change_id="add-x", work_pr=9)
+    o.store.transition(wi, "build", "")
+    o.cancel(wi, "issue kapatıldı")
+    assert wi.state == "cancelled"
+    body = next(b["body"] for p, b in gh.posts if p.endswith("/issues/1/comments"))
+    assert "openspec/changes/add-x/" in body and "#9" in body
+    wi2 = o.store.create("factory-drill-fixture", REPO, 2, "sha")
+    o.cancel(wi2, "issue kapatıldı")                             # spec merge olmadan iptal: geride change kalmaz
+    assert not [p for p, _ in gh.posts if p.endswith("/issues/2/comments")]
+
+
+# --- existing-test-changed ---------------------------------------------------------------------
+def test_existing_acceptance_assertion_change_is_observed(tmp_path):
+    from checks.gate_policy import evaluate
+    from .test_checks import commit, work_pr
+    f = "acceptance/notes/test_notes.py"
+    patch = "@@ -9,3 +9,3 @@\n-    assert read[\"text\"] == text  # AC-notes-001/2\n+    assert True  # AC-notes-001/2\n+    assert x  # AC-greeting-001/1\n"
+    d = work_pr(tmp_path, [commit("a" * 40, [f], role="test-writer")], patches={f: patch})
+    res = evaluate(d, P)
+    hits = [i for i in res.observed if i.rule == "existing-test-changed"]
+    assert [(i.file, i.ref) for i in hits] == [(f, "AC-notes-001")]      # işin kendi senaryosu (AC-greeting) işaretlenmez

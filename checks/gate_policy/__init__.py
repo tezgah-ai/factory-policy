@@ -62,6 +62,9 @@ class PRData:
         return self.repo.split("/")[1]
 
 
+SCENARIO_LABEL = re.compile(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d{3}/\d+")   # testteki satır etiketi: `# AC-notes-001/2`
+
+
 def added_lines(files: list[dict]) -> dict[str, str]:
     out = {}
     for f in files:
@@ -285,6 +288,18 @@ def evaluate(d: PRData, policy: Policy) -> Result:
     hits = acceptance_coverage.skip_markers(plus, policy, fy["acceptance"]["tool"])
     for path, ln in hits[:5]:
         res.add("acceptance-skip", False, f"testi atlayan işaret: `{ln}`", mode=M("acceptance-skip"), file=path)
+
+    # existing-test-changed (observe): bu işin olmayan bir acceptance example'in etiketli satırı silinmiş ya da değişmiş
+    if M("existing-test-changed") != "off":
+        own = set(change.scenarios()) if change is not None else set()
+        hits = sorted({(f["filename"], lab.split("/")[0]) for f in d.files if classes.get(f["filename"]) == "test"
+                       for ln in (f.get("patch") or "").splitlines() if ln.startswith("-") and not ln.startswith("---")
+                       for lab in SCENARIO_LABEL.findall(ln) if lab.split("/")[0] not in own})
+        for path, sid in hits[:10]:
+            res.add("existing-test-changed", False, f"`{sid}` bu işin acceptance example'i değil, ama testinin etiketli satırı değişmiş; mevcut bir "
+                    "acceptance test'in assertion'ı ancak o davranışı değiştiren onaylı bir işle değişir", mode=M("existing-test-changed"), file=path, ref=sid)
+        if not hits:
+            res.add("existing-test-changed", True)
 
     # acceptance-coverage
     if change is not None and "test" in touched:

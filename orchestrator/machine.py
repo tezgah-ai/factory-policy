@@ -200,12 +200,37 @@ class Orchestrator:
             pass
         return r["sha"]
 
+    def merged_elsewhere(self, wi: WorkItem, pr: int) -> str | None:
+        """PR merge olmuşsa merge commit'inin SHA'sı; değilse ya da okunamadıysa None."""
+        try:
+            data = self.gh.get(f"repos/{wi.repo}/pulls/{pr}")
+        except Exception:
+            return None
+        return data.get("merge_commit_sha") if data.get("merged") else None
+
     def park(self, wi: WorkItem, reason: str, need: str = "technical") -> None:
         wi.parked_from, wi.parked_reason = wi.state, reason
         self.store.transition(wi, "parked", "", reason)
         self.label(wi.repo, wi.issue, add=[f"needs:{need}"])
         self.comment(wi.repo, wi.issue, f"⏸️ **İş park edildi** (`{wi.parked_from}` state'inde).\n\n**Sebep:** {reason}\n\n"
                      f"Devam ettirmek için sorunu giderip issue'ya `resume` label'ını ekleyin. Kapatmak için issue'yu kapatın.")
+
+    def cancel(self, wi: WorkItem, reason: str) -> None:
+        """İşi iptal eder. Spec PR'ı merge olduysa onaylı change main'de kalır ve capability'ye yeni iş açılmasını tutar
+        (one-change-per-capability); orchestrator onu silmez, issue'ya yazar (2026-12-23 drill'i)."""
+        spec_merged = wi.state in ("tests_red", "build", "verify") or (wi.state == "parked" and wi.parked_from in ("tests_red", "build", "verify"))
+        self.store.transition(wi, "cancelled", "", reason)
+        if spec_merged and wi.data.get("change_id"):
+            left = {"change": wi.data["change_id"], "work_pr": wi.data.get("work_pr"), "holdout_branch": (wi.data.get("holdout") or {}).get("branch")}
+            self.store.audit(wi.id, "orchestrator", "cancelled.leftovers", left)
+            try:
+                self.comment(wi.repo, wi.issue, f"🛑 **İş iptal edildi** ({reason}). Geride kalanlar:\n\n"
+                             f"- Onaylı change main'de duruyor: `openspec/changes/{left['change']}/`. Aynı capability'ye yeni iş açılabilmesi için "
+                             f"bir insan PR'ıyla silin (ya da issue'yu yeniden açmadan önce bırakın).\n"
+                             + (f"- Work item PR'ı: #{left['work_pr']} (açıksa kapatın).\n" if left["work_pr"] else "")
+                             + (f"- Holdout branch'i: `{left['holdout_branch']}`.\n" if left["holdout_branch"] else ""))
+            except GitHubError:
+                pass
 
     def bump(self, wi: WorkItem, counter: str, feedback: str) -> bool:
         """Tur sayacını artırır. Sınır aşılırsa işi park eder ve False döner (loop detection)."""
@@ -323,8 +348,8 @@ class Orchestrator:
         labels = {lb["name"] for lb in issue["labels"]}
         if wi.state == "deployed_test" and wi.step == "done":
             return
-        if issue["state"] == "closed" and wi.state != "deployed_test":
-            return self.store.transition(wi, "cancelled", "", "issue kapatıldı")
+        if issue["state"] == "closed" and wi.state not in ("merged_test", "deployed_test"):   # merge olmuş iş iptal edilmez: deploy ve arşiv sürer
+            return self.cancel(wi, "issue kapatıldı")
         if wi.state == "parked":
             if "resume" in labels:
                 self.label(wi.repo, wi.issue, remove=["resume", "needs:product", "needs:technical"])
@@ -738,6 +763,11 @@ class Orchestrator:
         branch, sha, pr_no = f"wi/{wi.id}/work", wi.data["work_head"], wi.data["work_pr"]
         repo = self.repo(wi.repo)
         ctx = self.policy.identity["verdict_contexts"]
+        merged = self.merged_elsewhere(wi, pr_no)
+        if merged:   # PR'ı orchestrator dışında biri merge etmiş: kayıt GitHub'a uydurulur, deploy ve arşiv sürer
+            wi.data["merge_sha"] = merged
+            self.store.audit(wi.id, "orchestrator", "reconciled", {"pr": pr_no, "merge_sha": merged, "was": f"{wi.state}/{wi.step}"})
+            return self.store.transition(wi, "merged_test", "", "work item PR'ı orchestrator dışında merge edilmiş")
         if wi.step == "gate":
             ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
             if ok is None or green is None:
