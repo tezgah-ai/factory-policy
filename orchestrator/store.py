@@ -101,6 +101,10 @@ class Store:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"[{rec['ts'][11:19]}] {work_item or '-':30} {actor:14} {event} {json.dumps(rec['detail'], ensure_ascii=False)[:220]}", flush=True)
 
+    def last_event(self, event: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM audit WHERE event = ? ORDER BY seq DESC LIMIT 1", (event,)).fetchone()
+        return dict(row) | {"detail": json.loads(row["detail"])} if row else None
+
     def audit_rows(self, work_item: str | None = None, limit: int = 200) -> list[dict]:
         q, args = "SELECT * FROM audit", ()
         if work_item:

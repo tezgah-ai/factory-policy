@@ -18,7 +18,7 @@
         "properties": {
           "app_id": {"type": "integer", "minimum": 0},
           "actor": {"type": "string"},
-          "path_class": {"enum": ["spec", "test", "code", null]},
+          "path_class": {"enum": ["spec", "test", "code", "holdout", null]},
           "repo_scope": {"enum": ["single", "work_item", "hub", "holdout"]},
           "gateway": {"type": "array", "items": {"enum": ["model", "push", "sync", "ci_results", "verdict", "preview", "requests", "telemetry"]}},
           "request_types": {"type": "array", "items": {"enum": ["comment", "done", "blocked", "scope_change", "example_change", "test_change"]}},

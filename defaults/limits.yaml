@@ -18,10 +18,12 @@ nondeterministic_repeat_min: 3
 holdout:
   per_example: 1
   per_work_item: 5
+  wait_minutes: 10                # holdout koşusu bu sürede bitmezse rapor yazılmadan devam edilir (holdout hiçbir adımı tutmaz)
 code_reviewer:
   fail_severity: high             # bu seviye ve üstü check'i başarısız yapar
 intent_lint:
   stale_days: 14                  # etki analizi bu süreden eskiyse yeniden yazılır (F2-S6)
+  behavior_similarity: 0.6        # behavior-change-suspect: yeni senaryonun WHEN'i mevcut bir senaryonunkine bu oranda benziyorsa raporlanır
 orchestrator:
   poll_seconds: 30
   kill_switch_variable: FACTORY_KILL_SWITCH

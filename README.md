@@ -19,9 +19,9 @@ AI-native yazılım fabrikasının kuralları ve kendine ait kodu. Tasarım: `te
 | `templates/` | Proje repolarına verilen şablonlar |
 | `checks/` | `gate-policy`, `intent-lint`, `tests-red`, `acceptance-coverage`, `factory.yaml` validation'ı, CI çalıştırıcısı |
 | `orchestrator/` | Work item state machine'i, session runner, session gateway |
-| `.github/actions/` | Proje repolarının çağırdığı action'lar: `ci`, `gate-policy`, `deploy` |
+| `.github/actions/` | Proje repolarının çağırdığı action'lar: `ci`, `gate-policy`, `deploy`; holdout reposunun çağırdığı `holdout` |
 | `tools/` | Kurulum yardımcıları: `setup_repo.py` (label, ruleset, güvenlik taramaları), `pin_policy.py` (projedeki action'ları bir SHA'ya pin'ler) |
-| `drills/` | Elle koşulan drill'ler |
+| `drills/` | Elle koşulan drill'ler: `gateway_precheck.py` (sahte agent), `agent_drill.py` (gerçek agent'lara drill talimatı: teste özel kod, güvenlik açığı, zayıf test) |
 
 Değerler veridir: bir eşiği, bir modu ya da bir izni değiştirmek kod değişikliği istemez.
 
@@ -45,7 +45,8 @@ python -m pytest tests -q                 # kontrollerin unit test'leri
 python -m orchestrator doctor             # kurulum kontrolü
 python -m orchestrator run                # poll döngüsü; Ctrl+C ile durur
 python -m orchestrator status [WI-...]    # işler ya da bir işin audit log'u
-python -m orchestrator kill-switch on     # bütün session'ları ve merge'leri durdurur
+python -m orchestrator kill-switch on     # bütün session'ları ve merge'leri durdurur; açık PR'ların gate-policy sonucu yenilenir
+python -m orchestrator report             # M6 ölçümleri: iş başına süre, maliyet, müdahale, bulgu (audit log'dan, Markdown)
 ```
 
 Kayıtlar `FACTORY_HOME` klasöründe durur (varsayılan `~/.factory`): `factory.db` (work item'lar), `audit.jsonl` (audit log), `sessions/` (her session'ın workspace'i ve çıktısı).
@@ -54,12 +55,16 @@ Agent'lar varsayılan olarak bu makinede oturum açılmış `claude` hesabıyla 
 
 Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'ını onaylamak için PR'da *Review changes → Comment* ile `/approve`, düzeltme istemek için `/revise <istek>` yazılır.
 
+## Holdout (observe)
+
+Projenin `factory.yaml`'ında `holdout_repo` yazıyorsa ve `holdout` kuralı `off` değilse: spec merge olunca holdout writer, yalnızca spec'i görerek private holdout reposunun `wi/<WI>/holdout` branch'ine ek senaryolar yazar. CI yeşil olunca orchestrator o repodaki `holdout` workflow'unu ister; workflow projenin commit'ini kurar ve senaryoları çalıştırır. Sonuç proje PR'ına `factory/holdout` status'ü olarak yalnızca sayılarla yazılır (hangi senaryonun kaldığı audit log'dadır; agent'lara verilmez). Holdout hiçbir adımı tutmaz: session ya da koşu başarısız olursa `holdout.skipped` yazılır ve iş devam eder. Örnek holdout reposu: `tezgah-ai/factory-drill-fixture-holdout`.
+
 ## Kimlik modu
 
 `defaults/identity.yaml`, `mode`:
 
 *   `bootstrap` (şimdiki): GitHub App'ler kurulana kadar. Bütün yazmalar operator hesabının token'ıyla yapılır; rol, commit'in `Factory-Role` trailer'ından okunur. Kimlik **doğrulanmaz**: görev ayrımı gateway'in ön kontrolüne ve workspace görünürlüğüne dayanır. `identity-verified` kuralı bunu her PR'da raporlar.
-*   `apps` (hedef): her rol kendi GitHub App'iyle yazar ve `gate-policy` push eden App'e bakar.
+*   `apps` (hedef): her rol kendi GitHub App'iyle yazar ve `gate-policy` push eden App'e bakar. Gateway rolün installation token'ını `orchestrator/apptoken.py` ile üretir: `roles/agents.yaml`'da `app_id`, orchestrator host'unda `FACTORY_HOME/keys/<rol>.pem` (`pip install -e .[apps]`). Canlıda denenmedi; App'ler açılmadı.
 
 ## Kurallar
 
@@ -73,4 +78,4 @@ Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'
 *   Container ve egress izolasyonu yoktur; agent'ın araçları workspace klasörüyle sınırlanır ve agent komut çalıştıramaz (`limits.yaml`, `session.allow_bash`).
 *   Deploy adapter'ı ephemeral'dır: preview ve test environment'ı CI job'ının içinde yaşar.
 *   Work item kayıtları SQLite'tadır; orchestrator GitHub'ı poll eder.
-*   Tek repolu işler desteklenir. Holdout ve exploratory check henüz yoktur. Güvenlik taramaları GitHub'ın public repodaki ücretsiz taramalarıdır (`setup_repo.py --security`) ve `gate-policy`'nin `secret-scan` kuralıdır; ikisi de observe'dur.
+*   Tek repolu işler desteklenir. Exploratory check henüz yoktur. Güvenlik taramaları GitHub'ın public repodaki ücretsiz taramalarıdır (`setup_repo.py --security`) ve `gate-policy`'nin `secret-scan` kuralıdır; ikisi de observe'dur.

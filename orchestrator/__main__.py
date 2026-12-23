@@ -5,6 +5,7 @@
   python -m orchestrator kill-switch on|off|show       organization variable'ı
   python -m orchestrator resume WI                     park edilmiş işe `resume` label'ı ekler
   python -m orchestrator doctor                        kurulum kontrolü
+  python -m orchestrator report [--since TARİH]        M6 ölçümleri (audit log'dan, Markdown)
 
 Kayıtlar FACTORY_HOME klasöründe durur (varsayılan: ~/.factory).
 """
@@ -96,6 +97,10 @@ def cmd_kill(o: Orchestrator, a) -> int:
             except Exception:
                 pass  # yoksa sorun değil
     o.store.audit(None, "human", "kill_switch.set", {"value": a.value, "targets": targets, "repo_variables_removed": removed})
+    # Açık PR'ların gate-policy sonucu yeni değerle yenilenir: açılınca önceden geçmiş check başarısıza döner (M4),
+    # kapanınca switch yüzünden başarısız yazılmış sonuç düzelir. Orchestrator çalışmıyorken de geçerlidir.
+    time.sleep(3)
+    print(f"gate-policy {o.regate_open_prs('kill-switch ' + a.value)} açık PR'da yeniden istendi")
     return 0
 
 
@@ -159,7 +164,14 @@ def main(argv=None) -> int:
     rs = sub.add_parser("resume")
     rs.add_argument("work_item")
     sub.add_parser("doctor")
+    rp = sub.add_parser("report", help="M6 ölçümleri (audit log'dan)")
+    rp.add_argument("--since", default="", help="bu tarihten (ISO) sonra açılan işler")
+    rp.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "report":
+        from . import report
+        from .store import Store
+        return report.main(Store(home()), a.since, a.json)
     o = Orchestrator(home(), Policy())
     return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "doctor": cmd_doctor}[a.cmd](o, a)
 

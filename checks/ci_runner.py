@@ -114,6 +114,36 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str) ->
     return summary
 
 
+def run_holdout(fy: dict, tests: str, work_item: str, commit: str, reports: Path) -> dict:
+    """Holdout senaryolarını projenin bu commit'ine karşı çalıştırır (M5). Testler başka bir repodan gelir; proje onları görmez."""
+    summary: dict = {"schema": "factory/holdout-summary@1", "commit": commit, "work_item": work_item, "total": 0, "failed": [], "preview": {}}
+    env_name = f"preview-holdout-{work_item or 'ci'}"
+    healthy, url, steps = True, "", {}
+    for step in ("build", "deploy", "seed", "health", "url"):
+        r = adapter(fy, step, env_name, work_item, commit, reports)
+        steps[step] = r.get("ok", False)
+        url = r.get("url", url)
+        if not r.get("ok"):
+            healthy = False
+            break
+    summary["preview"] = {"environment": env_name, "health": healthy, "steps": steps}
+    if healthy:
+        report = reports / "holdout.xml"
+        summary["rc"] = sh(f'python -m pytest "{Path(tests).as_posix()}" -p no:cacheprovider -o junit_family=xunit1 --junitxml={report.as_posix()}', {"PREVIEW_URL": url})
+        try:
+            cases = list(ET.parse(report).getroot().iter("testcase"))
+        except Exception:
+            cases = []
+        summary["total"] = len(cases)
+        for c in cases:
+            if c.find("failure") is not None or c.find("error") is not None or c.find("skipped") is not None:
+                src = next((p.get("value") for p in c.iter("property") if p.get("name") == "holdout"), "")
+                summary["failed"].append({"test": c.get("name"), "example": src})
+    adapter(fy, "destroy", env_name, work_item, commit, reports)
+    summary["ok"] = healthy and summary["total"] > 0 and not summary["failed"]
+    return summary
+
+
 def run_deploy(fy: dict, env_name: str, commit: str, reports: Path, kill_switch: str | None) -> dict:
     from .gate_policy import kill_switch_on
     summary: dict = {"schema": "factory/deploy-summary@1", "environment": env_name, "commit": commit, "ok": False}
@@ -137,7 +167,8 @@ def main(argv=None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="ci-runner")
-    ap.add_argument("mode", choices=["ci", "deploy"])
+    ap.add_argument("mode", choices=["ci", "deploy", "holdout"])
+    ap.add_argument("--tests", default="", help="holdout modunda testlerin klasörü")
     ap.add_argument("--work-item", default="")
     ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     ap.add_argument("--branch", default=os.environ.get("GITHUB_HEAD_REF", ""))
@@ -153,6 +184,11 @@ def main(argv=None) -> int:
             wi = a.branch.split("/")[1]
         summary = run_ci(fy, wi, a.commit, reports, a.branch)
         (reports / "ci-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif a.mode == "holdout":
+        summary = run_holdout(fy, a.tests, a.work_item, a.commit, reports)
+        (reports / "holdout-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0   # observe: holdout sonucu job'ı kırmızı yapmaz; orchestrator özeti okur
     else:
         summary = run_deploy(fy, a.env, a.commit, reports, a.kill_switch)
         (reports / "deploy-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -50,6 +50,7 @@ class Orchestrator:
         self.org = self.policy.projects["org"]
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
+        self._apps = None
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
@@ -67,10 +68,49 @@ class Orchestrator:
             except Exception:
                 val = None  # okunamayan değer açık sayılır (G6)
             on = kill_switch_on(val)
-            if on != self._kill[1] or self._kill[0] == 0:
+            last = self.store.last_event("kill_switch")
+            prev = last["detail"].get("on") if last else None
+            if prev != on:   # yalnızca değişiklik yazılır: son kaydın zamanı switch'in son değiştiği andır
                 self.store.audit(None, "orchestrator", "kill_switch", {"on": on, "value": val})
+                if prev is not None and on:
+                    self.regate_open_prs("kill switch açıldı")
+                if not on:
+                    self._untracked_gate.clear()
             self._kill = (time.time(), on)
         return self._kill[1]
+
+    def kill_off_at(self) -> str:
+        """Kill switch'in en son kapandığı an (ISO); açıkken ya da kayıt yoksa ''."""
+        last = self.store.last_event("kill_switch")
+        return last["ts"] if last and last["detail"].get("on") is False else ""
+
+    def stale_after_kill(self, st: dict | None) -> bool:
+        """Sonuç başarısız ve kill switch kapanmadan önce yazılmış: switch yüzünden başarısız olmuş olabilir, yenilenir."""
+        off = self.kill_off_at()
+        return bool(st and off and st.get("state") != "success" and st.get("created_at") and ts(st["created_at"]) < ts(off))
+
+    def regate_open_prs(self, reason: str) -> int:
+        """Bütün açık PR'larda gate-policy'yi yeniden ister. Kill switch açılınca çağrılır: check'i önceden geçmiş PR'ın
+        sonucu da başarısıza döner ve required check merge'ü tutar (M4)."""
+        n = 0
+        for _, full in self.project_repos():
+            for pr in self.gh.paginate(f"repos/{full}/pulls", params={"state": "open"}):
+                try:
+                    self.gh.post(f"repos/{full}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr["number"])}})
+                    n += 1
+                except GitHubError as e:
+                    self.store.audit(None, "orchestrator", "error", {"where": "regate_open_prs", "pr": pr["number"], "error": str(e)[:200]})
+        self.store.audit(None, "orchestrator", "gate_policy.redispatched", {"reason": reason, "prs": n})
+        return n
+
+    def role_token(self, role: str, repo: str) -> str | None:
+        """apps modunda rolün App token'ı; bootstrap modunda None (operator token'ı kullanılır)."""
+        if self.policy.identity.get("mode") != "apps":
+            return None
+        if self._apps is None:
+            from .apptoken import AppTokens
+            self._apps = AppTokens(self.policy, self.home)
+        return self._apps.token(role, repo)
 
     def comment(self, repo: str, number: int, body: str) -> None:
         self.gh.post(f"repos/{repo}/issues/{number}/comments", {"body": f"{MARK}\n{body}"})
@@ -90,17 +130,18 @@ class Orchestrator:
                 return s
         return None
 
-    def set_status(self, repo: str, sha: str, context: str, ok: bool, description: str) -> None:
-        self.gh.post(f"repos/{repo}/statuses/{sha}", {"state": "success" if ok else "failure", "context": context, "description": description[:140]})
+    def set_status(self, repo: str, sha: str, context: str, ok: bool, description: str, role: str | None = None) -> None:
+        tok = self.role_token(role, repo) if role else None   # verdict'i rolün kendi kimliği yazar (apps modu)
+        (GitHub(tok) if tok else self.gh).post(f"repos/{repo}/statuses/{sha}", {"state": "success" if ok else "failure", "context": context, "description": description[:140]})
 
     def ci_run(self, repo: str, sha: str, workflow: str = "ci") -> dict | None:
         runs = self.gh.get(f"repos/{repo}/actions/runs", params={"head_sha": sha, "per_page": 50})["workflow_runs"]
         runs = [r for r in runs if r["name"] == workflow]
         return max(runs, key=lambda r: r["run_number"] * 100 + r["run_attempt"]) if runs else None
 
-    def reports(self, repo: str, run_id: int, dest: Path) -> bool:
+    def reports(self, repo: str, run_id: int, dest: Path, name: str = "factory-reports") -> bool:
         arts = self.gh.get(f"repos/{repo}/actions/runs/{run_id}/artifacts")["artifacts"]
-        art = next((a for a in arts if a["name"] == "factory-reports"), None)
+        art = next((a for a in arts if a["name"] == name), None)
         if not art:
             return False
 
@@ -124,11 +165,15 @@ class Orchestrator:
         wi.data["gate_dispatched"] = datetime.now(timezone.utc).isoformat()
         self.store.audit(wi.id, "orchestrator", "gate_policy.dispatched", {"pr": pr})
 
-    def gate_ok(self, wi: WorkItem, sha: str) -> bool | None:
+    def gate_ok(self, wi: WorkItem, sha: str, pr: int | None = None) -> bool | None:
         """Dispatch'ten sonra yazılmış gate-policy sonucu. None: henüz yok."""
         st = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["gate_policy"])
         since = wi.data.get("gate_dispatched")
         if st is None or (since and ts(st["created_at"]) < ts(since).replace(microsecond=0)):
+            return None
+        if pr and self.stale_after_kill(st):   # kill switch açıkken yazılmış başarısız sonuç kendiliğinden yenilenir
+            self.dispatch_gate(wi, pr)
+            self.store.save(wi)
             return None
         return st["state"] == "success"
 
@@ -184,23 +229,28 @@ class Orchestrator:
     def factory_yaml(self, repo: Repo) -> dict:
         return yaml.safe_load(repo.git("show", "origin/main:factory.yaml"))
 
-    def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None) -> sessions.SessionResult | None:
-        """Bir agent session'ı çalıştırır. Budget cap ve kill switch burada uygulanır."""
+    def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *,
+                table=None, optional: bool = False) -> sessions.SessionResult | None:
+        """Bir agent session'ı çalıştırır. Budget cap ve kill switch burada uygulanır.
+        optional: session başarısız olursa iş park edilmez ve yeniden denenmez (observe adımları: holdout)."""
         repo = self.repo(wi.repo)
         repo.sync()
         fy = self.factory_yaml(repo)
         budget = factory_yaml.effective_budget(fy, self.policy)
         if wi.cost_usd >= budget:
-            self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
+            if not optional:
+                self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
         self.store.audit(wi.id, role, "session.started", {"branch": branch, "model": self.policy.role(role)["models"][0]})
-        res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=self.policy.path_table(fy), role_name=role,
+        res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role,
                                    work_item=wi.id, task=task, inputs=inputs, branch=branch)
         wi.cost_usd += res.cost_usd
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
                                                            "seconds": res.seconds, "error": res.error, "total_cost_usd": round(wi.cost_usd, 4)})
+        if not res.ok and optional:
+            return None
         if not res.ok:
             fails = wi.data["session_failures"] = wi.data.get("session_failures", 0) + 1
             if fails >= self.policy.limits["session"]["lost_session_restarts"]:
@@ -246,7 +296,10 @@ class Orchestrator:
                 if mode == "members" and not self.policy.human_roles(user_id=pr["user"]["id"]):
                     continue
                 sha = pr["head"]["sha"]
-                if time.time() - self._untracked_gate.get(sha, 0) < lim["ci_wait_minutes"] * 60 or self.status(full, sha, ctx) is not None:
+                if time.time() - self._untracked_gate.get(sha, 0) < lim["ci_wait_minutes"] * 60:
+                    continue
+                st = self.status(full, sha, ctx)
+                if st is not None and not self.stale_after_kill(st):
                     continue
                 self.gh.post(f"repos/{full}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr["number"])}})
                 self._untracked_gate[sha] = time.time()
@@ -354,7 +407,7 @@ class Orchestrator:
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy)
+        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo))
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
         if not wi.data.get("spec_pr"):
@@ -384,7 +437,7 @@ class Orchestrator:
             return self.store.transition(wi, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
         cmd = self.policy.identity["approve_command"]
         if wi.step == "gate":
-            ok = self.gate_ok(wi, sha)
+            ok = self.gate_ok(wi, sha, pr_no)
             green = self.checks_green(wi.repo, sha)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
@@ -463,6 +516,14 @@ class Orchestrator:
         self.clear_wait(wi)
         dest = Path(tempfile.mkdtemp(prefix="factory-reports-"))
         self.reports(wi.repo, run["id"], dest)
+        if wi.data.get("ci_audited") != f"{run['id']}/{run.get('run_attempt')}":   # her koşu bir kez yazılır (M6: flaky oranı)
+            flaky = []
+            try:
+                flaky = json.loads((dest / "ci-summary.json").read_text(encoding="utf-8")).get("acceptance", {}).get("flaky", [])
+            except Exception:
+                pass
+            wi.data["ci_audited"] = f"{run['id']}/{run.get('run_attempt')}"
+            self.store.audit(wi.id, "orchestrator", "ci.result", {"sha": sha, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
         return run, dest
 
     def s_tests_red(self, wi: WorkItem, issue: dict) -> None:
@@ -517,6 +578,8 @@ class Orchestrator:
                 self.store.transition(wi, "tests_red", "", value)
             return
         repo.sync()
+        if self.holdout_repo(wi) and "holdout" not in wi.data:
+            return self.write_holdout(wi)   # bir tick'te bir session: test writer sonraki tick'te başlar
         _, ch = self.change(wi)
         task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
                 f"Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz.\n"
@@ -532,13 +595,94 @@ class Orchestrator:
             if self.bump(wi, "tests_fix", why):
                 self.store.save(wi)
             return
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy)
+        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
         if not wi.data.get("work_pr"):
             body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: #{wi.issue}\nSpec: #{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
             wi.data["work_pr"] = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})["number"]
         wi.data["work_head"], wi.data["feedback"] = sha, ""
         self.clear_wait(wi)
         self.store.transition(wi, "tests_red", "ci", f"testler push edildi ({sha[:7]})")
+
+    # --- holdout (M5; observe) ---------------------------------------------------------------------
+    # Holdout senaryoları projenin private holdout reposunda durur; test writer, coder, verifier ve code reviewer görmez.
+    # Holdout hiçbir adımı tutmaz: session ya da koşu başarısız olursa audit log'a yazılır ve iş devam eder.
+    def holdout_repo(self, wi: WorkItem) -> str | None:
+        if self.policy.mode("holdout") == "off":
+            return None
+        name = self.factory_yaml(self.repo(wi.repo)).get("holdout_repo")
+        return f"{self.org}/{name}" if name else None
+
+    def write_holdout(self, wi: WorkItem) -> None:
+        full = self.holdout_repo(wi)
+        hrepo = self.repo(full)
+        branch = f"wi/{wi.id}/holdout"
+        lim = self.policy.limits["holdout"]
+        wi.data["holdout"] = {"repo": full}
+        try:
+            hrepo.sync()
+            _, ch = self.change(wi)
+            guide = {"holdout-" + n: hrepo.git("show", f"origin/main:{n}", check=False) for n in ("README.md", "conftest.py")}
+            task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
+                    f"Testlerini `repo/holdout/{ch.id}/` klasörüne yaz. Sınırlar: acceptance example başına en çok {lim['per_example']}, "
+                    f"toplamda en çok {lim['per_work_item']} holdout senaryosu.\n"
+                    "Holdout reposunun kuralları `input/holdout-README.md`, testlerin kullanacağı fixture'lar `input/holdout-conftest.py` dosyasında.")
+            res = self.session(wi, "holdout-writer", task, guide, table=sessions.HoldoutTable(self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))), optional=True)
+            if res is None or res.request.get("type") != "done" or res.violations or not res.changed:
+                why = "session başarısız" if res is None else (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:300] or "değişiklik yok")
+                wi.data["holdout"]["skipped"] = why
+                self.store.audit(wi.id, "holdout-writer", "holdout.skipped", {"reason": why})
+            else:
+                count = sum(len(re.findall(r"^def test_", (res.workspace / "repo" / f).read_text(encoding="utf-8"), re.M)) for f in res.changed if f.endswith(".py"))
+                sha = sessions.push(res, hrepo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"holdout: {ch.id}", policy=self.policy, token=self.role_token(res.role, hrepo.full_name))
+                wi.data["holdout"].update(branch=branch, sha=sha, tests_dir=f"holdout/{ch.id}", scenarios=count)
+                self.store.audit(wi.id, "holdout-writer", "holdout.written", {"repo": full, "branch": branch, "sha": sha, "scenarios": count,
+                                                                             "over_limit": count > lim["per_work_item"]})
+        except Exception as e:
+            wi.data["holdout"]["skipped"] = f"{type(e).__name__}: {e}"[:300]
+            self.store.audit(wi.id, "orchestrator", "holdout.skipped", {"reason": wi.data["holdout"]["skipped"]})
+        self.store.save(wi)
+
+    def dispatch_holdout(self, wi: WorkItem, sha: str) -> None:
+        h = wi.data.get("holdout") or {}
+        if not h.get("branch") or self.policy.mode("holdout") == "off":
+            return
+        try:
+            self.gh.post(f"repos/{h['repo']}/actions/workflows/holdout.yml/dispatches",
+                         {"ref": "main", "inputs": {"project_repo": wi.repo, "sha": sha, "branch": h["branch"], "tests": h["tests_dir"], "work_item": wi.id}})
+            h.update(run_sha=sha, dispatched=datetime.now(timezone.utc).isoformat())
+            self.store.audit(wi.id, "orchestrator", "holdout.dispatched", {"sha": sha, "repo": h["repo"]})
+        except GitHubError as e:
+            self.store.audit(wi.id, "orchestrator", "holdout.skipped", {"reason": f"koşu istenemedi: {e}"[:300]})
+
+    def holdout_result(self, wi: WorkItem, sha: str) -> bool:
+        """Holdout koşusunun sonucunu PR'ın head SHA'sına `factory/holdout` status'ü olarak yazar. True: beklemek bitti.
+        Public PR'a yalnızca sayılar yazılır; başarısız senaryoların adları audit log'da kalır (agent'lara verilmez)."""
+        h = wi.data["holdout"]
+        title = f"holdout {wi.id} {sha}"
+        runs = self.gh.get(f"repos/{h['repo']}/actions/runs", params={"event": "workflow_dispatch", "per_page": 30})["workflow_runs"]
+        run = next((r for r in runs if r.get("display_title") == title), None)
+        if run is None or run["status"] != "completed":
+            waited = time.time() - ts(h["dispatched"]).timestamp() > self.policy.limits["holdout"].get("wait_minutes", 10) * 60
+            if waited:
+                self.store.audit(wi.id, "orchestrator", "holdout.skipped", {"reason": "koşu beklenen sürede bitmedi", "sha": sha})
+                h["run_sha"] = None
+                self.store.save(wi)
+            return waited
+        dest = Path(tempfile.mkdtemp(prefix="factory-holdout-"))
+        summary = {}
+        try:
+            self.reports(h["repo"], run["id"], dest, name="holdout-reports")
+            summary = json.loads((dest / "holdout-summary.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        total, failed = summary.get("total", 0), summary.get("failed", [])
+        ok = bool(summary) and summary.get("preview", {}).get("health", False) and total > 0 and not failed
+        desc = f"{total - len(failed)}/{total} holdout senaryosu geçti" if summary and total else "holdout çalıştırılamadı"
+        self.set_status(wi.repo, sha, self.policy.identity["status_contexts"]["holdout"], ok, desc + " (observe)")
+        h.update(result={"sha": sha, "ok": ok, "total": total, "failed": len(failed)}, run_sha=None)
+        self.store.audit(wi.id, "orchestrator", "holdout.result", {"sha": sha, "ok": ok, "total": total, "failed": failed, "run": run["html_url"]})
+        self.store.save(wi)
+        return True
 
     # --- build -----------------------------------------------------------------------------
     def s_build(self, wi: WorkItem, issue: dict) -> None:
@@ -552,6 +696,7 @@ class Orchestrator:
             run, rdir = got
             if run["conclusion"] == "success":
                 wi.data["feedback"] = ""
+                self.dispatch_holdout(wi, sha)
                 return self.store.transition(wi, "verify", "", "ci yeşil")
             repo.sync()
             fb = f"CI başarısız (commit {sha[:7]}).\n\n" + self.junit_digest(rdir, self.factory_yaml(repo))
@@ -583,7 +728,7 @@ class Orchestrator:
             if self.bump(wi, "build", why + ("\n\n" + wi.data.get("feedback", ""))):
                 self.store.save(wi)
             return
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy)
+        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
         wi.data["work_head"] = sha
         self.clear_wait(wi)
         self.store.transition(wi, "build", "ci", f"kod push edildi ({sha[:7]})")
@@ -594,7 +739,7 @@ class Orchestrator:
         repo = self.repo(wi.repo)
         ctx = self.policy.identity["verdict_contexts"]
         if wi.step == "gate":
-            ok, green = self.gate_ok(wi, sha), self.checks_green(wi.repo, sha)
+            ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
                     self.park(wi, "gate-policy sonucu beklenen sürede gelmedi")
@@ -609,6 +754,12 @@ class Orchestrator:
                 wi.data["merge_sha"] = merged
                 self.store.transition(wi, "merged_test", "", "work item PR'ı merge oldu")
             return
+        if wi.step == "holdout":
+            if not self.holdout_result(wi, sha):
+                return
+            self.dispatch_gate(wi, pr_no)
+            self.clear_wait(wi)
+            return self.store.transition(wi, "verify", "gate", "holdout raporu yazıldı")
         if wi.step == "test_fix":
             # Verify yalnızca testleri reddetti: test writer bulguları giderir (kodu görmez). tests_red'den sonraki
             # test değişikliğidir; audit log'a ayrı event olarak yazılır ve verify baştan çalışır.
@@ -623,7 +774,7 @@ class Orchestrator:
                 return
             if res.request["type"] != "done" or res.violations or not (res.changed or res.deleted):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
-            new = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy)
+            new = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
             self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"sha": new, "previous": sha, "changed": res.changed, "deleted": res.deleted})
             wi.data["work_head"], wi.data["feedback"] = new, ""
             self.clear_wait(wi)
@@ -659,7 +810,7 @@ class Orchestrator:
             if role == "code-reviewer":  # eşik veridir
                 floor = SEVERITY.index(self.policy.limits["code_reviewer"]["fail_severity"])
                 passed = not any(SEVERITY.index(f["severity"]) >= floor and f["category"] != "out_of_scope_note" for f in v["findings"])
-            self.set_status(wi.repo, sha, ctx[role], passed, v["summary"])
+            self.set_status(wi.repo, sha, ctx[role], passed, v["summary"], role=role)
             rows = "\n".join(f"| {f['severity']} | {f['category']} | {f.get('target', '')} | `{f.get('path', '')}`{':' + str(f['line']) if f.get('line') else ''} | {f['summary']} |" for f in v["findings"])
             self.comment(wi.repo, pr_no, f"### {'✅' if passed else '❌'} {role}: {v['summary']}\n\n" + (
                 "| Seviye | Kategori | Hedef | Yer | Bulgu |\n| :-- | :-- | :-- | :-- | :-- |\n" + rows if rows else "Bulgu yok.") + f"\n\n<sub>commit `{sha[:7]}`</sub>")
@@ -667,8 +818,10 @@ class Orchestrator:
             if not passed:
                 failures.append((role, v))
         if not failures:
-            self.dispatch_gate(wi, pr_no)
             self.clear_wait(wi)
+            if (wi.data.get("holdout") or {}).get("run_sha") == sha:
+                return self.store.transition(wi, "verify", "holdout", "verifier ve code reviewer geçti; holdout raporu bekleniyor")
+            self.dispatch_gate(wi, pr_no)
             return self.store.transition(wi, "verify", "gate", "verifier ve code reviewer geçti")
         fb = "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
             f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in v["findings"]) for role, v in failures)
@@ -715,7 +868,7 @@ class Orchestrator:
                     raise RuntimeError(f"openspec archive başarısız: {(p.stdout + p.stderr)[-600:]}")
             try:
                 sha = repo.commit_and_push(branch, "origin/main", apply, f"archive: {change_id}\n\nFactory-Work-Item: {wi.id}\nFactory-Role: archive\n",
-                                           ("factory archive", self.policy.identity["bootstrap_commit_email"]))
+                                           ("factory archive", self.policy.identity["bootstrap_commit_email"]), token=self.role_token("archive", wi.repo))
             except Exception as e:
                 if self.bump(wi, "archive", str(e)):
                     self.store.save(wi)
@@ -730,7 +883,7 @@ class Orchestrator:
             sha, pr_no = wi.data["archive_head"], wi.data["archive_pr"]
             if self.gh.get(f"repos/{wi.repo}/pulls/{pr_no}")["merged"]:
                 return self.finish(wi)
-            ok, green = self.gate_ok(wi, sha), self.checks_green(wi.repo, sha)
+            ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "archive"):
                     self.park(wi, f"archive PR'ının kontrolleri beklenen sürede gelmedi (#{pr_no})")

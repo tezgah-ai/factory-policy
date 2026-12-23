@@ -9,7 +9,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "cryptography>=42"]
+apps = ["cryptography>=42"]   # identity.mode: apps (orchestrator/apptoken.py)
 
 [tool.setuptools.packages.find]
 include = ["checks*", "orchestrator*"]

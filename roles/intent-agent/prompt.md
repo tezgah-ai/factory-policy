@@ -34,6 +34,11 @@ open_questions: []       # onaya giden change'de boş olmalı
 - **Protected rule'lar**: `factory.yaml`'da kural yoksa `Yok`.
 - **Davranış değişiklikleri**: `Yok`.
 
+**Mevcut davranışı değiştiriyor musun?** Yeni senaryolarını yazmadan önce her biri için sor: bu girdiyle sistem **bugün** ne cevap veriyor (`repo/` altındaki kodu ve `openspec/specs/`'i oku)? Bugün başarılı bir cevap veren bir girdinin cevabını değiştiriyorsan (örnek: bugün `"Merhaba,  Ada !"` dönen istek artık `"Merhaba, Ada!"` dönecek) bu, mevcut hiçbir acceptance example bozulmasa da bir davranış değişikliğidir. O zaman:
+
+- "Etki analizi → Mevcut durum"a o girdinin bugünkü cevabını kanıtıyla yaz ve "Değişecekler ve eklenecekler"de değiştiğini açıkça söyle.
+- `outbox/pr.md`'nin ilk satırına **"Mevcut davranışı değiştirir: ..."** yaz; onaylayan kişi bunu bilerek onaylamalıdır.
+
 ### 3. `specs/<capability>/spec.md` (spec delta'sı)
 
 ```markdown
