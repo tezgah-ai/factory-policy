@@ -69,6 +69,11 @@ class Policy:
         return self._y("projects.yaml")
 
     @cached_property
+    def secret_patterns(self) -> list[dict]:
+        f = self.root / "defaults" / "secret-patterns.yaml"
+        return (load_yaml(f) or {}).get("patterns", []) if f.is_file() else []
+
+    @cached_property
     def versions(self) -> dict:
         return self._y("versions.yaml")
 

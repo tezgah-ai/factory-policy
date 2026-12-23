@@ -13,6 +13,7 @@ rounds:                           # döngü sınırları; aşılınca iş park e
   tests_fix: 3                    # invalid red sonrası test writer turu
   build: 5                        # CI kırmızı ya da verify reddi sonrası coder turu
   archive: 3
+  verify_test_fix: 1              # verify'ın yalnızca testleri hedefleyen reddinden sonra test writer turu; 0: iş park edilir
 nondeterministic_repeat_min: 3
 holdout:
   per_example: 1
@@ -25,4 +26,6 @@ orchestrator:
   poll_seconds: 30
   kill_switch_variable: FACTORY_KILL_SWITCH
   kill_switch_cache_seconds: 30
+  kill_switch_repo_variables: false   # true: variable proje repolarına da yazılır (Free planda private repo organization variable'ını okuyamaz)
+  human_pr_gate: members          # insan PR'larında gate-policy'yi kim için ister: off | members (humans.yaml) | all
   ci_wait_minutes: 20             # bir CI sonucunun beklenme süresi; aşılınca iş park edilir

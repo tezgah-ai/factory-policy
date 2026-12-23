@@ -360,3 +360,59 @@ def test_missing_report_is_invalid(tmp_path):
 def test_change_helpers(tmp_path):
     ch = Change(H.approved_base(tmp_path), H.CHANGE)
     assert ch.task_numbers() == ["1.1", "1.2"] and ch.task_repos() == ["demo"]
+
+
+# --- archive-bytes, secret-scan ----------------------------------------------------------
+
+def archive_data(tmp_path):
+    base = H.approved_base(tmp_path / "base")
+    d = f"openspec/changes/{H.CHANGE}"
+    files = [{"filename": f"{d}/intent.yaml", "status": "removed"},
+             {"filename": f"openspec/changes/archive/2026-12-22-{H.CHANGE}/intent.yaml", "status": "added"}]
+    c = Commit("a" * 40, f"archive\n\nFactory-Work-Item: {H.WI}\nFactory-Role: archive\n", ["p"], files, H.OPERATOR)
+    data = prdata(tmp_path, [c], branch=f"wi/{H.WI}/archive", pr_tree=base, base_tree=base)
+    data.files = files
+    return data
+
+
+def test_archive_bytes_same_ignores_date(tmp_path):
+    from checks.archive_replay import openspec_tree
+    data = archive_data(tmp_path)
+    tree = openspec_tree(data.pr_dir)
+    tree[f"openspec/changes/archive/2026-12-22-{H.CHANGE}/x.md"] = b"x"
+    (data.pr_dir / f"openspec/changes/archive/2026-12-23-{H.CHANGE}").mkdir(parents=True)
+    (data.pr_dir / f"openspec/changes/archive/2026-12-23-{H.CHANGE}/x.md").write_bytes(b"x")
+    data.archive_replay = lambda cid: tree
+    res = evaluate(data, P)
+    assert [i.status for i in res.items if i.rule == "archive-bytes"] == ["pass"], res.markdown()
+
+
+def test_archive_bytes_difference_is_observed(tmp_path):
+    from checks.archive_replay import openspec_tree
+    data = archive_data(tmp_path)
+    tree = openspec_tree(data.pr_dir)
+    tree["openspec/specs/greeting/spec.md"] = b"baska icerik"
+    data.archive_replay = lambda cid: tree
+    res = evaluate(data, P)
+    item = next(i for i in res.items if i.rule == "archive-bytes")
+    assert item.status == "observe" and "openspec/specs/greeting/spec.md" in item.message and res.ok
+
+
+def test_archive_bytes_cli_error_is_reported(tmp_path):
+    data = archive_data(tmp_path)
+
+    def boom(cid):
+        raise RuntimeError("cli yok")
+    data.archive_replay = boom
+    assert next(i for i in evaluate(data, P).items if i.rule == "archive-bytes").status == "observe"
+
+
+def test_secret_scan_reports_pattern_not_value(tmp_path):
+    from checks.gate_policy import secret_hits
+    token = "gh" + "p_" + "a" * 36   # parçalı yazılır: gerçek bir token deseni repoya girmesin
+    hits = secret_hits({"services/api/src/app/x.py": f"TOKEN = '{token}'", "README.md": "temiz"}, P)
+    assert hits == [("services/api/src/app/x.py", "github-token")]
+    c = commit("c" * 40, ["services/api/src/app/x.py"], role="coder")
+    data = work_pr(tmp_path, [c], patches={"services/api/src/app/x.py": f"+TOKEN = '{token}'"})
+    item = next(i for i in evaluate(data, P).items if i.rule == "secret-scan")
+    assert item.status == "observe" and token not in item.message

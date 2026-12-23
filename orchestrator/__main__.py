@@ -62,12 +62,16 @@ def cmd_status(o: Orchestrator, a) -> int:
 
 
 def cmd_kill(o: Orchestrator, a) -> int:
-    """Organization variable'ını ve her proje reposunun aynı adlı variable'ını yazar.
+    """Organization variable'ını yazar. Public repolar onu okur (2026-12-23 denemesi).
 
-    Repo variable'ı gerekir çünkü Free planda private repolar organization variable'ını okuyamaz.
+    `kill_switch_repo_variables: true` ise her proje reposunun aynı adlı variable'ı da yazılır (Free planda private
+    repo organization variable'ını okuyamaz). false ise repo variable'ı silinir: repo değeri organizasyon değerini gölgeler.
     """
-    name = o.policy.limits["orchestrator"]["kill_switch_variable"]
-    targets = [f"orgs/{o.org}"] + [f"repos/{full}" for _, full in o.project_repos()]
+    lim = o.policy.limits["orchestrator"]
+    name = lim["kill_switch_variable"]
+    repos = [f"repos/{full}" for _, full in o.project_repos()]
+    per_repo = lim.get("kill_switch_repo_variables", False)
+    targets = [f"orgs/{o.org}"] + (repos if per_repo or a.value == "show" else [])
     if a.value == "show":
         for t in targets:
             try:
@@ -83,7 +87,15 @@ def cmd_kill(o: Orchestrator, a) -> int:
             if t.startswith("orgs/"):
                 body["visibility"] = "all"
             o.gh.post(f"{t}/actions/variables", body)
-    o.store.audit(None, "human", "kill_switch.set", {"value": a.value, "targets": targets})
+    removed = []
+    if not per_repo:
+        for t in repos:
+            try:
+                o.gh.delete(f"{t}/actions/variables/{name}")
+                removed.append(t)
+            except Exception:
+                pass  # yoksa sorun değil
+    o.store.audit(None, "human", "kill_switch.set", {"value": a.value, "targets": targets, "repo_variables_removed": removed})
     return 0
 
 

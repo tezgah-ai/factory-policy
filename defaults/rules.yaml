@@ -21,4 +21,6 @@ rules:
   # Faz 1'de observe başlayanlar
   task-unit-tests: observe
   holdout: observe
+  archive-bytes: observe       # archive PR'ı pin'li OpenSpec CLI'ın main'de ürettiği sonuçla byte byte aynı mı
+  secret-scan: observe         # PR'ın eklediği satırlarda bilinen secret desenleri
   identity-verified: observe   # bootstrap modunda kimlik trailer'dan okunur; apps modunda enforce'a alınır

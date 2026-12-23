@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
-from .. import acceptance_coverage, factory_yaml
+from .. import acceptance_coverage, archive_replay, factory_yaml
 from ..common.identity import Identity, Who
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
@@ -46,6 +47,7 @@ class PRData:
     base_dir: Path
     kill_switch: str | None = None   # None: okunamadı
     intent_lint: Result | None = field(default=None)
+    archive_replay: Callable[[str], dict[str, bytes]] | None = None   # change_id -> pin'li CLI'ın main'de ürettiği openspec/ ağacı
 
     @property
     def head_sha(self) -> str:
@@ -66,6 +68,12 @@ def added_lines(files: list[dict]) -> dict[str, str]:
         patch = f.get("patch") or ""
         out[f["filename"]] = "\n".join(ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     return out
+
+
+def secret_hits(plus: dict[str, str], policy: Policy) -> list[tuple[str, str]]:
+    """(dosya, desen adı) çiftleri. Eşleşen değer döndürülmez."""
+    pats = [(p["id"], re.compile(p["regex"])) for p in policy.secret_patterns]
+    return sorted({(path, pid) for path, text in plus.items() for pid, rx in pats if rx.search(text)})
 
 
 def kill_switch_on(value: str | None) -> bool:
@@ -202,6 +210,14 @@ def evaluate(d: PRData, policy: Policy) -> Result:
             errs = [f"okunamadı: {e}"]
         res.add("roles-valid", not errs, "; ".join(errs[:6]), mode=M("roles-valid"), file="roles/agents.yaml")
 
+    # --- secret-scan (her türde; rapor secret'ı yazmaz) ---------------------------------------------
+    if M("secret-scan") != "off":
+        hits = secret_hits(added_lines(d.files), policy)
+        for path, pid in hits[:10]:
+            res.add("secret-scan", False, f"eklenen satırda `{pid}` desenine uyan bir değer var", mode=M("secret-scan"), file=path)
+        if not hits:
+            res.add("secret-scan", True)
+
     if kind == "human":
         res.notes.append("İnsan PR'ı: tek onaycı modunda onay merge'ün kendisidir (F2, Onay modu). Verifier ve code reviewer verdict'i aranmaz; CI required kalır.")
         return res
@@ -248,7 +264,13 @@ def evaluate(d: PRData, policy: Policy) -> Result:
         wrong = [f for f in arch if not re.match(rf"^openspec/changes/archive/\d{{4}}-\d{{2}}-\d{{2}}-{re.escape(change.id)}/", f)]
         res.add("spec-integrity", not (foreign or not_removed or wrong),
                 f"archive PR'ı yalnızca kendi change'ini (`{change.id}`) taşır; yabancı: {foreign[:3]}, taşınmayan: {not_removed[:3]}, yanlış arşiv yolu: {wrong[:3]}", mode=M("spec-integrity"))
-        res.notes.append("spec-integrity: archive sonucunun pin'li CLI ile byte karşılaştırması MVP'de yok (bilinen açık).")
+        if d.archive_replay is not None and M("archive-bytes") != "off":
+            try:
+                diff = archive_replay.compare(d.archive_replay(change.id), archive_replay.openspec_tree(d.pr_dir), change.id)
+                res.add("archive-bytes", not diff, f"archive PR'ının içeriği pin'li CLI'ın main'de ürettiği sonuçtan farklı: {diff[:5]}",
+                        mode=M("archive-bytes"), ok_message="pin'li CLI ile aynı")
+            except Exception as e:
+                res.add("archive-bytes", False, f"pin'li CLI main'de çalıştırılamadı: {str(e)[:200]}", mode=M("archive-bytes"))
     else:
         res.add("spec-integrity", not touched_changes,
                 f"onaylı change yalnızca yeni bir spec PR'ı ve yeni onayla değişir (`approved-change-untouched`): {touched_changes[:4]}", mode=M("spec-integrity"))

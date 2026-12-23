@@ -19,6 +19,7 @@ from pathlib import Path
 from ..common.github import GitHub, GitHubError
 from ..common.policy import Policy
 from ..common.result import Result
+from .. import archive_replay
 from . import Commit, PRData, evaluate
 
 MARKER = "<!-- factory:gate-policy -->"
@@ -132,6 +133,7 @@ def run_one(gh: GitHub, policy: Policy, repo: str, number: int, kill_switch: str
     data = collect(gh, repo, number, workdir, kill_switch)
     if data.pr["state"] != "open":
         return Result("gate-policy", notes=[f"PR #{number} açık değil; değerlendirilmedi"])
+    data.archive_replay = lambda change_id: archive_replay.replay(data.base_dir, change_id, str(policy.versions["openspec"]))
     res = evaluate(data, policy)
     sc = policy.identity["status_contexts"]
     run_url = None
