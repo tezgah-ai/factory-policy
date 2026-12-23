@@ -331,6 +331,7 @@ class Orchestrator:
             pr = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"spec: {issue['title']}", "head": branch, "base": "main", "body": body})
             wi.data["spec_pr"] = pr["number"]
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
+        self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
         self.clear_wait(wi)
         self.store.transition(wi, "intent", "lint", f"spec push edildi ({sha[:7]})")
 
@@ -666,7 +667,8 @@ class Orchestrator:
                 return
             pr = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"archive: {change_id}", "head": branch, "base": "main",
                                                          "body": f"`{change_id}` change'i arşive taşınır ve spec'i `openspec/specs/` altına işlenir.\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"})
-            wi.data.update(archive_pr=pr["number"], archive_head=sha, gate_dispatched=None)
+            wi.data.update(archive_pr=pr["number"], archive_head=sha)
+            self.dispatch_gate(wi, pr["number"])
             self.clear_wait(wi)
             return self.store.transition(wi, "deployed_test", "archive_ci", f"archive PR'ı açıldı (#{pr['number']})")
         if wi.step == "archive_ci":
