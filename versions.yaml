@@ -1,0 +1,4 @@
+# Pin'li araç sürümleri. Kontroller ve archive job aynı pin'i kullanır (F1).
+openspec: "2.4.1"
+python: "3.12"
+node: "22"

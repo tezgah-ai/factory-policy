@@ -1,0 +1,94 @@
+"""Orchestrator host'undaki git işlemleri. Token yalnızca burada kullanılır; agent workspace'ine girmez.
+
+Her repo için bir önbellek clone'u tutulur. Workspace'e dosyalar `git archive` ile, `.git` olmadan çıkarılır.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+
+class GitError(RuntimeError):
+    pass
+
+
+class Repo:
+    def __init__(self, full_name: str, home: Path, token: str):
+        self.full_name, self.token = full_name, token
+        self.dir = Path(home) / "repos" / full_name.replace("/", "__")
+        self._auth = ["-c", "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode(),
+                      "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "credential.helper="]
+
+    def git(self, *args, cwd: Path | None = None, check: bool = True, auth: bool = False) -> str:
+        cmd = ["git", *(self._auth if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]), *args]
+        p = subprocess.run(cmd, cwd=cwd or self.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if check and p.returncode != 0:
+            raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[:400].replace(self.token, '***')}")
+        return p.stdout
+
+    def sync(self) -> None:
+        if not (self.dir / ".git").is_dir():
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.git("init", "-q")
+            self.git("remote", "add", "origin", f"https://github.com/{self.full_name}.git")
+        self.git("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", auth=True)
+
+    def has_branch(self, branch: str) -> bool:
+        return bool(self.git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False).strip())
+
+    def sha(self, ref: str) -> str:
+        return self.git("rev-parse", ref).strip()
+
+    def files(self, ref: str) -> list[str]:
+        return [f for f in self.git("ls-tree", "-r", "--name-only", "-z", ref).split("\0") if f]
+
+    def export(self, ref: str, dest: Path, keep=lambda path: True) -> list[str]:
+        """ref'teki dosyaları `keep` süzgecinden geçirerek dest'e çıkarır. Çıkarılan yolları döndürür."""
+        dest.mkdir(parents=True, exist_ok=True)
+        p = subprocess.run(["git", "archive", "--format=zip", ref], cwd=self.dir, capture_output=True)
+        if p.returncode != 0:
+            raise GitError(f"git archive {ref}: {p.stderr.decode('utf-8', 'replace')[:300]}")
+        out = []
+        with zipfile.ZipFile(io.BytesIO(p.stdout)) as z:
+            for info in z.infolist():
+                if info.is_dir() or not keep(info.filename):
+                    continue
+                target = dest / info.filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(z.read(info))
+                out.append(info.filename)
+        return out
+
+    def diff(self, base: str, head: str, paths: list[str] | None = None) -> str:
+        return self.git("diff", f"{base}...{head}", "--", *(paths or ["."]))
+
+    def changed_files(self, base: str, head: str) -> list[str]:
+        return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
+
+    def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str]) -> str | None:
+        """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,
+        commit'ler ve push eder. Değişiklik yoksa None döner."""
+        wt = self.dir.parent / (self.dir.name + "__wt")
+        if wt.exists():
+            self.git("worktree", "remove", "--force", str(wt), check=False)
+            shutil.rmtree(wt, ignore_errors=True)
+        self.git("worktree", "prune")
+        start = f"origin/{branch}" if self.has_branch(branch) else base_ref
+        self.git("worktree", "add", "-q", "--detach", str(wt), start)
+        try:
+            apply(wt)
+            self.git("add", "-A", cwd=wt)
+            if not self.git("status", "--porcelain", cwd=wt).strip():
+                return None
+            self.git("-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}", "commit", "-q", "-m", message, cwd=wt)
+            sha = self.git("rev-parse", "HEAD", cwd=wt).strip()
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt, auth=True)
+            self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", auth=True)
+            return sha
+        finally:
+            self.git("worktree", "remove", "--force", str(wt), check=False)
+            shutil.rmtree(wt, ignore_errors=True)

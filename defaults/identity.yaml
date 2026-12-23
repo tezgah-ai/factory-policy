@@ -1,0 +1,24 @@
+# Kimlik modu.
+#   apps:      her rol kendi GitHub App'iyle yazar; gate-policy push eden App'e bakar (F3, hedef).
+#   bootstrap: App'ler kurulana kadar. Bütün yazmalar operator hesabının token'ıyla yapılır;
+#              rol commit'in `Factory-Role` trailer'ından okunur. Kimlik DOĞRULANMAZ; görev ayrımı
+#              yalnızca gateway'in ön kontrolüne ve workspace görünürlüğüne dayanır.
+# bootstrap geçicidir: App'ler kurulunca `mode: apps` yapılır ve `identity-verified` kuralı enforce olur.
+schema: factory/identity@1
+mode: bootstrap
+bootstrap_operators:
+  - login: sahinaksoy
+    id: 34480726
+# bootstrap modunda gateway commit'lerinin author e-postası (operator hesabının noreply adresi)
+bootstrap_commit_email: "34480726+sahinaksoy@users.noreply.github.com"
+# GitHub Actions'ın kendi App'i; ci ve gate-policy sonuçlarını bu kimlik yazar.
+actions_app_slug: github-actions
+verdict_contexts:
+  verifier: factory/verifier
+  code-reviewer: factory/code-reviewer
+status_contexts:
+  gate_policy: gate-policy
+  intent_lint: intent-lint
+  tests_red: tests-red
+  holdout: factory/holdout
+approve_command: "/approve"     # bootstrap modunda nokta 1 onayı: head SHA'da bu satırla başlayan review

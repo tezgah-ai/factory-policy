@@ -1,0 +1,107 @@
+"""Küçük bir GitHub REST istemcisi (yalnızca standart kütüphane)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class GitHubError(RuntimeError):
+    def __init__(self, status: int, method: str, path: str, body: str):
+        super().__init__(f"GitHub {method} {path} -> {status}: {body[:300]}")
+        self.status, self.body = status, body
+
+
+def default_token() -> str:
+    tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if tok:
+        return tok
+    gh = "gh"
+    for cand in (r"C:\Program Files\GitHub CLI\gh.exe",):
+        if os.path.exists(cand):
+            gh = cand
+    return subprocess.run([gh, "auth", "token"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+class GitHub:
+    def __init__(self, token: str | None = None, api: str | None = None):
+        self.token = token or default_token()
+        self.api = (api or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+
+    def request(self, method: str, path: str, body=None, *, accept: str = "application/vnd.github+json", raw: bool = False, params: dict | None = None):
+        url = path if path.startswith("http") else self.api + "/" + path.lstrip("/")
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        for attempt in range(4):
+            req = urllib.request.Request(url, data=data, method=method, headers={
+                "Authorization": f"Bearer {self.token}", "Accept": accept,
+                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "factory-policy",
+                **({"Content-Type": "application/json"} if data else {})})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    content = resp.read()
+                    self.last_headers = dict(resp.headers)
+                    if raw:
+                        return content
+                    return json.loads(content) if content else None
+            except urllib.error.HTTPError as e:
+                text = e.read().decode("utf-8", "replace")
+                if e.code in (502, 503, 504) or (e.code == 403 and "rate limit" in text.lower()):
+                    time.sleep(2 ** attempt * 2)
+                    continue
+                raise GitHubError(e.code, method, path, text) from None
+            except urllib.error.URLError:
+                if attempt == 3:
+                    raise
+                time.sleep(2 ** attempt)
+        raise GitHubError(599, method, path, "yeniden deneme sınırı aşıldı")
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+    def post(self, path, body=None, **kw):
+        return self.request("POST", path, body if body is not None else {}, **kw)
+
+    def patch(self, path, body=None, **kw):
+        return self.request("PATCH", path, body if body is not None else {}, **kw)
+
+    def put(self, path, body=None, **kw):
+        return self.request("PUT", path, body if body is not None else {}, **kw)
+
+    def delete(self, path, **kw):
+        return self.request("DELETE", path, **kw)
+
+    def paginate(self, path: str, *, params: dict | None = None, key: str | None = None, limit: int = 2000) -> list:
+        out, page = [], 1
+        while len(out) < limit:
+            p = {"per_page": 100, "page": page, **(params or {})}
+            chunk = self.get(path, params=p)
+            if key and isinstance(chunk, dict):
+                chunk = chunk.get(key, [])
+            if not chunk:
+                break
+            out += chunk
+            if len(chunk) < 100:
+                break
+            page += 1
+        return out
+
+    def graphql(self, query: str, variables: dict | None = None):
+        res = self.post("graphql", {"query": query, "variables": variables or {}})
+        if res.get("errors"):
+            raise GitHubError(200, "POST", "graphql", json.dumps(res["errors"]))
+        return res["data"]
+
+    def content(self, repo: str, path: str, ref: str) -> str | None:
+        try:
+            return self.get(f"repos/{repo}/contents/{urllib.parse.quote(path)}", params={"ref": ref},
+                            accept="application/vnd.github.raw", raw=True).decode("utf-8")
+        except GitHubError as e:
+            if e.status == 404:
+                return None
+            raise

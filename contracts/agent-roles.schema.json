@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "factory/agent-roles@1",
+  "description": "Yapıyı denetler. Görev ayrımı değişmezlerini (push ile verdict aynı rolde olmaz; bir path_class en çok bir roldedir) checks/common/policy.py denetler.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "roles"],
+  "properties": {
+    "schema": {"const": "factory/agent-roles@1"},
+    "defaults": {"type": "object"},
+    "roles": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["app_id", "actor", "path_class", "gateway", "request_types", "tools", "sees"],
+        "properties": {
+          "app_id": {"type": "integer", "minimum": 0},
+          "actor": {"type": "string"},
+          "path_class": {"enum": ["spec", "test", "code", null]},
+          "repo_scope": {"enum": ["single", "work_item", "hub", "holdout"]},
+          "gateway": {"type": "array", "items": {"enum": ["model", "push", "sync", "ci_results", "verdict", "preview", "requests", "telemetry"]}},
+          "request_types": {"type": "array", "items": {"enum": ["comment", "done", "blocked", "scope_change", "example_change", "test_change"]}},
+          "ci_checks": {"type": "array", "items": {"type": "string"}},
+          "tools": {"type": "array", "items": {"type": "string"}},
+          "models": {"type": "array", "items": {"type": "string"}},
+          "sees": {"type": "object"}
+        }
+      }
+    },
+    "components": {"type": "object"}
+  }
+}

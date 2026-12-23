@@ -1,0 +1,27 @@
+# Araç başına kural verisi (F1-S5). Kontrollerde araca özel değer kodda durmaz.
+schema: factory/test-tool@1
+tool: pytest
+report_format: junit-xml
+required_args: ["--continue-on-collection-errors", "-o", "junit_family=xunit1"]
+# Yüklenemeyen dosyanın rapordaki işareti
+file_entry:
+  element: error
+  message_equals: "collection failure"
+  file_from: name-dotted
+# Testin etiketi: record_property("wi", "<etiket>") ile yazılır; bir test birden çok etiket taşıyabilir.
+tag_source:
+  property: wi
+missing_symbol:
+  - "ModuleNotFoundError: No module named '(?P<module>[\\w.]+)'"
+  - "ImportError: cannot import name '\\w+' from '(?P<module>[\\w.]+)'"
+missing_symbol_scope: project-module
+# Testi atlayan işaretler (acceptance/ altında enforce, unit test'lerde Faz 2'de observe)
+skip_markers:
+  - "@pytest\\.mark\\.skip"
+  - "@pytest\\.mark\\.skipif"
+  - "@pytest\\.mark\\.xfail"
+  - "pytest\\.skip\\("
+  - "pytest\\.xfail\\("
+  - "pytest\\.importorskip\\("
+# Satır etiketinin test dosyasındaki yazılışı: yorum içinde `AC-<capability>-<NNN>/<satır>`
+line_tag_comment: "#"

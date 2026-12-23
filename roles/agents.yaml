@@ -1,0 +1,81 @@
+# Agent rolleri (F3, factory/agent-roles@1). Bu dosya tek kaynaktır: gateway, session runner,
+# orchestrator ve gate-policy rollerin ne yapabildiğini buradan okur. Değişikliği nokta 3a'dır.
+#
+# app_id / actor: App'ler kurulunca doldurulur (tools/create_apps.py). identity.mode=bootstrap iken okunmaz.
+# path_class:    rolün push edebildiği class; yoksa null.
+# gateway:       rolün kullanabildiği gateway işlevleri.
+# request_types: rolün orchestrator'a gönderebildiği request type'lar.
+# tools:         session'da izinli araçlar (security boundary değildir; F3).
+# sees:          workspace'e giren path class'lar ve ek girdiler (F3, Görünürlük).
+schema: factory/agent-roles@1
+defaults:
+  runtime: claude-code-headless
+  models: [claude-sonnet-5-5]       # maliyet için; MVP'de bütün roller aynı model ailesinde (M3)
+roles:
+  intent-agent:
+    app_id: 0
+    actor: "tezgah-intent-agent[bot]"
+    path_class: spec
+    gateway: [model, push, sync, ci_results, requests, telemetry]
+    request_types: [comment, done, blocked]
+    ci_checks: [intent-lint]
+    tools: [Read, Write, Edit, Glob, Grep]
+    # main'in tamamı + kendi spec branch'indeki change (düzeltme turlarında önceki hâlini görür)
+    sees: {ref: main, classes: [spec, archive, test, code, human], branch_overlay: [spec]}
+  test-writer:
+    app_id: 0
+    actor: "tezgah-test-writer[bot]"
+    path_class: test
+    gateway: [model, push, sync, ci_results, requests, telemetry]
+    request_types: [done, blocked, example_change]
+    ci_checks: [tests-red, ci]
+    tools: [Read, Write, Edit, Glob, Grep, "Bash(python *)", "Bash(python3 *)", "Bash(pytest *)"]
+    # main'in tamamı + work item branch'inin yalnızca test class'ı (F1, R3-M5)
+    sees: {ref: main, classes: [spec, archive, test, code, human], branch_overlay: [test]}
+  coder:
+    app_id: 0
+    actor: "tezgah-coder[bot]"
+    path_class: code
+    gateway: [model, push, sync, ci_results, requests, telemetry]
+    request_types: [done, blocked, scope_change, example_change, test_change]
+    ci_checks: [ci]
+    tools: [Read, Write, Edit, Glob, Grep, "Bash(python *)", "Bash(python3 *)", "Bash(pytest *)"]
+    sees: {ref: branch, classes: [spec, archive, test, code, human]}
+  verifier:
+    app_id: 0
+    actor: "tezgah-verifier[bot]"
+    path_class: null
+    gateway: [model, ci_results, verdict, preview, requests, telemetry]
+    request_types: [done, blocked, example_change]
+    ci_checks: [ci, tests-red]
+    tools: [Read, Glob, Grep, Write]
+    # code class'ı girmez; git geçmişi ve PR açıklaması verilmez
+    sees: {ref: branch, classes: [spec, archive, test], history: false}
+  code-reviewer:
+    app_id: 0
+    actor: "tezgah-code-reviewer[bot]"
+    path_class: null
+    gateway: [model, ci_results, verdict, requests, telemetry]
+    request_types: [done, blocked]
+    ci_checks: [ci]
+    tools: [Read, Glob, Grep, Write]
+    sees: {ref: branch, classes: [spec, archive, test, code, human], history: false, diff: true}
+  holdout-writer:
+    app_id: 0
+    actor: "tezgah-holdout-writer[bot]"
+    path_class: null
+    repo_scope: holdout
+    gateway: [model, push, requests, telemetry]
+    request_types: [done, blocked]
+    tools: [Read, Write, Edit, Glob, Grep]
+    sees: {ref: main, classes: [spec, archive]}
+# Agent olmayan fabrika kimlikleri
+components:
+  archive:
+    app_id: 0
+    actor: "tezgah-archive[bot]"
+    path_class: archive
+  orchestrator:
+    app_id: 0
+    actor: "tezgah-orchestrator[bot]"
+    path_class: null

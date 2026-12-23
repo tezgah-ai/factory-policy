@@ -1,0 +1,109 @@
+"""Work item kayıtları ve audit log (yerel profil: SQLite; hedef: Postgres).
+
+Orchestrator bu kayıtların tek yazarıdır. Audit log append-only'dir; ayrıca okunabilsin diye
+JSONL dosyasına da yazılır.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATES = ["intent", "spec", "tests_red", "build", "verify", "merged_test", "deployed_test", "parked", "cancelled"]
+ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS work_items (
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL,
+  state TEXT NOT NULL, step TEXT NOT NULL DEFAULT '', parked_from TEXT, parked_reason TEXT,
+  cost_usd REAL NOT NULL DEFAULT 0, policy_sha TEXT, data TEXT NOT NULL DEFAULT '{}',
+  created TEXT NOT NULL, updated TEXT NOT NULL, UNIQUE(repo, issue));
+CREATE TABLE IF NOT EXISTS audit (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, work_item TEXT, actor TEXT NOT NULL,
+  event TEXT NOT NULL, detail TEXT NOT NULL);
+"""
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def new_ulid() -> str:
+    t, rnd = int(time.time() * 1000), int.from_bytes(os.urandom(10), "big")
+    n, out = (t << 80) | rnd, ""
+    for _ in range(26):
+        out = ULID_ALPHABET[n & 31] + out
+        n >>= 5
+    return out
+
+
+class WorkItem:
+    def __init__(self, row: sqlite3.Row):
+        self.__dict__.update(dict(row))
+        self.data: dict = json.loads(row["data"])
+
+    def __repr__(self) -> str:
+        return f"<{self.id} {self.state}/{self.step}>"
+
+
+class Store:
+    def __init__(self, home: Path):
+        self.home = Path(home)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.home / "factory.db")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self.audit_file = self.home / "audit.jsonl"
+
+    # --- work item'lar ---------------------------------------------------------------
+    def create(self, project: str, repo: str, issue: int, policy_sha: str) -> WorkItem:
+        wid = "WI-" + new_ulid()
+        self.db.execute("INSERT INTO work_items (id, project, repo, issue, state, policy_sha, created, updated) VALUES (?,?,?,?,?,?,?,?)",
+                        (wid, project, repo, issue, "intent", policy_sha, now(), now()))
+        self.db.commit()
+        self.audit(wid, "orchestrator", "work_item.created", {"repo": repo, "issue": issue, "policy_sha": policy_sha})
+        return self.get(wid)
+
+    def get(self, wid: str) -> WorkItem | None:
+        row = self.db.execute("SELECT * FROM work_items WHERE id = ?", (wid,)).fetchone()
+        return WorkItem(row) if row else None
+
+    def by_issue(self, repo: str, issue: int) -> WorkItem | None:
+        row = self.db.execute("SELECT * FROM work_items WHERE repo = ? AND issue = ?", (repo, issue)).fetchone()
+        return WorkItem(row) if row else None
+
+    def all(self, active_only: bool = False) -> list[WorkItem]:
+        q = "SELECT * FROM work_items" + (" WHERE state != 'cancelled' AND NOT (state = 'deployed_test' AND step = 'done')" if active_only else "") + " ORDER BY created"
+        return [WorkItem(r) for r in self.db.execute(q)]
+
+    def save(self, wi: WorkItem) -> None:
+        self.db.execute("UPDATE work_items SET state=?, step=?, parked_from=?, parked_reason=?, cost_usd=?, data=?, updated=? WHERE id=?",
+                        (wi.state, wi.step, wi.parked_from, wi.parked_reason, wi.cost_usd, json.dumps(wi.data, ensure_ascii=False), now(), wi.id))
+        self.db.commit()
+
+    def transition(self, wi: WorkItem, state: str, step: str = "", reason: str = "") -> None:
+        assert state in STATES, state
+        old = f"{wi.state}/{wi.step}"
+        wi.state, wi.step = state, step
+        self.save(wi)
+        self.audit(wi.id, "orchestrator", "transition", {"from": old, "to": f"{state}/{step}", "reason": reason})
+
+    # --- audit log -----------------------------------------------------------------------
+    def audit(self, work_item: str | None, actor: str, event: str, detail: dict | None = None) -> None:
+        rec = {"ts": now(), "work_item": work_item, "actor": actor, "event": event, "detail": detail or {}}
+        self.db.execute("INSERT INTO audit (ts, work_item, actor, event, detail) VALUES (?,?,?,?,?)",
+                        (rec["ts"], work_item, actor, event, json.dumps(rec["detail"], ensure_ascii=False)))
+        self.db.commit()
+        with open(self.audit_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"[{rec['ts'][11:19]}] {work_item or '-':30} {actor:14} {event} {json.dumps(rec['detail'], ensure_ascii=False)[:220]}", flush=True)
+
+    def audit_rows(self, work_item: str | None = None, limit: int = 200) -> list[dict]:
+        q, args = "SELECT * FROM audit", ()
+        if work_item:
+            q, args = q + " WHERE work_item = ?", (work_item,)
+        rows = self.db.execute(q + " ORDER BY seq DESC LIMIT ?", (*args, limit)).fetchall()
+        return [dict(r) | {"detail": json.loads(r["detail"])} for r in reversed(rows)]
