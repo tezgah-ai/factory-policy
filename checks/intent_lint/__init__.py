@@ -222,7 +222,7 @@ def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, 
     mode = policy.mode("behavior-change-suspect")
     if mode == "off":
         return
-    found = False
+    groups: dict[tuple, tuple[list[str], set[str]]] = {}   # istek kümesi -> (yeni senaryolar, mevcut senaryolar)
     for cap in caps:
         main = base_dir / "openspec" / "specs" / cap / "spec.md"
         if not main.is_file():
@@ -230,13 +230,16 @@ def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, 
         old = [(o.id, _requests(o)) for scs in parse_spec_md(main.read_text(encoding="utf-8"))["sections"].values() for o in scs]
         for new in ch.delta(cap)["sections"].get("ADDED Requirements", []):
             reqs = _requests(new)
-            same = sorted(oid for oid, r in old if r & reqs)
+            same = {oid for oid, r in old if r & reqs}
             if same:
-                found = True
-                res.add("behavior-change-suspect", False, f"mevcut bir endpoint'e yeni senaryo ({', '.join(f'{m} {p}' for m, p in sorted(reqs))}); "
-                        f"aynı isteği yapan mevcut senaryolar: {', '.join(same[:4])}. Bu girdinin bugünkü cevabı değişiyorsa iş bir davranış "
-                        f"değişikliğidir; onaylamadan önce bakın.", mode=mode, ref=new.id)
-    if not found:
+                g = groups.setdefault(tuple(sorted(reqs)), ([], set()))
+                g[0].append(new.id)
+                g[1].update(same)
+    for reqs, (new_ids, same) in groups.items():   # endpoint başına tek satır
+        res.add("behavior-change-suspect", False, f"mevcut bir endpoint'e ({', '.join(f'{m} {p}' for m, p in reqs)}) {len(new_ids)} yeni senaryo: "
+                f"{', '.join(new_ids[:8])}. Aynı isteği yapan mevcut senaryolar: {', '.join(sorted(same)[:4])}. Bu girdilerin bugünkü cevabı "
+                f"değişiyorsa iş bir davranış değişikliğidir; onaylamadan önce bakın.", mode=mode, ref=new_ids[0])
+    if not groups:
         res.add("behavior-change-suspect", True)
 
 
