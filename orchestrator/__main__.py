@@ -26,6 +26,18 @@ def home() -> Path:
     return Path(os.environ.get("FACTORY_HOME") or Path.home() / ".factory")
 
 
+def load_secrets() -> None:
+    """FACTORY_HOME/secrets.env dosyasındaki ANAHTAR=değer satırlarını ortama alır; ortamda zaten varsa dokunmaz.
+    Dosya repoda durmaz. Agent session'ına yalnızca ANTHROPIC_API_KEY geçer (sessions.clean_env)."""
+    f = home() / "secrets.env"
+    if not f.is_file():
+        return
+    for line in f.read_text(encoding="utf-8-sig").splitlines():
+        key, sep, val = line.strip().partition("=")
+        if sep and key and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
 def cmd_run(o: Orchestrator, a) -> int:
     poll = o.policy.limits["orchestrator"]["poll_seconds"]
     while True:
@@ -92,6 +104,7 @@ def cmd_doctor(o: Orchestrator, a) -> int:
         ok &= bool(good)
         print(f"{'✅' if good else '❌'} {name} {detail}")
     check("claude CLI", shutil.which("claude"))
+    check("Claude erişimi", True, "(Console API anahtarı)" if os.environ.get("ANTHROPIC_API_KEY") else "(bu makinedeki claude oturumu; API anahtarı yok)")
     check("git", shutil.which("git"))
     check("npx (OpenSpec CLI için)", shutil.which("npx"))
     check("agents.yaml", not o.policy.validate_agents(), str(o.policy.validate_agents()))
@@ -118,6 +131,7 @@ def cmd_doctor(o: Orchestrator, a) -> int:
 
 
 def main(argv=None) -> int:
+    load_secrets()
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")

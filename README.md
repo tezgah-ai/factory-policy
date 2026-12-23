@@ -49,6 +49,8 @@ python -m orchestrator kill-switch on     # bütün session'ları ve merge'leri 
 
 Kayıtlar `FACTORY_HOME` klasöründe durur (varsayılan `~/.factory`): `factory.db` (work item'lar), `audit.jsonl` (audit log), `sessions/` (her session'ın workspace'i ve çıktısı).
 
+Agent'lar varsayılan olarak bu makinede oturum açılmış `claude` hesabıyla çalışır. Console API anahtarıyla çalıştırmak için `FACTORY_HOME/secrets.env` dosyasına `ANTHROPIC_API_KEY=...` satırı yazılır (dosya repoda durmaz); `doctor` hangisinin kullanıldığını gösterir.
+
 Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'ını onaylamak için PR'da *Review changes → Comment* ile `/approve`, düzeltme istemek için `/revise <istek>` yazılır.
 
 ## Kimlik modu
