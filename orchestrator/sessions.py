@@ -26,6 +26,17 @@ IGNORE = re.compile(r"(^|/)(__pycache__|\.pytest_cache|node_modules|\.venv)(/|$)
 SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|^GH_|^GITHUB_|^AZURE_|^ARM_|^AWS_|^CLAUDE|^ANTHROPIC_|^FACTORY_", re.I)
 
 
+class HoldoutTable:
+    """Holdout writer'ın workspace'i için path tablosu: `holdout/**` holdout class'ıdır (holdout reposuna push edilir);
+    geri kalan yollar projenin tablosuna göre sınıflanır (workspace süzgeci için)."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def classify(self, path: str) -> str:
+        return "holdout" if path.startswith("holdout/") else self.table.classify(path)
+
+
 @dataclass
 class SessionResult:
     role: str
@@ -177,8 +188,10 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
     return res
 
 
-def push(result: SessionResult, repo: Repo, *, branch: str, base_ref: str, work_item: str, summary: str, policy: Policy) -> str | None:
-    """Gateway push'u: değişikliği rol adına commit'ler. İhlal varsa hiçbir şey push edilmez."""
+def push(result: SessionResult, repo: Repo, *, branch: str, base_ref: str, work_item: str, summary: str, policy: Policy,
+         token: str | None = None) -> str | None:
+    """Gateway push'u: değişikliği rol adına commit'ler. İhlal varsa hiçbir şey push edilmez.
+    apps modunda `token` rolün App'inin installation token'ıdır; bootstrap modunda None (operator token'ı)."""
     if result.violations:
         raise PermissionError("path ownership ön kontrolü: " + ", ".join(result.violations[:8]))
     src = result.workspace / "repo"
@@ -194,4 +207,4 @@ def push(result: SessionResult, repo: Repo, *, branch: str, base_ref: str, work_
     ident = policy.identity
     author = (f"factory {result.role}", ident["bootstrap_commit_email"])
     msg = f"{summary}\n\nFactory-Work-Item: {work_item}\nFactory-Role: {result.role}\n"
-    return repo.commit_and_push(branch, base_ref, apply, msg, author)
+    return repo.commit_and_push(branch, base_ref, apply, msg, author, token=token)

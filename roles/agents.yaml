@@ -63,7 +63,7 @@ roles:
   holdout-writer:
     app_id: 0
     actor: "tezgah-holdout-writer[bot]"
-    path_class: null
+    path_class: holdout              # holdout reposundaki `holdout/**`; proje reposunda bu class yoktur
     repo_scope: holdout
     gateway: [model, push, requests, telemetry]
     request_types: [done, blocked]

@@ -20,14 +20,18 @@ class Repo:
     def __init__(self, full_name: str, home: Path, token: str):
         self.full_name, self.token = full_name, token
         self.dir = Path(home) / "repos" / full_name.replace("/", "__")
-        self._auth = ["-c", "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode(),
-                      "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "credential.helper="]
+        self._auth = self._auth_args(token)
 
-    def git(self, *args, cwd: Path | None = None, check: bool = True, auth: bool = False) -> str:
-        cmd = ["git", *(self._auth if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]), *args]
+    @staticmethod
+    def _auth_args(token: str) -> list[str]:
+        return ["-c", "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode(),
+                "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "credential.helper="]
+
+    def git(self, *args, cwd: Path | None = None, check: bool = True, auth: bool = False, token: str | None = None) -> str:
+        cmd = ["git", *((self._auth_args(token) if token else self._auth) if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]), *args]
         p = subprocess.run(cmd, cwd=cwd or self.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if check and p.returncode != 0:
-            raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[:400].replace(self.token, '***')}")
+            raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[:400].replace(self.token, '***').replace(token or '***', '***')}")
         return p.stdout
 
     def sync(self) -> None:
@@ -69,9 +73,9 @@ class Repo:
     def changed_files(self, base: str, head: str) -> list[str]:
         return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
 
-    def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str]) -> str | None:
+    def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None) -> str | None:
         """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,
-        commit'ler ve push eder. Değişiklik yoksa None döner."""
+        commit'ler ve push eder. Değişiklik yoksa None döner. `token` verilirse push o kimlikle yapılır (apps modu: rolün App'i)."""
         wt = self.dir.parent / (self.dir.name + "__wt")
         if wt.exists():
             self.git("worktree", "remove", "--force", str(wt), check=False)
@@ -86,7 +90,7 @@ class Repo:
                 return None
             self.git("-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}", "commit", "-q", "-m", message, cwd=wt)
             sha = self.git("rev-parse", "HEAD", cwd=wt).strip()
-            self.git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt, auth=True)
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt, auth=True, token=token)
             self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", auth=True)
             return sha
         finally:

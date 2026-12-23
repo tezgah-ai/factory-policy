@@ -9,6 +9,7 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 import yaml
 
@@ -141,6 +142,7 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
         # capability başına tek change
         others = [c for c in list_changes(base_dir) if c != change_id and (base_dir / "openspec" / "changes" / c / "specs" / cap).is_dir()]
         add("one-change-per-capability", not others, f"`{cap}` capability'sine dokunan arşivlenmemiş başka change var: {others}", file=f)
+    _behavior_suspects(res, policy, base_dir, ch, caps)
     dups = sorted({i for i in ids_here if ids_here.count(i) > 1})
     add("id-unique", not dups, f"change içinde yinelenen ID: {dups}")
     used = sorted(i for i in set(ids_here) if i in elsewhere)
@@ -182,6 +184,52 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
         res.notes.append(f"Onaylı change'e göre fark: eklenen {diff['added']}, değişen {diff['modified']}, silinen {diff['removed']}")
     res.data["scenarios"] = sorted(set(ids_here))
     return res
+
+
+def _words(lines: list[str]) -> set[str]:
+    return {w for ln in lines for w in re.findall(r"[a-z0-9çğıöşü]+", unquote(ln).lower()) if len(w) > 1}
+
+
+def _when(s) -> list[str]:
+    """Senaryonun WHEN satırı ve ona bağlı AND satırları."""
+    out, on = [], False
+    for ln in s.lines:
+        m = re.match(r"^\s*-\s*\*\*(GIVEN|WHEN|THEN|AND)\*\*\s*(.*)$", ln)
+        if not m:
+            continue
+        if m.group(1) != "AND":
+            on = m.group(1) == "WHEN"
+        if on:
+            out.append(m.group(2))
+    return out
+
+
+def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, caps: list[str]) -> None:
+    """behavior-change-suspect (observe): ADDED olarak yazılmış bir senaryonun WHEN'i capability'nin mevcut bir senaryosunun
+    WHEN'ine çok benziyorsa raporlar. Mekanik ve zayıf bir benzerlik ölçüsüdür; kanıt değil, nokta 1 onaycısına işarettir
+    (Faz 1'de davranış değişikliği ADDED ile yazılamaz; `trim-greeting-name` gözlemi)."""
+    mode = policy.mode("behavior-change-suspect")
+    if mode == "off":
+        return
+    floor = policy.limits.get("intent_lint", {}).get("behavior_similarity", 0.6)
+    hits = []
+    for cap in caps:
+        main = base_dir / "openspec" / "specs" / cap / "spec.md"
+        if not main.is_file():
+            continue
+        old = [s for scs in parse_spec_md(main.read_text(encoding="utf-8"))["sections"].values() for s in scs]
+        for new in ch.delta(cap)["sections"].get("ADDED Requirements", []):
+            a = _words(_when(new))
+            for o in old:
+                b = _words(_when(o))
+                sim = len(a & b) / len(a | b) if a and b else 0.0
+                if sim >= floor:
+                    hits.append((new.id, o.id, sim))
+    for new_id, old_id, sim in sorted(hits, key=lambda h: -h[2])[:8]:
+        res.add("behavior-change-suspect", False, f"`{new_id}` mevcut `{old_id}` senaryosuna benzer bir girdi yazıyor (WHEN benzerliği {sim:.2f}). "
+                f"Bu girdinin bugünkü cevabı değişiyorsa iş bir davranış değişikliğidir; onaylamadan önce bakın.", mode=mode, ref=new_id)
+    if not hits:
+        res.add("behavior-change-suspect", True)
 
 
 def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: str) -> None:

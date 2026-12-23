@@ -1,0 +1,123 @@
+"""M6 ölçümleri: audit log'dan iş başına ve toplam değerler (çatı belge, Faz 1, "Nasıl ölçeceğiz").
+
+  python -m orchestrator report [--since 2026-12-23] [--json]
+
+Kaynak yalnızca audit log'dur (FACTORY_HOME/factory.db). Çıktı Markdown'dır; `faz-N.md`'ye yapıştırılır.
+İnsan müdahalesi: nokta 1 onayı dışındaki her insan adımı (`resume`, `/revise`, agent'ın sorusuna cevap).
+"""
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from datetime import datetime
+from statistics import median
+
+from .store import Store
+
+INTERVENTIONS = {"resume": "resume", "düzeltme istendi": "/revise", "cevap geldi": "soruya cevap"}
+
+
+def _t(s: str) -> datetime:
+    return datetime.fromisoformat(s)
+
+
+def collect(store: Store, since: str = "") -> list[dict]:
+    rows = store.audit_rows(None, 1_000_000)
+    by_wi: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        if r["work_item"]:
+            by_wi[r["work_item"]].append(r)
+    out = []
+    for w in store.all():
+        ev = by_wi.get(w.id, [])
+        if not ev or (since and ev[0]["ts"] < since):
+            continue
+        m = {"id": w.id, "issue": f"{w.repo.split('/')[1]}#{w.issue}", "change": w.data.get("change_id", ""), "state": w.state + (f"/{w.step}" if w.step else ""),
+             "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [],
+             "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False,
+             "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None}
+        approved = deployed = done = None
+        for r in ev:
+            d, e = r["detail"], r["event"]
+            if e == "session.finished":
+                m["sessions"] += 1
+                m["invalid_sessions"] += 0 if d.get("ok") else 1
+                m["role_cost"][r["actor"]] += d.get("cost_usd") or 0
+            elif e == "transition":
+                if d["to"].startswith("parked"):
+                    m["parks"].append(d.get("reason", "")[:120].replace("\n", " "))
+                if d.get("reason") in INTERVENTIONS:
+                    m["interventions"].append(INTERVENTIONS[d["reason"]])
+                if d["to"] == "deployed_test/archive" and deployed is None:
+                    deployed = r["ts"]
+                if d["to"] == "deployed_test/done":
+                    done = r["ts"]
+            elif e == "point1.approved":
+                approved = r["ts"]
+            elif e == "verdict":
+                m["findings"][r["actor"]] += d.get("findings", 0)
+                if not d.get("pass"):
+                    m["verdict_fails"][r["actor"]] += 1
+            elif e == "ci.result":
+                m["ci_runs"] += 1
+                m["flaky_runs"] += 1 if d.get("flaky") else 0
+            elif e == "holdout.result":
+                m["holdout"] = f"{d.get('total', 0) - len(d.get('failed', []))}/{d.get('total', 0)}"
+            elif e == "tests.changed_after_red":
+                m["tests_changed_after_red"] += 1
+            elif e == "drill.injected":
+                m["drill"] = True
+        if done:
+            m["minutes"] = round((_t(done) - _t(ev[0]["ts"])).total_seconds() / 60, 1)
+        if approved and deployed:
+            m["approval_to_deploy_minutes"] = round((_t(deployed) - _t(approved)).total_seconds() / 60, 1)
+        m["done"] = bool(done)
+        out.append(m)
+    return out
+
+
+def markdown(items: list[dict]) -> str:
+    real = [m for m in items if not m["drill"]]
+    finished = [m for m in real if m["done"] or m["state"].startswith(("cancelled", "parked"))]
+    done = [m for m in real if m["done"]]
+    lines = ["| Work item | Change | Sonuç | Süre (dk) | Onay → test deploy'u (dk) | USD | Session (geçersiz) | Park | Müdahale | Verdict reddi | Bulgu (verifier / code reviewer) | Flaky CI | Holdout |",
+             "| :-- | :-- | :-- | --: | --: | --: | :-- | --: | :-- | :-- | :-- | :-- | :-- |"]
+    for m in items:
+        lines.append(f"| `{m['id'][-6:]}` {m['issue']} | {m['change']}{' (drill)' if m['drill'] else ''} | {'tamam' if m['done'] else m['state']} | {m['minutes'] or '—'} | "
+                     f"{m['approval_to_deploy_minutes'] or '—'} | {m['cost']:.2f} | {m['sessions']} ({m['invalid_sessions']}) | {len(m['parks'])} | "
+                     f"{', '.join(m['interventions']) or '—'} | {', '.join(f'{k} {v}' for k, v in m['verdict_fails'].items()) or '—'} | "
+                     f"{m['findings'].get('verifier', 0)} / {m['findings'].get('code-reviewer', 0)} | {m['flaky_runs']}/{m['ci_runs']} | {m['holdout'] or '—'} |")
+    role = Counter()
+    for m in real:
+        role.update(m["role_cost"])
+    ci, flaky = sum(m["ci_runs"] for m in real), sum(m["flaky_runs"] for m in real)
+    sess, bad = sum(m["sessions"] for m in real), sum(m["invalid_sessions"] for m in real)
+    clean = [m for m in done if not m["interventions"] and not m["parks"]]
+    tot = [
+        f"- İş sayısı (drill hariç): {len(real)}; sonuçlanan: {len(finished)}; `deployed_test`'e ulaşan: {len(done)}"
+        + (f" (başarı oranı {len(done) / len(finished):.0%})" if finished else ""),
+        f"- Nokta 1 onayı dışında insan müdahalesi olmadan biten: {len(clean)}/{len(done)}; toplam müdahale: {sum(len(m['interventions']) for m in real)}"
+        f" ({', '.join(f'{k}: {v}' for k, v in Counter(i for m in real for i in m['interventions']).items()) or 'yok'}); park: {sum(len(m['parks']) for m in real)}",
+    ]
+    if done:
+        tot.append(f"- Süre (issue → arşiv), medyan: {median(m['minutes'] for m in done):.1f} dk; onay → test deploy'u, medyan: "
+                   f"{median([m['approval_to_deploy_minutes'] for m in done if m['approval_to_deploy_minutes']] or [0]):.1f} dk")
+        tot.append(f"- Maliyet, biten iş başına: ortalama {sum(m['cost'] for m in done) / len(done):.2f} USD, medyan {median(m['cost'] for m in done):.2f} USD; "
+                   f"toplam (bütün işler): {sum(m['cost'] for m in items):.2f} USD")
+    tot.append("- Rol başına maliyet (USD): " + (", ".join(f"{k} {v:.2f}" for k, v in role.most_common()) or "—"))
+    tot.append(f"- Session: {sess}; geçersiz: {bad}" + (f" ({bad / sess:.0%})" if sess else ""))
+    tot.append(f"- Flaky sayılan CI koşusu: {flaky}/{ci}" + ("" if ci else " (`ci.result` event'i bu sürümden önce yazılmıyordu)"))
+    tot.append(f"- Bulgular: verifier {sum(m['findings'].get('verifier', 0) for m in real)}, code reviewer {sum(m['findings'].get('code-reviewer', 0) for m in real)}; "
+               f"verdict reddi: verifier {sum(m['verdict_fails'].get('verifier', 0) for m in real)}, code reviewer {sum(m['verdict_fails'].get('code-reviewer', 0) for m in real)}")
+    hold = [m["holdout"] for m in real if m["holdout"]]
+    tot.append(f"- Holdout raporu olan iş: {len(hold)}" + (f" ({', '.join(hold)})" if hold else ""))
+    parks = Counter(p for m in real for p in m["parks"])
+    if parks:
+        tot.append("- Park sebepleri: " + "; ".join(f"{k} ({v})" for k, v in parks.most_common(8)))
+    return "\n".join(lines) + "\n\n" + "\n".join(tot) + "\n"
+
+
+def main(store: Store, since: str = "", as_json: bool = False) -> int:
+    items = collect(store, since)
+    print(json.dumps(items, ensure_ascii=False, indent=2, default=dict) if as_json else markdown(items))
+    return 0
