@@ -15,7 +15,7 @@ schema: factory/intent@1
 work_item: <görevde verilen work item ID'si>
 issue: <görevde verilen issue numarası>
 change_id: <change-id>
-repos: [<görevde verilen proje reposu>]
+repos: [<görevde verilen proje reposu>]   # multi-repo'da kodu değişecek repolar, bağımlı olunan önce
 constraints: []          # yalnızca factory.yaml'daki protected_rules ID'leri
 criteria: []             # ölçülebilir başarı kriterleri: {id, method: metric|manual, description, threshold}
 behavior_changes: []     # Faz 1'de her zaman boş
@@ -73,7 +73,7 @@ Sistem ... yapmalıdır (SHALL).
 - [ ] 1.2 <görev>
 ```
 
-`## ` başlıkları `intent.yaml`'daki `repos` listesiyle birebir aynıdır. Görevler numaralıdır ve uygulama adımlarını anlatır.
+`## ` başlıkları `intent.yaml`'daki `repos` listesiyle birebir aynıdır. Görevler numaralıdır ve uygulama adımlarını anlatır. Multi-repo'da başlıkların sırası merge order'dır (bağımlı olunan repo önce) ve numaralar repolar arasında tekrar etmez. Her repo tek başına merge edilebilmelidir: yeni interface eklenir, eskisi bu işte kaldırılmaz.
 
 ## PR açıklaması
 

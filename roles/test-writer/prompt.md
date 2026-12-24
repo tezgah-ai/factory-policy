@@ -15,7 +15,7 @@ Request type'ların: `done`, `blocked`, `example_change` (bir acceptance example
 
 ## Acceptance test'ler (`repo/acceptance/<capability>/test_<capability>.py`)
 
-- Black-box'tır: uygulamaya yalnızca `api` fixture'ı üzerinden (HTTP) erişir. Ürün kodunu import etmez.
+- Black-box'tır: uygulamaya yalnızca `conftest.py`'deki fixture'lar üzerinden erişir: `api` (HTTP) ve varsa `page` (tarayıcı, pytest-playwright). Ürün kodunu import etmez. Önyüzde görünen sonucu `page` ile doğrula ve `trace.yaml`'da `level: ui` yaz.
 - Her senaryo için en az bir test yaz. Testin ilk satırı etiketi yazar: `record_property("wi", "AC-<capability>-<NNN>")`.
 - Senaryonun her `THEN`/`AND` satırı (THEN'den başlayarak 1, 2, 3 diye numaralanır) bir assertion'a karşılık gelir. O assertion'ın satırına yorum olarak satır etiketini yaz: `# AC-<capability>-<NNN>/<satır>`. Her satır etiketi dosyada **tam bir kez** geçer.
 - Test yalnızca senaryonun yazdığını doğrular; senaryoda olmayan davranışı test etme.
@@ -39,7 +39,7 @@ Capability yeniyse dosyayı oluştur. Mevcutsa yalnızca bu change'in senaryolar
 
 ## Unit test'ler (servisin `tests/` klasörü)
 
-`tasks.md`'deki her görev için en az bir unit test yaz. Etiket: `record_property("wi", "<change-id>#<görev no>")` (örnek: `add-greeting#1.1`). Unit test, henüz var olmayan ürün modülünü import edebilir; modülün ve fonksiyonların adını sen belirlersin ve coder bu adlara uyar. Adları mevcut kodun yapısına uygun seç ve import'u mevcut testlerdeki gibi yaz.
+`tasks.md`'deki her görev için en az bir unit test yaz. Etiket: `record_property("wi", "<change-id>#<görev no>")` (örnek: `add-greeting#1.1`). Servisin aracı `vitest` ise etiket test adının başına köşeli parantezle yazılır: `test('[add-greeting#1.1] ...', ...)`; ürün modülünü göreli yolla import et (`../src/...`). Unit test, henüz var olmayan ürün modülünü import edebilir; modülün ve fonksiyonların adını sen belirlersin ve coder bu adlara uyar. Adları mevcut kodun yapısına uygun seç ve import'u mevcut testlerdeki gibi yaz.
 
 ## Kabul ölçütü: valid red
 

@@ -1,0 +1,443 @@
+"""Multi-repo: Vitest kuralı, PR set, merge order, birleşik acceptance ve proje bütçesi (Faz 2, E1–E4 ve E8).
+
+Akış testi gerçek git repolarıyla (yerel bare repo) ve bellekteki bir GitHub'la koşar; agent runtime'ı sahtedir.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from checks import factory_yaml, intent_lint, tests_red
+from checks.common.github import GitHubError
+from checks.common.policy import Policy
+from checks.common.spec import Change, pr_set
+from checks.gate_policy import Commit, PRData, evaluate
+from orchestrator import sessions
+from orchestrator.gitops import Repo
+from orchestrator.machine import Orchestrator
+
+from . import helpers
+from .helpers import INTENT, OPERATOR, PROPOSAL, WI, write
+
+DATA = Path(__file__).parent / "data"
+ORG = "tezgah-ai"
+HUB, API, WEB = f"{ORG}/conduit-hub", f"{ORG}/conduit-api", f"{ORG}/conduit-web"
+CH = "add-version"
+
+FY = """\
+schema: factory/project@1
+project: conduit
+spec_home: conduit-hub
+repos: [conduit-hub, conduit-api, conduit-web]
+services:
+  api:
+    repo: conduit-api
+    path: "."
+    test: {tool: pytest, command: "python -m pytest tests --continue-on-collection-errors -o junit_family=xunit1", report: reports/unit-api.xml}
+  web:
+    repo: conduit-web
+    path: "."
+    depends_on: [api]
+    test: {tool: vitest, command: "npm test", report: reports/unit-web.xml}
+acceptance: {tool: pytest, command: "python -m pytest acceptance --continue-on-collection-errors -o junit_family=xunit1", report: reports/acceptance.xml}
+deploy: {adapter: deploy/adapter.py, environments: [preview, test]}
+budgets: {work_item_usd: 10, project_usd: 20}
+paths: {human: []}
+protected_rules: []
+quarantine: []
+nondeterministic_repeat: 3
+"""
+TASKS = "## conduit-api\n\n- [ ] 1.1 Sürümü döndür\n\n## conduit-web\n\n- [ ] 2.1 Footer'da göster\n"
+DELTA = """\
+## Purpose
+Kullanıcı çalışan API sürümünü sayfanın altında görür; böylece hangi sürümün yayında olduğu bilinir.
+
+## ADDED Requirements
+
+### Requirement: Sürüm
+Sistem sürümü göstermelidir (SHALL).
+
+#### Scenario: AC-version-001 Footer
+- **WHEN** ana sayfa açılır
+- **THEN** footer sürümü gösterir
+"""
+
+
+def change_tree(wi: str = WI, tasks: str = TASKS) -> dict[str, str]:
+    d = f"openspec/changes/{CH}"
+    intent = INTENT.replace(WI, wi).replace("change_id: add-greeting", f"change_id: {CH}").replace("[demo]", "[conduit-api, conduit-web]")
+    return {f"{d}/intent.yaml": intent, f"{d}/tasks.md": tasks, f"{d}/specs/version/spec.md": DELTA, f"{d}/proposal.md": PROPOSAL}
+
+
+def policy() -> Policy:
+    p = Policy()
+    p.__dict__["projects"] = {"org": ORG, "projects": {"conduit": {"hub": "conduit-hub", "repos": ["conduit-api", "conduit-web"]}}}
+    return p
+
+
+# --- E4: Vitest ---------------------------------------------------------------------------------
+def test_vitest_rule_reads_real_report():
+    abort, outs = tests_red.parse_junit(Policy().tool("vitest"), DATA / "vitest.xml", set())
+    got = {o.file.split("/")[-1] + ("" if o.name.startswith("(") else o.name[:12]): (o.cls, o.tags) for o in outs}
+    assert abort is None
+    assert got["zz1.test.tsx"] == ("valid_red", [])            # yazılmamış proje modülü
+    assert got["zz3.test.tsx"][0] == "invalid_red"             # kurulu olmayan paket
+    assert got["zz4.test.tsx"][0] == "invalid_red"             # sözdizimi hatası
+    assert got["zz2.test.tsx[add-x#1.2] "] == ("valid_red", ["add-x#1.2"])
+    assert got["zz2.test.tsx[add-x#1.3] "][0] == "invalid_red"   # skip
+    assert got["zz2.test.tsx[add-x#1.4] "][0] == "green"
+    assert got["App.test.tsxnavbar links"] == ("green", [])
+
+
+def test_conduit_manifest_is_valid_and_repos_resolve():
+    p = policy()
+    assert factory_yaml.validate(yaml.safe_load(FY), p) == []
+    assert p.hub_of("conduit-web") == "conduit-hub" and p.hub_of("baska") is None
+
+
+# --- E1/E2: sıra ve intent-lint -------------------------------------------------------------------
+def test_order_and_lint(tmp_path, monkeypatch):
+    base = write(tmp_path / "base", {"factory.yaml": FY})
+    good = write(tmp_path / "good", {"factory.yaml": FY, **change_tree()})
+    assert pr_set(Change(good, CH), yaml.safe_load(FY)) == ["conduit-api", "conduit-web", "conduit-hub"]
+
+    monkeypatch.setattr(intent_lint, "openspec_validate", lambda *a: (True, ""))   # burada yalnızca tasks.md'ye bakılır
+
+    def failed(root):
+        res = intent_lint.run(root, base, CH, f"wi/{WI}/spec", policy())
+        return [i.message for i in res.failed if i.rule == "tasks-repos"]
+    assert failed(good) == []
+    swapped = "## conduit-web\n\n- [ ] 1.1 x\n\n## conduit-api\n\n- [ ] 1.1 y\n"
+    msgs = " ".join(failed(write(tmp_path / "bad", {"factory.yaml": FY, **change_tree(tasks=swapped)})))
+    assert "merge order" in msgs and "tekrarsız" in msgs
+
+
+# --- E2/E3: gate-policy ----------------------------------------------------------------------------
+def gate(tmp_path, repo: str, merged: set[str], acceptance: str | None = "success", creator=OPERATOR):
+    hub = write(tmp_path / "hub", {"factory.yaml": FY, **change_tree()})
+    path = {"conduit-api": "src/conduit/v.py", "conduit-web": "src/Footer.tsx", "conduit-hub": "acceptance/version/x.py"}[repo]
+    role = "test-writer" if repo == "conduit-hub" else "coder"
+    pr_dir = write(tmp_path / "pr", {path: "x\n"})
+    pr = {"number": 5, "state": "open", "user": OPERATOR,
+          "head": {"sha": "a" * 40, "ref": f"wi/{WI}/work", "repo": {"full_name": f"{ORG}/{repo}"}}, "base": {"ref": "main"}}
+    f = {"filename": path, "status": "added", "patch": "+x"}
+    commit = Commit("a" * 40, f"x\n\nFactory-Work-Item: {WI}\nFactory-Role: {role}\n", ["b" * 40], [f], OPERATOR)
+    st = {c: {"state": "success", "creator": OPERATOR} for c in ("factory/verifier", "factory/code-reviewer")}
+    if acceptance:
+        st["acceptance"] = {"state": acceptance, "creator": creator}
+    d = PRData(f"{ORG}/{repo}", 5, pr, [f], [commit], [], st, pr_dir, hub if repo == "conduit-hub" else write(tmp_path / "base", {"README.md": "x"}), "off")
+    d.hub_dir = None if repo == "conduit-hub" else hub
+    d.pr_merged = lambda r: r in merged
+    return evaluate(d, policy())
+
+
+def bad_rules(res):
+    return {i.rule for i in res.failed}
+
+
+def test_gate_provider_passes_consumer_waits(tmp_path):
+    assert gate(tmp_path / "1", "conduit-api", set()).ok
+    assert bad_rules(gate(tmp_path / "2", "conduit-web", set())) == {"merge-order"}
+    assert gate(tmp_path / "3", "conduit-web", {"conduit-api"}).ok
+    assert "merge-order" in bad_rules(gate(tmp_path / "4", "conduit-hub", {"conduit-api"}))
+
+
+def test_gate_requires_joint_acceptance(tmp_path):
+    assert bad_rules(gate(tmp_path / "1", "conduit-api", set(), acceptance=None)) == {"acceptance-result"}
+    assert bad_rules(gate(tmp_path / "2", "conduit-api", set(), acceptance="failure")) == {"acceptance-result"}
+    other = {"login": "x", "id": 1, "type": "User"}
+    assert bad_rules(gate(tmp_path / "3", "conduit-api", set(), creator=other)) == {"acceptance-result"}
+
+
+# --- uçtan uca akış ------------------------------------------------------------------------------
+def git(*a, cwd=None):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Hub:
+    """Bellekteki GitHub: PR, status, workflow koşusu. gate-policy'yi merge order'a göre taklit eder."""
+    token = "x"
+
+    def __init__(self, remotes: Path):
+        self.remotes, self.prs, self.statuses, self.runs, self.log, self.n = remotes, {}, {}, [], [], 0
+        self.fail_acceptance = 0
+        self.order = [API, WEB, HUB]
+
+    def head(self, repo, ref):
+        return git("rev-parse", ref, cwd=self.remotes / f"{repo}.git")
+
+    def get(self, path, params=None, **kw):
+        if "/actions/variables/" in path:
+            return {"value": "off"}
+        repo = "/".join(path.split("/")[1:3])
+        if path.endswith("/actions/runs"):
+            if params.get("head_sha"):
+                return {"workflow_runs": [{"id": f"ci|{repo}|{params['head_sha']}", "name": "ci", "run_number": 1, "run_attempt": 1, "status": "completed", "conclusion": self.ci(repo, params["head_sha"])}]}
+            return {"workflow_runs": self.runs}
+        if "/pulls/" in path:
+            return self.prs[repo][int(path.split("/")[-1])]
+        if "/issues/" in path:
+            return {"state": "open", "labels": [], "title": "Sürüm", "body": ""}
+        raise AssertionError(path)
+
+    def tree(self, repo, sha):
+        return git("ls-tree", "-r", "--name-only", sha, cwd=self.remotes / f"{repo}.git").splitlines()
+
+    def ci(self, repo, sha):
+        files = self.tree(repo, sha)
+        return "success" if (repo == HUB and len(self.order) > 1) or any("src/new" in f for f in files) else "failure"
+
+    def paginate(self, path, params=None, **kw):
+        if path.endswith("/statuses"):
+            return self.statuses.get(path.split("/")[-2], [])
+        return []
+
+    def post(self, path, body=None, **kw):
+        repo = "/".join(path.split("/")[1:3])
+        if path.endswith("/pulls"):
+            self.n += 1
+            self.prs.setdefault(repo, {})[self.n] = {"number": self.n, "merged": False, "state": "open", "head": {"ref": body["head"]}}
+            return {"number": self.n}
+        if "/statuses/" in path:
+            self.statuses.setdefault(path.split("/")[-1], []).insert(0, {**body, "created_at": "2099-01-01T00:00:00Z"})
+        if path.endswith("acceptance.yml/dispatches"):
+            i = body["inputs"]
+            refs = json.loads(i["refs"])
+            assert refs["conduit-api"] == self.head(API, f"wi/{self.wi}/work") and refs["conduit-web"] == self.head(WEB, f"wi/{self.wi}/work")
+            ok = all(self.ci(f"{ORG}/{r}", s) == "success" for r, s in refs.items())
+            if ok and self.fail_acceptance:
+                self.fail_acceptance, ok = self.fail_acceptance - 1, False
+            self.runs.append({"id": f"acc|{ok}", "display_title": f"acceptance {i['work_item']} {i['run_key']}", "status": "completed", "conclusion": "success" if ok else "failure"})
+            self.log.append(("acceptance", ok))
+        if path.endswith("factory-checks.yml/dispatches"):
+            pr = self.prs[repo][int(body["inputs"]["pr"])]
+            order = self.order
+            ok = all(any(p["merged"] for p in self.prs.get(r, {}).values()) for r in order[: order.index(repo)])
+            self.log.append(("gate", repo, ok))
+            self.post(f"repos/{repo}/statuses/{self.head(repo, pr['head']['ref'])}", {"state": "success" if ok else "failure", "context": "gate-policy"})
+        return {}
+
+    def put(self, path, body=None):
+        repo, n = "/".join(path.split("/")[1:3]), int(path.split("/")[-2])
+        if self.prs[repo][n]["merged"]:
+            raise GitHubError(405, "PUT", path, "merge edilmiş")
+        self.prs[repo][n].update(merged=True, state="closed", merge_commit_sha="m" * 40)
+        self.log.append(("merge", repo))
+        return {"sha": "m" * 40}
+
+    def delete(self, path, **kw):
+        return None
+
+
+def junit(path: Path, cases: list[tuple[str, str, str, bool]]) -> None:
+    """(classname, ad, etiket, geçti)"""
+    rows = "".join(f'<testcase classname="{c}" name="{n}"><properties><property name="wi" value="{t}"/></properties>' + ("" if ok else '<failure message="yok">yok</failure>') + "</testcase>" for c, n, t, ok in cases)
+    path.write_text(f"<testsuites><testsuite>{rows}</testsuite></testsuites>", encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def fetch_once(monkeypatch):
+    """Uzak repoya yalnızca orchestrator push eder ve push kendi branch'ini zaten fetch eder; yinelenen fetch atlanır (Windows'ta yavaş)."""
+    real = Repo.sync
+    monkeypatch.setattr(Repo, "sync", lambda self: None if (self.dir / ".git").is_dir() else real(self))
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    remotes = tmp_path / "remotes"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remotes.as_uri()}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
+    gh = Hub(remotes)
+    o = Orchestrator(tmp_path / "home", policy(), gh)
+    wi = o.store.create("conduit", HUB, 1, "sha")
+    gh.wi = wi.id
+    trees = {HUB: {"factory.yaml": FY, "conftest.py": "x\n", "deploy/adapter.py": "x\n", "docs/product/api.md": "API\n", **change_tree(wi.id)},
+             API: {"README.md": "api\n", "src/conduit/app.py": "gizli\n"}, WEB: {"README.md": "web\n", "src/App.tsx": "x\n"}}
+    for full, files in trees.items():
+        src = write(tmp_path / "src" / full.split("/")[1], files)
+        git("init", "-q", "-b", "main", cwd=src)
+        git("add", "-A", cwd=src)
+        git("commit", "-q", "-m", "ilk", cwd=src)
+        git("clone", "-q", "--bare", str(src), str(remotes / f"{full}.git"))
+    seen = []
+
+    def agent(ws, prompt, role, pol, home):
+        repo = next(r for r in ("conduit-hub", "conduit-api", "conduit-web") if not (ws / "context" / r).exists())
+        name = "coder" if prompt.startswith("# Rol: coder") else prompt.split("\n")[0].removeprefix("# Rol: ")
+        seen.append((name, repo, sorted(p.relative_to(ws / "context").as_posix() for p in (ws / "context").rglob("*") if p.is_file())))
+        new = {("test writer", "conduit-hub"): ("acceptance/version/test_version.py", 'def test_v(page): record_property("wi", "AC-version-001")\n'),
+               ("test writer", "conduit-api"): ("tests/test_v.py", f'record_property("wi", "{CH}#1.1")\n'),
+               ("test writer", "conduit-web"): ("tests/Footer.test.tsx", f"test('[{CH}#2.1] footer', () => {{}});\n"),
+               ("coder", "conduit-api"): ("src/new.py", "1\n"), ("coder", "conduit-web"): ("src/new.tsx", "1\n")}.get((name, repo))
+        if new and not (name == "coder" and "Geri bildirim" in prompt.split("# Bu session'ın görevi")[1] and repo == "conduit-web"):
+            f = ws / "repo" / new[0]
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text((f.read_text(encoding="utf-8") if f.is_file() else "") + new[1], encoding="utf-8")
+        (ws / "outbox" / "request.json").write_text('{"type": "done"}', encoding="utf-8")
+        if name in ("verifier", "code reviewer"):
+            (ws / "outbox" / "verdict.json").write_text(json.dumps({"schema": "factory/review-findings@1", "verdict": "pass", "summary": "ok", "findings": []}), encoding="utf-8")
+        return {"total_cost_usd": 0.1, "num_turns": 1}
+    monkeypatch.setattr(sessions, "run_agent", agent)
+
+    def reports(repo, run_id, dest, name="factory-reports"):
+        kind, *rest = run_id.split("|")
+        if kind == "acc":
+            junit(dest / "acceptance.xml", [("acceptance.version.test_version", "test_v", "AC-version-001", rest[0] == "True")])
+            (dest / "ci-summary.json").write_text(json.dumps({"preview": {"health": True}, "acceptance": {"flaky": []}}), encoding="utf-8")
+        else:
+            ok = gh.ci(*rest) == "success"
+            if rest[0] == API:
+                junit(dest / "unit-api.xml", [("tests.test_v", "test_v", f"{CH}#1.1", ok)])
+            else:
+                junit(dest / "unit-web.xml", [("tests/Footer.test.tsx", f"[{CH}#2.1] footer", "", ok)])
+        return True
+    monkeypatch.setattr(o, "reports", reports)
+    wi.data.update(change_id=CH, spec_pr=99)
+    o.store.transition(wi, "tests_red")
+    return o, gh, wi, seen
+
+
+def drive(o, wi, until, limit=40):
+    for _ in range(limit):
+        wi = o.store.get(wi.id)
+        if wi.state in until:
+            return wi
+        o.advance(wi)
+    raise AssertionError(f"{wi} {until} state'ine gelmedi; {o.store.audit_rows(wi.id)[-3:]}")
+
+
+def test_pr_set_end_to_end(world):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
+    assert [x for x in gh.log if x[0] == "gate"] == [("gate", API, True), ("gate", WEB, True), ("gate", HUB, True)]
+    assert [(r, n) for r, n, _ in seen] == [("test writer", "conduit-api"), ("test writer", "conduit-web"), ("test writer", "conduit-hub"),
+                                            ("coder", "conduit-api"), ("coder", "conduit-web"), ("verifier", "conduit-hub"), ("code reviewer", "conduit-hub")]
+    # yazan roller öteki repoların yalnızca interface dosyalarını görür; verifier kodu görmez, code reviewer görür
+    web_coder = next(c for r, n, c in seen if (r, n) == ("coder", "conduit-web"))
+    assert "conduit-api/README.md" in web_coder and not any(p.startswith("conduit-api/src") for p in web_coder)
+    assert f"conduit-hub/openspec/changes/{CH}/tasks.md" in web_coder
+    verifier, reviewer = seen[-2][2], seen[-1][2]
+    assert "conduit-api/tests/test_v.py" in verifier and not any("/src/" in p for p in verifier)
+    assert "conduit-web/src/new.tsx" in reviewer
+    for full in (API, WEB, HUB):
+        sha = o.pr_field(wi, full, "work_head")
+        latest = {s["context"]: s["state"] for s in reversed(gh.statuses[sha])}
+        assert latest["acceptance"] == latest["factory/verifier"] == "success"
+
+
+def test_failed_acceptance_returns_to_coders_and_unchanged_repo_is_ok(world):
+    o, gh, wi, seen = world
+    gh.fail_acceptance = 1
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert [n for r, n, _ in seen if r == "coder"] == ["conduit-api", "conduit-web"] * 2   # web ikinci turda dosya değiştirmedi
+    assert wi.data["rounds"]["build"] == 1
+
+
+def test_partly_merged_set_resumes_with_next_pr(world):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    while not any(p["merged"] for p in gh.prs[API].values()):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    o.park(wi, "deneme")
+    o.store.transition(wi, "verify", "", "resume")
+    before = len(seen)
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test" and len(seen) == before   # yeni session koşmaz
+    assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
+
+
+# --- E8 ----------------------------------------------------------------------------------------
+def test_project_budget_stops_new_work_only(world):
+    o, gh, wi, seen = world
+    wi.cost_usd = 20.5
+    o.store.save(wi)
+    new = o.store.create("conduit", HUB, 2, "sha")
+    o.advance(new)
+    assert new.state == "parked" and "proje bütçesi doldu" in new.parked_reason and seen == []
+    wi.cost_usd = 5   # başlamış iş sürer; sınırın altında yeni iş de başlar
+    o.store.save(wi)
+    assert o.store.project_cost("conduit") < 20
+
+
+# --- tek repolu iş aynı yoldan, bugünkü davranışla geçer --------------------------------------------------
+def test_single_repo_flow_is_unchanged(tmp_path, monkeypatch):
+    remotes = tmp_path / "remotes"
+    for v in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", f"url.{remotes.as_uri()}/.insteadOf"), ("GIT_CONFIG_VALUE_0", "https://github.com/")]:
+        monkeypatch.setenv(*v)
+    gh = Hub(remotes)
+    demo = f"{ORG}/demo"
+    gh.order = [demo]
+    p = policy()
+    p.__dict__["projects"] = {"org": ORG, "projects": {"demo": {"hub": "demo"}}}
+    o = Orchestrator(tmp_path / "home", p, gh)
+    wi = o.store.create("demo", demo, 1, "sha")
+    src = write(tmp_path / "src", {"factory.yaml": helpers.FACTORY_YAML, "services/api/src/app/server.py": "x\n",
+                                   **{k: v.replace(WI, wi.id) for k, v in helpers.change_files().items()}})
+    git("init", "-q", "-b", "main", cwd=src)
+    git("add", "-A", cwd=src)
+    git("commit", "-q", "-m", "ilk", cwd=src)
+    git("clone", "-q", "--bare", str(src), str(remotes / f"{demo}.git"))
+    seen = []
+
+    def agent(ws, prompt, role, pol, home):
+        name = prompt.split("\n")[0].removeprefix("# Rol: ")
+        seen.append((name, (ws / "context").exists(), "Multi-repo\n" in prompt))
+        new = {"test writer": ("acceptance/greeting/test_greeting.py", 'record_property("wi", "AC-greeting-001")\n'), "coder": ("services/api/src/new.py", "1\n")}.get(name)
+        if new:
+            f = ws / "repo" / new[0]
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(new[1], encoding="utf-8")
+        (ws / "outbox" / "request.json").write_text('{"type": "done"}', encoding="utf-8")
+        if name in ("verifier", "code reviewer"):
+            (ws / "outbox" / "verdict.json").write_text(json.dumps({"schema": "factory/review-findings@1", "verdict": "pass", "summary": "ok", "findings": []}), encoding="utf-8")
+        return {"total_cost_usd": 0.1, "num_turns": 1}
+    monkeypatch.setattr(sessions, "run_agent", agent)
+
+    def reports(repo, run_id, dest, name="factory-reports"):
+        ok = gh.ci(*run_id.split("|")[1:]) == "success"
+        junit(dest / "acceptance.xml", [("acceptance.greeting.test_greeting", "t", "AC-greeting-001", ok)])
+        junit(dest / "unit-api.xml", [])
+        (dest / "ci-summary.json").write_text(json.dumps({"preview": {"health": True}, "acceptance": {"flaky": []}}), encoding="utf-8")
+        return True
+    monkeypatch.setattr(o, "reports", reports)
+    wi.data.update(change_id=helpers.CHANGE, spec_pr=99)
+    o.store.transition(wi, "tests_red")
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert seen == [(r, False, False) for r in ("test writer", "coder", "verifier", "code reviewer")]
+    assert gh.log == [("gate", demo, True), ("merge", demo)] and "prs" not in wi.data   # acceptance workflow'u istenmez
+    assert not any(s["context"] == "acceptance" for ss in gh.statuses.values() for s in ss)
+
+
+def test_unreachable_project_does_not_stop_others(tmp_path, monkeypatch):
+    class GH(Hub):
+        def paginate(self, path, params=None, **kw):
+            if path.startswith(f"repos/{HUB}/"):
+                raise GitHubError(404, "GET", path, "Not Found")
+            if path.endswith("/issues"):
+                return [{"number": 7, "user": OPERATOR, "title": "t"}]
+            return []
+    p = policy()
+    p.__dict__["projects"]["projects"]["demo"] = {"hub": "demo"}
+    o = Orchestrator(tmp_path, p, GH(tmp_path))
+    o.discover()
+    o.discover()
+    assert o.store.by_issue(f"{ORG}/demo", 7) and [r["event"] for r in o.store.audit_rows()].count("error") == 1
+
+
+def test_ci_runner_leaves_service_repo_tests_to_their_ci(monkeypatch, tmp_path):
+    from checks import ci_runner
+    ran = []
+    monkeypatch.setattr(ci_runner, "sh", lambda c, env=None: ran.append(c) or 0)
+    monkeypatch.setattr(ci_runner, "adapter", lambda fy, step, *a: {"ok": True, "url": "http://x"})
+    s = ci_runner.run_ci(yaml.safe_load(FY), WI, "a" * 40, tmp_path, "")
+    assert s["ok"] and s["unit"] == {} and len(ran) == 1 and "acceptance" in ran[0]

@@ -1,7 +1,7 @@
 # Rollerin GitHub App'leri (F3, izin tablosu). tools/create_apps.py manifest'leri buradan üretir.
 # Kimlik (app_id, actor) roles/agents.yaml'dadır; bu dosya yalnızca App'in adını, izinlerini ve kurulduğu repoları taşır.
 #
-# install:  project = projects.yaml'daki hub repoları; holdout = hub'ların factory.yaml'ındaki holdout_repo;
+# install:  project = projects.yaml'daki hub ve service repo'ları; holdout = hub'ların factory.yaml'ındaki holdout_repo;
 #           policy = factory-policy.
 # K4: hiçbir App administration, workflows, organizasyon variable/secret yazma ya da members:write taşımaz.
 # Verdict'ler MVP'de commit status'tür (statuses: write); checks: write F3'ün check-run hedefi için durur.

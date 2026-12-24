@@ -68,6 +68,15 @@ class Policy:
     def projects(self) -> dict:
         return self._y("projects.yaml")
 
+    def project_repos(self, name: str) -> list[str]:
+        """Projenin repoları; hub ilk sıradadır."""
+        p = self.projects["projects"][name]
+        return [p["hub"]] + [r for r in p.get("repos") or [] if r != p["hub"]]
+
+    def hub_of(self, repo: str) -> str | None:
+        """Service repo'sunun (kısa ad) hub'ı; repo hiçbir projede değilse None."""
+        return next((p["hub"] for n, p in self.projects["projects"].items() if repo in self.project_repos(n)), None)
+
     @cached_property
     def secret_patterns(self) -> list[dict]:
         f = self.root / "defaults" / "secret-patterns.yaml"

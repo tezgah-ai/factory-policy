@@ -75,6 +75,10 @@ class Store:
         row = self.db.execute("SELECT * FROM work_items WHERE repo = ? AND issue = ?", (repo, issue)).fetchone()
         return WorkItem(row) if row else None
 
+    def project_cost(self, project: str) -> float:
+        """Projenin bütün işlerinin toplam maliyeti (iptal edilenler dahil)."""
+        return self.db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM work_items WHERE project = ?", (project,)).fetchone()[0]
+
     def all(self, active_only: bool = False) -> list[WorkItem]:
         q = "SELECT * FROM work_items" + (" WHERE state != 'cancelled' AND NOT (state = 'deployed_test' AND step = 'done')" if active_only else "") + " ORDER BY created"
         return [WorkItem(r) for r in self.db.execute(q)]

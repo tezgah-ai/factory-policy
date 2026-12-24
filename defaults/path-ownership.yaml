@@ -70,3 +70,7 @@ manifest_dependency_keys:
     - devDependencies
     - peerDependencies
     - optionalDependencies
+# Multi-repo: test writer ve coder kendi reposuna yazar, ötekilerin yalnızca bu dosyalarını okur (interface ve contract).
+context:
+  hub: ["openspec/**", "acceptance/**", "docs/**", "factory.yaml", "conftest.py", "README.md"]
+  service: ["README.md", "docs/**", "contracts/**", "openapi.json", "openapi.yaml"]

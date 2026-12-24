@@ -64,6 +64,7 @@ class Apps:
         """install kapsamı -> repo adları."""
         if self._repos is None:
             hubs = [p["hub"] for p in self.policy.projects["projects"].values()]
+            repos = [r for n in self.policy.projects["projects"] for r in self.policy.project_repos(n)]
             holdouts = []
             for hub in hubs:
                 try:
@@ -73,7 +74,7 @@ class Apps:
                         holdouts.append(name.split("/")[-1])
                 except GitHubError:
                     pass
-            self._repos = {"project": hubs, "holdout": holdouts, "policy": [POLICY_REPO]}
+            self._repos = {"project": repos, "holdout": holdouts, "policy": [POLICY_REPO]}
         return self._repos
 
     def repos_for(self, role: str) -> list[str]:

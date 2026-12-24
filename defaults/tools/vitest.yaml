@@ -1,0 +1,23 @@
+# Araç başına kural verisi (F1-S5). Desenler Vitest 5.1.2'nin gerçek raporundan alındı (tests/data/vitest.xml).
+schema: factory/test-tool@1
+tool: vitest
+report_format: junit-xml
+# Rapor yolu ve reporter vitest.config.ts'tedir (insan yolu); komutta zorunlu argüman yoktur.
+required_args: []
+# Yüklenemeyen dosyanın rapordaki işareti: testcase adı dosya yoluyla aynıdır
+file_entry:
+  name_equals_classname: true
+  file_from: classname
+test_file_from: classname
+# Rapordaki yollar servis klasörüne görelidir
+report_paths: service
+# Testin etiketi adının başındadır; birden çok etiket yan yana yazılır: "[add-x#1.1][add-x#1.2] ..."
+tag_source:
+  name_regex: "\\[(?P<tag>[^\\]]+)\\]"
+missing_symbol:
+  - "Failed to resolve import \"(?P<relative>\\.{1,2}/[^\"]+)\" from"
+  - "Cannot find module '(?P<relative>\\.{1,2}/[^']+)' imported from"
+missing_symbol_scope: relative-specifier
+skip_markers:
+  - "\\b(test|it|describe)\\.(skip|skipIf|runIf|todo|fails)\\b"
+line_tag_comment: "//"

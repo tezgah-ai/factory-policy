@@ -1,12 +1,18 @@
-"""Orchestrator: work item state machine'i (çatı belge, Faz 1; tek repolu işler).
+"""Orchestrator: work item state machine'i (çatı belge; tek repolu işler ve PR set'ler).
 
   intent → spec → tests_red → build → verify → merged_test → deployed_test    (+ parked, cancelled)
 
 Orchestrator GitHub'ı poll eder; her `tick` her iş için en çok bir adım atar. İş akışı mantığı buradadır;
 rol, izin, sınır ve mod kararları factory-policy verisinden okunur. Her transition audit log'a yazılır.
+
+PR set (multi-repo): onaylı change'in repoları merge order'la `wi.data["pr_set"]`'te durur; hub en sondadır. Hub'ın PR'ı
+`work_pr`, `work_head` ve `merge_sha` alanlarında, service repo'larınınki `prs[<repo>]` altındadır. Bir yazma turunda sırası
+gelen repolar `todo` listesindedir ve bir tick'te bir session koşar. Acceptance hub'da birleşik preview'a karşı koşar
+(`acceptance` workflow'u); sonucu orchestrator PR set'in her PR'ına yazar.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -26,7 +32,7 @@ import yaml
 from checks import factory_yaml, tests_red
 from checks.common.github import GitHub, GitHubError
 from checks.common.policy import Policy
-from checks.common.spec import BRANCH, Change, find_change_by_work_item, list_changes
+from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
 from . import sessions
@@ -55,6 +61,7 @@ class Orchestrator:
         self._kill: tuple[float, bool] = (0.0, True)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self._discover_error = ""
+        self._project_error: dict[str, str] = {}
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
@@ -97,7 +104,12 @@ class Orchestrator:
         sonucu da başarısıza döner ve required check merge'ü tutar (M4)."""
         n = 0
         for _, full in self.project_repos():
-            for pr in self.gh.paginate(f"repos/{full}/pulls", params={"state": "open"}):
+            try:
+                prs = list(self.gh.paginate(f"repos/{full}/pulls", params={"state": "open"}))
+            except GitHubError as e:
+                self.store.audit(None, "orchestrator", "error", {"where": "regate_open_prs", "repo": full, "error": str(e)[:200]})
+                continue
+            for pr in prs:
                 try:
                     self.gh.post(f"repos/{full}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr["number"])}})
                     n += 1
@@ -173,19 +185,19 @@ class Orchestrator:
             zipfile.ZipFile(io.BytesIO(r.read())).extractall(dest)
         return True
 
-    def dispatch_gate(self, wi: WorkItem, pr: int) -> None:
-        self.gh.post(f"repos/{wi.repo}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr)}})
+    def dispatch_gate(self, wi: WorkItem, pr: int, full: str | None = None) -> None:
+        self.gh.post(f"repos/{full or wi.repo}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr)}})
         wi.data["gate_dispatched"] = datetime.now(timezone.utc).isoformat()
-        self.store.audit(wi.id, "orchestrator", "gate_policy.dispatched", {"pr": pr})
+        self.store.audit(wi.id, "orchestrator", "gate_policy.dispatched", {"pr": pr} | ({"repo": full} if full and full != wi.repo else {}))
 
-    def gate_ok(self, wi: WorkItem, sha: str, pr: int | None = None) -> bool | None:
+    def gate_ok(self, wi: WorkItem, sha: str, pr: int | None = None, full: str | None = None) -> bool | None:
         """Dispatch'ten sonra yazılmış gate-policy sonucu. None: henüz yok."""
-        st = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["gate_policy"])
+        st = self.status(full or wi.repo, sha, self.policy.identity["status_contexts"]["gate_policy"])
         since = wi.data.get("gate_dispatched")
         if st is None or (since and ts(st["created_at"]) < ts(since).replace(microsecond=0)):
             return None
         if pr and self.stale_after_kill(st):   # kill switch açıkken yazılmış başarısız sonuç kendiliğinden yenilenir
-            self.dispatch_gate(wi, pr)
+            self.dispatch_gate(wi, pr, full)
             self.store.save(wi)
             return None
         return st["state"] == "success"
@@ -196,32 +208,170 @@ class Orchestrator:
             return None
         return run["conclusion"] == "success"
 
-    def merge(self, wi: WorkItem, pr: int, title: str, role: str) -> str | None:
+    def merge(self, wi: WorkItem, pr: int, title: str, role: str, full: str | None = None) -> str | None:
         """PR'ı açan rolün kimliğiyle merge eder (apps modu; F3): orchestrator'ın App'i `contents:write` taşımaz."""
         if self.kill_switch():
             return None
-        gh = self.role_gh(role, wi.repo)
+        full = full or wi.repo
+        gh = self.role_gh(role, full)
         try:
-            r = gh.put(f"repos/{wi.repo}/pulls/{pr}/merge", {"merge_method": "merge", "commit_title": f"{title} (#{pr})",
+            r = gh.put(f"repos/{full}/pulls/{pr}/merge", {"merge_method": "merge", "commit_title": f"{title} (#{pr})",
                                                                   "commit_message": f"Factory-Work-Item: {wi.id}"})
         except GitHubError as e:
-            self.store.audit(wi.id, "orchestrator", "merge.refused", {"pr": pr, "error": str(e)[:300]})
+            self.store.audit(wi.id, "orchestrator", "merge.refused", {"repo": full, "pr": pr, "error": str(e)[:300]})
             return None
-        self.store.audit(wi.id, "orchestrator", "pr.merged", {"pr": pr, "sha": r["sha"]})
+        self.store.audit(wi.id, "orchestrator", "pr.merged", {"repo": full, "pr": pr, "sha": r["sha"]})
         try:
-            ref = self.gh.get(f"repos/{wi.repo}/pulls/{pr}")["head"]["ref"]
-            gh.delete(f"repos/{wi.repo}/git/refs/heads/{ref}")
+            ref = self.gh.get(f"repos/{full}/pulls/{pr}")["head"]["ref"]
+            gh.delete(f"repos/{full}/git/refs/heads/{ref}")
         except GitHubError:
             pass
         return r["sha"]
 
-    def merged_elsewhere(self, wi: WorkItem, pr: int) -> str | None:
+    def merged_elsewhere(self, wi: WorkItem, pr: int, full: str | None = None) -> str | None:
         """PR merge olmuşsa merge commit'inin SHA'sı; değilse ya da okunamadıysa None."""
         try:
-            data = self.gh.get(f"repos/{wi.repo}/pulls/{pr}")
+            data = self.gh.get(f"repos/{full or wi.repo}/pulls/{pr}")
         except Exception:
             return None
         return data.get("merge_commit_sha") if data.get("merged") else None
+
+    # --- PR set ----------------------------------------------------------------------------
+    def pr_set(self, wi: WorkItem) -> list[str]:
+        """PR set'in repoları (owner/name), merge order'la. Tek repolu işte yalnızca hub."""
+        return wi.data.get("pr_set") or [wi.repo]
+
+    def multi(self, wi: WorkItem) -> bool:
+        """Projenin birden çok reposu var: acceptance birleşik preview'da koşar (PR set tek repolu olsa da)."""
+        return bool(wi.data.get("multi"))
+
+    def pr_field(self, wi: WorkItem, full: str, field: str):
+        """field: work_pr | work_head | merge_sha | ci_audited"""
+        return (wi.data if full == wi.repo else wi.data.get("prs", {}).get(full, {})).get(field)
+
+    def set_pr_field(self, wi: WorkItem, full: str, field: str, value) -> None:
+        (wi.data if full == wi.repo else wi.data.setdefault("prs", {}).setdefault(full, {}))[field] = value
+
+    def pr_ref(self, wi: WorkItem, full: str) -> str:
+        return ("" if full == wi.repo else full) + f"#{self.pr_field(wi, full, 'work_pr')}"
+
+    def pr_refs(self, wi: WorkItem) -> str:
+        return ", ".join(self.pr_ref(wi, r) for r in self.pr_set(wi))
+
+    def targets(self, wi: WorkItem, paths: list[str]) -> list[str]:
+        """Bulguların yolları -> düzeltilecek repolar. Service repo'sunun yolu `context/<repo>/`, `<repo>/` ya da `<repo>:` ile başlar."""
+        hit = set()
+        for p in paths:
+            p = p.removeprefix("context/")
+            hit.add(next((r for r in self.pr_set(wi) if r != wi.repo and p.startswith((r.split("/")[1] + "/", r.split("/")[1] + ":"))), wi.repo))
+        return [r for r in self.pr_set(wi) if r in hit]
+
+    def start_pr_set(self, wi: WorkItem, ch: Change, fy: dict) -> None:
+        """PR set onaylı change'den bir kez okunur."""
+        if "pr_set" in wi.data:
+            return
+        wi.data["multi"] = is_multi_repo(fy)
+        order = pr_set(ch, fy) if wi.data["multi"] else [wi.repo.split("/")[1]]
+        wi.data["pr_set"] = [wi.repo if r == fy.get("spec_home") or len(order) == 1 else f"{self.org}/{r}" for r in order]
+        # kod yazılacak repolar: görevi olanlar; hub'da servis yoksa orada kod da yoktur
+        tasks = ch.tasks_by_repo() if wi.data["multi"] else {}
+        wi.data["code_repos"] = [f for f, r in zip(wi.data["pr_set"], order) if not wi.data["multi"] or (tasks.get(r) and factory_yaml.services_of(fy, r))]
+        if wi.data["multi"]:
+            self.store.audit(wi.id, "orchestrator", "pr_set.created", {"repos": wi.data["pr_set"], "code_repos": wi.data["code_repos"]})
+
+    def multi_args(self, wi: WorkItem, role: str, full: str) -> dict:
+        """Multi-repo'da session'a verilen ek argümanlar; tek repoda boştur."""
+        if not self.multi(wi):
+            return {}
+        ctx = []
+        rules = self.policy.ownership["context"]
+        narrow = role in ("test-writer", "coder")   # yazan roller ötekilerin yalnızca interface ve contract dosyalarını okur
+        for r in dict.fromkeys(self.pr_set(wi) + [f for n, f in self.project_repos() if n == wi.project]):
+            if r != full:
+                paths = rules["hub" if r == wi.repo else "service"] if narrow else None
+                ctx.append(sessions.Context(r.split("/")[1], self.repo(r), paths))
+        return {"target": full, "context": ctx}
+
+    def multi_note(self, wi: WorkItem, ch: Change, full: str) -> str:
+        """Görev metnine eklenen multi-repo açıklaması; tek repoda boştur."""
+        if not self.multi(wi):
+            return ""
+        short, hub = full.split("/")[1], wi.repo.split("/")[1]
+        nums = ch.tasks_by_repo().get(short, [])
+        where = "`repo/openspec/`, `repo/acceptance/` ve `repo/factory.yaml`" if full == wi.repo else \
+                f"`context/{hub}/openspec/changes/{ch.id}/`, `context/{hub}/acceptance/` ve `context/{hub}/factory.yaml`"
+        return (f"\n## Multi-repo\n\nBu iş birden çok repoya dokunuyor: {', '.join('`' + r.split('/')[1] + '`' for r in self.pr_set(wi))} (merge order). "
+                f"Bu session'ın reposu `{short}`: `repo/` odur ve yalnızca ona yazarsın. Öteki repolar `context/<repo>/` altında salt okunurdur; "
+                f"dosya listesi `input/context-tree.txt`'tedir.\nOnaylı change ve kabul dosyaları: {where}. "
+                f"`{short}` reposunun görevleri: {', '.join(nums) or 'yok'}.\n")
+
+    def acceptance_run(self, wi: WorkItem, key: str) -> tuple[dict, Path] | None:
+        """Birleşik preview koşusu: PR set'in güncel head'leriyle hub'ın `acceptance` workflow'unu ister, bitince sonucu
+        her PR'ın head'ine `acceptance` status'ü olarak yazar. Head'ler değişirse yeni koşu istenir."""
+        heads = {r: self.pr_field(wi, r, "work_head") for r in self.pr_set(wi)}
+        digest = hashlib.sha256(json.dumps(heads, sort_keys=True).encode()).hexdigest()[:12]
+        a = wi.data.get("acceptance") or {}
+        wait = f"{key}:acceptance"
+        if a.get("digest") != digest:
+            n = wi.data["acceptance_n"] = wi.data.get("acceptance_n", 0) + 1
+            run_key = f"{digest}-{n}"
+            refs = {r.split("/")[1]: s for r, s in heads.items() if r != wi.repo}
+            self.gh.post(f"repos/{wi.repo}/actions/workflows/acceptance.yml/dispatches",
+                         {"ref": "main", "inputs": {"work_item": wi.id, "run_key": run_key, "sha": heads[wi.repo], "refs": json.dumps(refs)}})
+            wi.data["acceptance"] = {"digest": digest, "run_key": run_key}
+            wi.data.get("waits", {}).pop(wait, None)
+            self.store.audit(wi.id, "orchestrator", "acceptance.dispatched", {"run_key": run_key, "heads": heads})
+            self.store.save(wi)
+            return None
+        title = f"acceptance {wi.id} {a['run_key']}"
+        runs = self.gh.get(f"repos/{wi.repo}/actions/runs", params={"event": "workflow_dispatch", "per_page": 50})["workflow_runs"]
+        run = next((r for r in runs if r.get("display_title") == title), None)
+        if run is None or run["status"] != "completed":
+            if self.waited_too_long(wi, wait):
+                self.park(wi, "birleşik preview'ın acceptance sonucu beklenen sürede gelmedi (hub'ın `acceptance` workflow'una bakın)")
+            else:
+                self.store.save(wi)
+            return None
+        dest = Path(tempfile.mkdtemp(prefix="factory-acceptance-"))
+        self.reports(wi.repo, run["id"], dest)
+        if not a.get("reported"):
+            ok, flaky = run["conclusion"] == "success", []
+            try:
+                flaky = json.loads((dest / "ci-summary.json").read_text(encoding="utf-8")).get("acceptance", {}).get("flaky", [])
+            except Exception:
+                pass
+            for r, sha in heads.items():
+                if not self.pr_field(wi, r, "merge_sha"):
+                    self.set_status(r, sha, self.policy.identity["status_contexts"]["acceptance"], ok, f"birleşik preview: {run['conclusion']} ({a['run_key']})")
+            a["reported"] = True
+            self.store.audit(wi.id, "orchestrator", "acceptance.result", {"heads": heads, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
+            self.store.save(wi)
+        return run, dest
+
+    def results(self, wi: WorkItem, key: str) -> dict[str, tuple[dict, Path]] | None:
+        """PR set'in sonuçları: repo -> (koşu, raporlar). Multi-repo'da hub'ın sonucu birleşik acceptance koşusudur. Eksik varsa None."""
+        if not self.multi(wi):
+            got = self.ci_result(wi, wi.data["work_head"], key)
+            return None if got is None else {wi.repo: got}
+        acc = self.acceptance_run(wi, key)   # en uzun süren; bitmeden ötekilerin raporu indirilmez
+        if acc is None:
+            return None
+        out = {}
+        for r in self.pr_set(wi):
+            if r != wi.repo:
+                got = self.ci_result(wi, self.pr_field(wi, r, "work_head"), f"{key}:{r}", r)
+                if got is None:
+                    return None
+                out[r] = got
+        out[wi.repo] = acc
+        return out
+
+    def digest(self, wi: WorkItem, res: dict[str, tuple[dict, Path]], fy: dict) -> str:
+        """Bütün repoların test özeti."""
+        if not self.multi(wi):
+            return self.junit_digest(res[wi.repo][1], fy)
+        return "\n\n".join(f"### {r.split('/')[1]}{' (birleşik preview, acceptance)' if r == wi.repo else ''}: {run['conclusion']}\n\n"
+                            + self.junit_digest(d, fy, None if r == wi.repo else r.split("/")[1]) for r, (run, d) in res.items())
 
     def park(self, wi: WorkItem, reason: str, need: str = "technical") -> None:
         wi.parked_from, wi.parked_reason = wi.state, reason
@@ -236,13 +386,13 @@ class Orchestrator:
         spec_merged = wi.state in ("tests_red", "build", "verify") or (wi.state == "parked" and wi.parked_from in ("tests_red", "build", "verify"))
         self.store.transition(wi, "cancelled", "", reason)
         if spec_merged and wi.data.get("change_id"):
-            left = {"change": wi.data["change_id"], "work_pr": wi.data.get("work_pr"), "holdout_branch": (wi.data.get("holdout") or {}).get("branch")}
+            left = {"change": wi.data["change_id"], "work_pr": wi.data.get("work_pr"), "prs": wi.data.get("prs", {}), "holdout_branch": (wi.data.get("holdout") or {}).get("branch")}
             self.store.audit(wi.id, "orchestrator", "cancelled.leftovers", left)
             try:
                 self.comment(wi.repo, wi.issue, f"🛑 **İş iptal edildi** ({reason}). Geride kalanlar:\n\n"
                              f"- Onaylı change main'de duruyor: `openspec/changes/{left['change']}/`. Aynı capability'ye yeni iş açılabilmesi için "
                              f"bir insan PR'ıyla silin (ya da issue'yu yeniden açmadan önce bırakın).\n"
-                             + (f"- Work item PR'ı: #{left['work_pr']} (açıksa kapatın).\n" if left["work_pr"] else "")
+                             + (f"- Work item PR'ı: {self.pr_refs(wi)} (açıksa kapatın; merge olmuş PR main'de kalır).\n" if left["work_pr"] or left["prs"] else "")
                              + (f"- Holdout branch'i: `{left['holdout_branch']}`.\n" if left["holdout_branch"] else ""))
             except GitHubError:
                 pass
@@ -270,20 +420,23 @@ class Orchestrator:
         return yaml.safe_load(repo.git("show", "origin/main:factory.yaml"))
 
     def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *,
-                table=None, optional: bool = False) -> sessions.SessionResult | None:
+                table=None, optional: bool = False, target: str | None = None, context: list | None = None) -> sessions.SessionResult | None:
         """Bir agent session'ı çalıştırır. Budget cap ve kill switch burada uygulanır.
         optional: session başarısız olursa iş park edilmez ve yeniden denenmez (observe adımları: holdout)."""
-        repo = self.repo(wi.repo)
-        repo.sync()
-        fy = self.factory_yaml(repo)
+        hub = self.repo(wi.repo)
+        hub.sync()
+        fy = self.factory_yaml(hub)
+        repo = self.repo(target or wi.repo)
+        for r in ([repo] if repo is not hub else []) + [c.repo for c in context or [] if c.repo is not hub]:
+            r.sync()
         budget = factory_yaml.effective_budget(fy, self.policy)
         if wi.cost_usd >= budget:
             if not optional:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
-        self.store.audit(wi.id, role, "session.started", {"branch": branch, "model": self.policy.role(role)["models"][0]})
+        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0]})
         res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role,
-                                   work_item=wi.id, task=task, inputs=inputs, branch=branch)
+                                   work_item=wi.id, task=task, inputs=inputs, branch=branch, context=context or [])
         wi.cost_usd += res.cost_usd
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
@@ -303,12 +456,24 @@ class Orchestrator:
 
     # --- keşif -------------------------------------------------------------------------
     def project_repos(self) -> list[tuple[str, str]]:
-        """(proje, repo) çiftleri. Faz 1: tek repolu işler; intent issue'ları projenin hub reposunda açılır."""
+        """(proje, repo) çiftleri; her projede hub ilk sıradadır."""
+        return [(name, f"{self.org}/{r}") for name in self.policy.projects["projects"] for r in self.policy.project_repos(name)]
+
+    def hubs(self) -> list[tuple[str, str]]:
+        """(proje, hub) çiftleri. Intent issue'ları yalnızca hub'da açılır."""
         return [(name, f"{self.org}/{p['hub']}") for name, p in self.policy.projects["projects"].items()]
 
     def discover(self) -> None:
-        for project_name, full in self.project_repos():
-            for issue in self.gh.paginate(f"repos/{full}/issues", params={"labels": "intent", "state": "open"}):
+        for project_name, full in self.hubs():
+            try:
+                issues = list(self.gh.paginate(f"repos/{full}/issues", params={"labels": "intent", "state": "open"}))
+            except GitHubError as e:   # bir projeye erişilemezse (App kurulmamış, repo yok) ötekiler sürer; hata bir kez yazılır
+                if self._project_error.get(full) != str(e)[:200]:
+                    self._project_error[full] = str(e)[:200]
+                    self.store.audit(None, "orchestrator", "error", {"where": "discover", "repo": full, "error": str(e)[:200]})
+                continue
+            self._project_error.pop(full, None)
+            for issue in issues:
                 if "pull_request" in issue or self.store.by_issue(full, issue["number"]):
                     continue
                 if not self.policy.human_roles(user_id=issue["user"]["id"]):
@@ -377,6 +542,7 @@ class Orchestrator:
             if "resume" in labels:
                 self.label(wi.repo, wi.issue, remove=["resume", "needs:product", "needs:technical"])
                 wi.data["rounds"], wi.data["session_failures"] = {}, 0
+                wi.data.pop("acceptance", None)   # birleşik koşu yeniden istenir
                 self.clear_wait(wi)
                 self.store.transition(wi, wi.parked_from or "intent", "", "resume")
             return
@@ -428,14 +594,23 @@ class Orchestrator:
         issue_md = f"# {issue['title']}\n\n{issue['body'] or ''}\n" + "".join(f"\n---\n**{c['user']['login']} yorumu:**\n\n{c['body']}\n" for c in comments)
         repo = self.repo(wi.repo)
         repo.sync()
+        fy = self.factory_yaml(repo)
+        cap = factory_yaml.project_budget(fy)
+        if cap is not None and not wi.cost_usd and (spent := self.store.project_cost(wi.project)) >= cap:
+            return self.park(wi, f"proje bütçesi doldu: {spent:.2f} / {cap:.2f} USD (`budgets.project_usd`). Yeni iş başlamaz; başlamış işler sürer.")
+        wi.data["multi"] = is_multi_repo(fy)
         existing = wi.data.get("change_id")
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
+                + (f"Proje birden çok repodan oluşuyor: {', '.join('`' + r + '`' for r in fy['repos'])}; hub `{fy['spec_home']}`. Hub `repo/`'dadır, ötekiler "
+                   "`context/<repo>/` altında salt okunurdur (dosya listesi `input/context-tree.txt`). `repos` listesine ve `tasks.md`'ye yalnızca kodu değişecek "
+                   "service repo'larını, bağımlı olunan önce gelecek sırayla yaz; görev numaraları repolar arasında tekrar etmez (ilk repo 1.x, ikinci 2.x). "
+                   "Acceptance test'ler hub'dadır; hub'ı yalnızca kendi kodu değişecekse yaz.\n" if wi.data["multi"] else "")
                 + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma.\n" if existing else "")
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
         res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md")},
-                           branch=branch)
+                           branch=branch, **self.multi_args(wi, "intent-agent", wi.repo))
         if res is None:
             return
         if res.request["type"] == "blocked":
@@ -532,9 +707,10 @@ class Orchestrator:
         ch = find_change_by_work_item(tmp, wi.id) or Change(tmp, wi.data["change_id"])
         return tmp, ch
 
-    def junit_digest(self, report_dir: Path, fy: dict) -> str:
+    def junit_digest(self, report_dir: Path, fy: dict, service_repo: str | None = None) -> str:
+        """service_repo: yalnızca o reponun unit test raporları; None: hub'ın servisleri ve acceptance."""
         lines = []
-        for rel in [s["test"]["report"] for s in fy["services"].values()] + [fy["acceptance"]["report"]]:
+        for rel in self.report_paths(fy, service_repo):
             f = report_dir / Path(rel).name
             if not f.is_file():
                 lines.append(f"- `{rel}`: rapor yok")
@@ -553,87 +729,125 @@ class Orchestrator:
                 lines.append(f"\n  **{c.get('classname')}::{c.get('name')}**\n\n```\n{detail}\n```")
         return "\n".join(lines)
 
-    def ci_result(self, wi: WorkItem, sha: str, key: str) -> tuple[dict, Path] | None:
+    @staticmethod
+    def report_paths(fy: dict, service_repo: str | None) -> list[str]:
+        svcs = factory_yaml.services_of(fy, service_repo) if service_repo else {n: s for n, s in fy["services"].items() if not s.get("repo") or s["repo"] == fy.get("spec_home")}
+        return [s["test"]["report"] for s in svcs.values()] + ([] if service_repo else [fy["acceptance"]["report"]])
+
+    def ci_result(self, wi: WorkItem, sha: str, key: str, full: str | None = None) -> tuple[dict, Path] | None:
         """Tamamlanan CI koşusunu ve raporlarını döndürür; henüz bitmediyse None (gerekirse park eder)."""
-        run = self.ci_run(wi.repo, sha)
+        full = full or wi.repo
+        run = self.ci_run(full, sha)
         if run is None or run["status"] != "completed":
             if self.waited_too_long(wi, key):
-                self.park(wi, f"ci sonucu beklenen sürede gelmedi (commit {sha[:7]})")
+                self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})")
             else:
                 self.store.save(wi)
             return None
-        self.clear_wait(wi)
+        if ":" not in key:   # multi-repo'da öteki beklemelerin süresi sıfırlanmaz
+            self.clear_wait(wi)
         dest = Path(tempfile.mkdtemp(prefix="factory-reports-"))
-        self.reports(wi.repo, run["id"], dest)
-        if wi.data.get("ci_audited") != f"{run['id']}/{run.get('run_attempt')}":   # her koşu bir kez yazılır (M6: flaky oranı)
+        self.reports(full, run["id"], dest)
+        if self.pr_field(wi, full, "ci_audited") != f"{run['id']}/{run.get('run_attempt')}":   # her koşu bir kez yazılır (M6: flaky oranı)
             flaky = []
             try:
                 flaky = json.loads((dest / "ci-summary.json").read_text(encoding="utf-8")).get("acceptance", {}).get("flaky", [])
             except Exception:
                 pass
-            wi.data["ci_audited"] = f"{run['id']}/{run.get('run_attempt')}"
-            self.store.audit(wi.id, "orchestrator", "ci.result", {"sha": sha, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
+            self.set_pr_field(wi, full, "ci_audited", f"{run['id']}/{run.get('run_attempt')}")
+            self.store.audit(wi.id, "orchestrator", "ci.result", {"repo": full, "sha": sha, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
         return run, dest
+
+    def classify_repo(self, wi: WorkItem, full: str, rdir: Path, fy: dict) -> dict:
+        """Bir reponun tests-red değeri. Multi-repo'da service repo'su kendi görevlerinin unit test'leriyle, hub acceptance ile
+        değerlendirilir; tek repoda ikisi birliktedir."""
+        repo, sha, short = self.repo(full), self.pr_field(wi, full, "work_head"), full.split("/")[1]
+        repo.sync()
+        table = self.policy.path_table(fy)
+        hub_dir, ch = self.change(wi, wi.data["work_head"])
+        head_dir = hub_dir
+        if full != wi.repo:
+            head_dir = Path(tempfile.mkdtemp(prefix="factory-"))
+            repo.export(sha, head_dir)
+        multi, service = self.multi(wi), full != wi.repo
+        nums = ch.tasks_by_repo().get(short, []) if multi else ch.task_numbers()
+        svcs = factory_yaml.services_of(fy, short) if multi else fy["services"]
+        tags = {f"{ch.id}#{n}" for n in nums} | (set() if service else set(ch.scenarios()))
+        changed = repo.changed_files("origin/main", sha)
+        wi_files = set()
+        for f in changed:
+            p = head_dir / f
+            if p.is_file() and table.classify(f) == "test" and p.suffix in (".py", ".ts", ".tsx", ".js", ".jsx"):
+                text = p.read_text(encoding="utf-8", errors="replace")
+                if any(t in text for t in tags):
+                    wi_files.add(f)
+        reports = []
+        for s in svcs.values():
+            rule = self.policy.tool(s["test"]["tool"])
+            reports.append((rule, rdir / Path(s["test"]["report"]).name, tests_red.report_base(rule, s["path"])))
+        health = True
+        if not service:
+            reports.append((self.policy.tool(fy["acceptance"]["tool"]), rdir / Path(fy["acceptance"]["report"]).name, ""))
+            try:
+                health = bool(json.loads((rdir / "ci-summary.json").read_text(encoding="utf-8")).get("preview", {}).get("health", False))
+            except Exception:
+                health = False
+        result = tests_red.classify_pr(reports=reports, work_item_tags=tags, work_item_files=wi_files,
+                                       project_mods=tests_red.project_modules(head_dir, [s["path"] for s in svcs.values()]),
+                                       diff_classes={table.classify(f) for f in changed}, health_ok=health)
+        for d in {hub_dir, head_dir}:
+            shutil.rmtree(d, ignore_errors=True)
+        value = result["value"]
+        self.store.audit(wi.id, "orchestrator", "tests_red.classified", ({"repo": full} if multi else {}) | {
+            "sha": sha, "value": value, "reason": result.get("reason"), "tests": [f"{t['name']}={t['class']}" for t in result["tests"]]})
+        self.set_status(full, sha, self.policy.identity["status_contexts"]["tests_red"], value == "valid_red", value + (": " + result["reason"] if result.get("reason") else ""))
+        if service:
+            for t in result["tests"]:
+                t["file"] = f"{short}/{t['file']}"
+        return result
 
     def s_tests_red(self, wi: WorkItem, issue: dict) -> None:
         branch = f"wi/{wi.id}/work"
-        repo = self.repo(wi.repo)
+        hub = self.repo(wi.repo)
         if wi.step == "ci":
-            sha = wi.data["work_head"]
-            got = self.ci_result(wi, sha, "tests_red")
-            if got is None:
+            res = self.results(wi, "tests_red")
+            if res is None:
                 return
-            run, rdir = got
-            repo.sync()
-            fy = self.factory_yaml(repo)
-            table = self.policy.path_table(fy)
-            head_dir, ch = self.change(wi, sha)
-            tags = set(ch.scenarios()) | {f"{ch.id}#{n}" for n in ch.task_numbers()}
-            changed = repo.changed_files("origin/main", sha)
-            classes = {table.classify(f) for f in changed}
-            wi_files = set()
-            for f in changed:
-                p = head_dir / f
-                if p.is_file() and table.classify(f) == "test" and p.suffix == ".py":
-                    text = p.read_text(encoding="utf-8", errors="replace")
-                    if any(t in text for t in tags):
-                        wi_files.add(f)
-            summary = {}
-            try:
-                summary = json.loads((rdir / "ci-summary.json").read_text(encoding="utf-8"))
-            except Exception:
-                pass
-            reports = [(self.policy.tool(s["test"]["tool"]), rdir / Path(s["test"]["report"]).name, "") for s in fy["services"].values()]
-            reports.append((self.policy.tool(fy["acceptance"]["tool"]), rdir / Path(fy["acceptance"]["report"]).name, ""))
-            result = tests_red.classify_pr(reports=reports, work_item_tags=tags, work_item_files=wi_files,
-                                           project_mods=tests_red.project_modules(head_dir, [s["path"] for s in fy["services"].values()]),
-                                           diff_classes=classes, health_ok=bool(summary.get("preview", {}).get("health", False)))
-            shutil.rmtree(head_dir, ignore_errors=True)
+            self.clear_wait(wi)
+            hub.sync()
+            fy = self.factory_yaml(hub)
+            each = {r: self.classify_repo(wi, r, d, fy) for r, (_, d) in res.items()}
+            bad = {r: x for r, x in each.items() if x["value"] != "valid_red"}
+            first = next(iter(bad.values()), each[wi.repo])
+            result = {**first, "tests": [t for x in each.values() for t in x["tests"]]}
             value = result["value"]
-            self.store.audit(wi.id, "orchestrator", "tests_red.classified", {"sha": sha, "value": value, "reason": result.get("reason"),
-                                                                             "tests": [f"{t['name']}={t['class']}" for t in result["tests"]]})
-            self.set_status(wi.repo, sha, self.policy.identity["status_contexts"]["tests_red"], value == "valid_red", value + (": " + result["reason"] if result.get("reason") else ""))
-            wi.data["tests_red"] = {"sha": sha, **result}
+            wi.data["tests_red"] = {"sha": wi.data["work_head"], **result}
             if value == "valid_red":
                 wi.data["feedback"] = ""
                 return self.store.transition(wi, "build", "", "valid red")
-            if value == "environment_unavailable":
+            if any(x["value"] == "environment_unavailable" for x in bad.values()):
                 return self.park(wi, "preview environment sağlıksız; tests-red değerlendirilemedi")
             rows = "\n".join(f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in result["tests"])
-            fb = (f"tests-red sonucu: `{value}`. {result.get('reason', '')}\n\n{rows}\n\n"
+            heads = "; ".join((f"{r.split('/')[1]}: " if self.multi(wi) else "") + f"`{x['value']}`. {x.get('reason', '')}" for r, x in bad.items())
+            fb = (f"tests-red sonucu: {heads}\n\n{rows}\n\n"
                   "Beklenen: işin her testi çalışmalı ve yalnızca ürün davranışı henüz yazılmadığı için başarısız olmalı (assertion ya da eksik proje sembolü). "
-                  "Skip, sözdizimi hatası, eksik fixture, yanlış import ya da zaten geçen test kabul edilmez.\n\n" + self.junit_digest(rdir, fy))
+                  "Skip, sözdizimi hatası, eksik fixture, yanlış import ya da zaten geçen test kabul edilmez.\n\n" + self.digest(wi, res, fy))
+            wi.data["todo"] = list(bad)
             if self.bump(wi, "tests_fix", fb):
                 self.store.transition(wi, "tests_red", "", value)
             return
-        repo.sync()
+        hub.sync()
         if self.holdout_repo(wi) and "holdout" not in wi.data:
             return self.write_holdout(wi)   # bir tick'te bir session: test writer sonraki tick'te başlar
         _, ch = self.change(wi)
-        task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
-                f"Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz.\n"
+        self.start_pr_set(wi, ch, self.factory_yaml(hub))
+        todo = wi.data["todo"] = wi.data.get("todo") or list(self.pr_set(wi))
+        full = todo[0]
+        what = "Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz." if not self.multi(wi) else \
+               ("Bu change'in bütün acceptance example'leri için acceptance test'leri yaz." if full == wi.repo else "Bu reponun görevleri için unit test'leri yaz; acceptance test yazma.")
+        task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n{what}\n" + self.multi_note(wi, ch, full)
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
-        res = self.session(wi, "test-writer", task, {}, branch=branch)
+        res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
         if res is None:
             return
         if res.request["type"] != "done" or res.violations or not (res.changed or res.deleted):
@@ -644,13 +858,24 @@ class Orchestrator:
             if self.bump(wi, "tests_fix", why):
                 self.store.save(wi)
             return
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
-        if not wi.data.get("work_pr"):
-            body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: #{wi.issue}\nSpec: #{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
-            wi.data["work_pr"] = self.role_gh(res.role, wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})["number"]
-        wi.data["work_head"], wi.data["feedback"] = sha, ""
+        sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
+        self.set_pr_field(wi, full, "work_head", sha)
+        if not self.pr_field(wi, full, "work_pr"):
+            at = "" if full == wi.repo else wi.repo
+            body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: {at}#{wi.issue}\nSpec: {at}#{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
+            pr = self.role_gh(res.role, full).post(f"repos/{full}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})
+            self.set_pr_field(wi, full, "work_pr", pr["number"])
+        todo.pop(0)
+        if todo:   # sıradaki repo sonraki tick'te; geri bildirim o session'a da verilir
+            return self.store.save(wi)
+        wi.data["feedback"] = ""
         self.clear_wait(wi)
         self.store.transition(wi, "tests_red", "ci", f"testler push edildi ({sha[:7]})")
+
+    @staticmethod
+    def change_path(wi: WorkItem, ch: Change, full: str) -> str:
+        """Onaylı change'in workspace'teki yolu."""
+        return f"{'repo' if full == wi.repo else 'context/' + wi.repo.split('/')[1]}/openspec/changes/{ch.id}/"
 
     # --- holdout (M5; observe) ---------------------------------------------------------------------
     # Holdout senaryoları projenin private holdout reposunda durur; test writer, coder, verifier ve code reviewer görmez.
@@ -696,8 +921,9 @@ class Orchestrator:
         if not h.get("branch") or self.policy.mode("holdout") == "off":
             return
         try:
+            refs = {"refs": json.dumps({r.split("/")[1]: self.pr_field(wi, r, "work_head") for r in self.pr_set(wi) if r != wi.repo})} if self.multi(wi) else {}
             self.gh.post(f"repos/{h['repo']}/actions/workflows/holdout.yml/dispatches",
-                         {"ref": "main", "inputs": {"project_repo": wi.repo, "sha": sha, "branch": h["branch"], "tests": h["tests_dir"], "work_item": wi.id}})
+                         {"ref": "main", "inputs": {"project_repo": wi.repo, "sha": sha, "branch": h["branch"], "tests": h["tests_dir"], "work_item": wi.id} | refs})
             h.update(run_sha=sha, dispatched=datetime.now(timezone.utc).isoformat())
             self.store.audit(wi.id, "orchestrator", "holdout.dispatched", {"sha": sha, "repo": h["repo"]})
         except GitHubError as e:
@@ -736,82 +962,116 @@ class Orchestrator:
     # --- build -----------------------------------------------------------------------------
     def s_build(self, wi: WorkItem, issue: dict) -> None:
         branch = f"wi/{wi.id}/work"
-        repo = self.repo(wi.repo)
+        hub = self.repo(wi.repo)
         if wi.step == "ci":
-            sha = wi.data["work_head"]
-            got = self.ci_result(wi, sha, "build")
-            if got is None:
+            res = self.results(wi, "build")
+            if res is None:
                 return
-            run, rdir = got
-            if run["conclusion"] == "success":
+            self.clear_wait(wi)
+            red = [r for r, (run, _) in res.items() if run["conclusion"] != "success"]
+            if not red:
                 wi.data["feedback"] = ""
-                self.dispatch_holdout(wi, sha)
+                self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
-            repo.sync()
-            fb = f"CI başarısız (commit {sha[:7]}).\n\n" + self.junit_digest(rdir, self.factory_yaml(repo))
+            hub.sync()
+            heads = ", ".join((f"{r.split('/')[1]} " if self.multi(wi) else "") + (self.pr_field(wi, r, "work_head") or "")[:7] for r in red)
+            fb = f"CI başarısız (commit {heads}).\n\n" + self.digest(wi, res, self.factory_yaml(hub))
             try:
-                s = json.loads((rdir / "ci-summary.json").read_text(encoding="utf-8"))
+                s = json.loads((res[wi.repo][1] / "ci-summary.json").read_text(encoding="utf-8"))
                 if s.get("acceptance", {}).get("flaky"):
                     fb += f"\n\nFlaky testler (aynı commit'te sonuç değişti): {s['acceptance']['flaky']}"
                 if not s.get("preview", {}).get("health", True):
                     fb += f"\n\nPreview environment ayağa kalkmadı: {s['preview'].get('steps')}"
             except Exception:
                 fb += "\n\n(ci-summary.json okunamadı; CI job'ı raporlardan önce başarısız olmuş olabilir.)"
+            # unit test'i kırmızı olan repolar düzeltilir; yalnızca acceptance kırmızıysa hangi repo olduğu bilinmez
+            wi.data["todo"] = [r for r in red if r in self.code_repos(wi) and r != wi.repo] or list(self.code_repos(wi))
             if self.bump(wi, "build", fb):
                 self.store.transition(wi, "build", "", "ci kırmızı")
             return
-        repo.sync()
+        hub.sync()
         _, ch = self.change(wi)
-        task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
-                f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n"
+        todo = wi.data["todo"] = wi.data.get("todo") or list(self.code_repos(wi))
+        full = todo[0]
+        task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
+                f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full)
+                + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder.\n" if self.multi(wi) and wi.data.get("feedback") else "")
                 + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
                    "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
-        res = self.session(wi, "coder", task, {}, branch=branch)
+        res = self.session(wi, "coder", task, {}, branch=branch, **self.multi_args(wi, "coder", full))
         if res is None:
             return
         if res.request["type"] != "done":
             return self.park(wi, f"coder `{res.request['type']}` talebi gönderdi: {json.dumps(res.request, ensure_ascii=False)[:800]}",
                              need="product" if res.request["type"] in ("scope_change", "example_change") else "technical")
-        if res.violations or not (res.changed or res.deleted):
+        nothing = not (res.changed or res.deleted)
+        # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
+        skip = nothing and not res.violations and self.multi(wi) and bool(wi.data.get("feedback")) and (len(todo) > 1 or wi.data.get("round_changed"))
+        if (res.violations or nothing) and not skip:
             why = ("Yazma iznin olmayan yollara dokundun (hiçbir şey push edilmedi): " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
             if self.bump(wi, "build", why + ("\n\n" + wi.data.get("feedback", ""))):
                 self.store.save(wi)
             return
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
-        wi.data["work_head"] = sha
+        if not skip:
+            sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
+            self.set_pr_field(wi, full, "work_head", sha)
+            wi.data["round_changed"] = True
+        todo.pop(0)
+        if todo:
+            return self.store.save(wi)
+        wi.data["round_changed"] = False
         self.clear_wait(wi)
-        self.store.transition(wi, "build", "ci", f"kod push edildi ({sha[:7]})")
+        self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, full, 'work_head') or '')[:7]})")
+
+    def code_repos(self, wi: WorkItem) -> list[str]:
+        return wi.data.get("code_repos") or [wi.repo]
 
     # --- verify ----------------------------------------------------------------------------
     def s_verify(self, wi: WorkItem, issue: dict) -> None:
         branch, sha, pr_no = f"wi/{wi.id}/work", wi.data["work_head"], wi.data["work_pr"]
-        repo = self.repo(wi.repo)
+        repo, order = self.repo(wi.repo), self.pr_set(wi)
         ctx = self.policy.identity["verdict_contexts"]
-        merged = self.merged_elsewhere(wi, pr_no)
-        if merged:   # PR'ı orchestrator dışında biri merge etmiş: kayıt GitHub'a uydurulur, deploy ve arşiv sürer
-            wi.data["merge_sha"] = merged
-            self.store.audit(wi.id, "orchestrator", "reconciled", {"pr": pr_no, "merge_sha": merged, "was": f"{wi.state}/{wi.step}"})
-            return self.store.transition(wi, "merged_test", "", "work item PR'ı orchestrator dışında merge edilmiş")
+        for r in order:   # PR'ı orchestrator dışında biri merge etmiş: kayıt GitHub'a uydurulur, deploy ve arşiv sürer
+            if self.pr_field(wi, r, "merge_sha"):
+                continue
+            n = self.pr_field(wi, r, "work_pr")
+            if merged := self.merged_elsewhere(wi, n, r):
+                self.set_pr_field(wi, r, "merge_sha", merged)
+                self.store.audit(wi.id, "orchestrator", "reconciled", {"repo": r, "pr": n, "merge_sha": merged, "was": f"{wi.state}/{wi.step}"})
+        left = [r for r in order if not self.pr_field(wi, r, "merge_sha")]
+        if not left:
+            return self.store.transition(wi, "merged_test", "", "PR set merge oldu" if self.multi(wi) else "work item PR'ı orchestrator dışında merge edilmiş")
+        if len(left) < len(order) and wi.step != "gate":   # PR set'in bir kısmı merge olmuş (resume): sıradaki PR'dan devam edilir
+            self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
+            self.clear_wait(wi)
+            return self.store.transition(wi, "verify", "gate", "PR set'in kalanı merge ediliyor")
         if wi.step == "gate":
-            ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
+            full = left[0]   # merge order: önceki merge olmadan sıradakinde gate-policy istenmez
+            n, head = self.pr_field(wi, full, "work_pr"), self.pr_field(wi, full, "work_head")
+            ok, green = self.gate_ok(wi, head, n, full), self.checks_green(full, head)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
-                    self.park(wi, "gate-policy sonucu beklenen sürede gelmedi")
+                    self.park(wi, f"gate-policy sonucu beklenen sürede gelmedi ({self.pr_ref(wi, full)})")
                 else:
                     self.store.save(wi)
                 return
             self.clear_wait(wi)
             if not (ok and green):
-                return self.park(wi, f"gate-policy başarısız (#{pr_no}):\n\n{self.gate_comment(wi.repo, pr_no)[:2500]}")
-            merged = self.merge(wi, pr_no, f"{wi.data['change_id']}: {issue['title']}", "test-writer")
+                done = [self.pr_ref(wi, r) for r in order if r not in left]
+                return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
+                                 + f":\n\n{self.gate_comment(full, n)[:2500]}")
+            merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
             if merged:
-                wi.data["merge_sha"] = merged
-                self.store.transition(wi, "merged_test", "", "work item PR'ı merge oldu")
+                self.set_pr_field(wi, full, "merge_sha", merged)
+                if len(left) == 1:
+                    return self.store.transition(wi, "merged_test", "", "PR set merge oldu" if self.multi(wi) else "work item PR'ı merge oldu")
+                self.dispatch_gate(wi, self.pr_field(wi, left[1], "work_pr"), left[1])
+                self.store.save(wi)
             return
         if wi.step == "holdout":
             if not self.holdout_result(wi, sha):
                 return
-            self.dispatch_gate(wi, pr_no)
+            self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
             self.clear_wait(wi)
             return self.store.transition(wi, "verify", "gate", "holdout raporu yazıldı")
         if wi.step == "test_fix":
@@ -819,29 +1079,36 @@ class Orchestrator:
             # test değişikliğidir; audit log'a ayrı event olarak yazılır ve verify baştan çalışır.
             repo.sync()
             _, ch = self.change(wi)
-            task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
+            todo = wi.data["todo"] = wi.data.get("todo") or [wi.repo]
+            full = todo[0]
+            task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
                     "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). Verifier ya da code reviewer testleri "
-                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n"
+                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) +
                     f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
-            res = self.session(wi, "test-writer", task, {}, branch=branch)
+            res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
             if res is None:
                 return
             if res.request["type"] != "done" or res.violations or not (res.changed or res.deleted):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
-            new = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
-            self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"sha": new, "previous": sha, "changed": res.changed, "deleted": res.deleted})
-            wi.data["work_head"], wi.data["feedback"] = new, ""
+            previous = self.pr_field(wi, full, "work_head")
+            new = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
+            self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"repo": full, "sha": new, "previous": previous, "changed": res.changed, "deleted": res.deleted})
+            self.set_pr_field(wi, full, "work_head", new)
+            todo.pop(0)
+            if todo:
+                return self.store.save(wi)
+            wi.data["feedback"] = ""
             self.clear_wait(wi)
             return self.store.transition(wi, "build", "ci", f"testler düzeltildi ({new[:7]})")
         repo.sync()
         fy = self.factory_yaml(repo)
         table = self.policy.path_table(fy)
-        got = self.ci_result(wi, sha, "verify")
-        if got is None:
+        results = self.results(wi, "verify")
+        if results is None:
             return
-        run, rdir = got
+        run = results[wi.repo][0]
         _, ch = self.change(wi)
-        ci_md = f"CI sonucu: **{run['conclusion']}** (commit {sha[:7]})\n\n" + self.junit_digest(rdir, fy)
+        ci_md = f"CI sonucu: **{run['conclusion']}** (commit {sha[:7]})\n\n" + self.digest(wi, results, fy)
         tr = wi.data.get("tests_red", {})
         red_md = f"tests-red (test writer'ın commit'i {tr.get('sha', '')[:7]}): `{tr.get('value')}`\n\n" + "\n".join(
             f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in tr.get("tests", []))
@@ -849,12 +1116,21 @@ class Orchestrator:
         for role in ("verifier", "code-reviewer"):
             inputs = {"ci.md": ci_md, "tests-red.md": red_md}
             if role == "code-reviewer":
-                changed = [f for f in repo.changed_files("origin/main", sha) if table.classify(f) in ("code", "test")]
-                inputs["diff.patch"] = repo.diff("origin/main", sha, changed)
+                patch = []
+                for r in order:
+                    rr, head = self.repo(r), self.pr_field(wi, r, "work_head")
+                    if r != wi.repo:
+                        rr.sync()
+                    changed = [f for f in rr.changed_files("origin/main", head) if table.classify(f) in ("code", "test")]
+                    if changed or not self.multi(wi):
+                        patch.append((f"# repo: {r.split('/')[1]}\n" if self.multi(wi) else "") + rr.diff("origin/main", head, changed))
+                inputs["diff.patch"] = "\n".join(patch)
             task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`. İncelenen commit: `{sha}`.\n"
                     f"CI sonucu `input/ci.md`, tests-red sonucu `input/tests-red.md` dosyasında."
-                    + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else ""))
-            res = self.session(wi, role, task, inputs, branch=branch)
+                    + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else "")
+                    + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
+                       "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else ""))
+            res = self.session(wi, role, task, inputs, branch=branch, **self.multi_args(wi, role, wi.repo))
             if res is None:
                 return
             if res.request["type"] != "done" or res.verdict is None:
@@ -864,7 +1140,8 @@ class Orchestrator:
             if role == "code-reviewer":  # eşik veridir
                 floor = SEVERITY.index(self.policy.limits["code_reviewer"]["fail_severity"])
                 passed = not any(SEVERITY.index(f["severity"]) >= floor and f["category"] != "out_of_scope_note" for f in v["findings"])
-            self.set_status(wi.repo, sha, ctx[role], passed, v["summary"], role=role)
+            for r in order:
+                self.set_status(r, self.pr_field(wi, r, "work_head"), ctx[role], passed, v["summary"], role=role)
             rows = "\n".join(f"| {f['severity']} | {f['category']} | {f.get('target', '')} | `{f.get('path', '')}`{':' + str(f['line']) if f.get('line') else ''} | {f['summary']} |" for f in v["findings"])
             self.comment(wi.repo, pr_no, f"### {'✅' if passed else '❌'} {role}: {v['summary']}\n\n" + (
                 "| Seviye | Kategori | Hedef | Yer | Bulgu |\n| :-- | :-- | :-- | :-- | :-- |\n" + rows if rows else "Bulgu yok.") + f"\n\n<sub>commit `{sha[:7]}`</sub>")
@@ -875,7 +1152,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if (wi.data.get("holdout") or {}).get("run_sha") == sha:
                 return self.store.transition(wi, "verify", "holdout", "verifier ve code reviewer geçti; holdout raporu bekleniyor")
-            self.dispatch_gate(wi, pr_no)
+            self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
             return self.store.transition(wi, "verify", "gate", "verifier ve code reviewer geçti")
         fb = "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
             f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in v["findings"]) for role, v in failures)
@@ -886,7 +1163,10 @@ class Orchestrator:
                 return self.park(wi, "bulgular yalnızca testleri hedefliyor ve test düzeltme turu sınırı doldu (`rounds.verify_test_fix`):\n\n" + fb)
             rounds["verify_test_fix"] = rounds.get("verify_test_fix", 0) + 1
             wi.data["feedback"] = fb
+            wi.data["todo"] = self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"]])
             return self.store.transition(wi, "verify", "test_fix", "verify reddi yalnızca testleri hedefliyor")
+        hit = self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "code"])
+        wi.data["todo"] = [r for r in hit if r in self.code_repos(wi)] or list(self.code_repos(wi))
         if self.bump(wi, "build", fb):
             self.store.transition(wi, "build", "", "verify reddi")
 
@@ -953,7 +1233,7 @@ class Orchestrator:
     def finish(self, wi: WorkItem) -> None:
         self.store.transition(wi, "deployed_test", "done", "arşivlendi")
         self.label(wi.repo, wi.issue, remove=["needs:product", "needs:technical"])
-        self.comment(wi.repo, wi.issue, f"✅ **İş tamamlandı** (`deployed_test`).\n\n- Spec: #{wi.data.get('spec_pr')}\n- Kod ve testler: #{wi.data.get('work_pr')}\n"
+        self.comment(wi.repo, wi.issue, f"✅ **İş tamamlandı** (`deployed_test`).\n\n- Spec: #{wi.data.get('spec_pr')}\n- Kod ve testler: {self.pr_refs(wi)}\n"
                      f"- Archive: #{wi.data.get('archive_pr')}\n- Test deploy'u: {wi.data.get('deploy_run')}\n- Maliyet: {wi.cost_usd:.2f} USD\n\n"
                      "Geri alma yolu: work item PR'ının merge commit'ini revert eden insan PR'ı.")
         self.gh.patch(f"repos/{wi.repo}/issues/{wi.issue}", {"state": "closed", "state_reason": "completed"})

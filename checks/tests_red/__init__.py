@@ -52,16 +52,21 @@ def parse_junit(rule: dict, report: Path, project_modules: set[str], base_dir: s
         err, fail = c.find("error"), c.find("failure")
         bad = err if err is not None else fail
         text = ((bad.get("message") or "") + "\n" + (bad.text or "")) if bad is not None else ""
-        is_file = bool(fe.get("message_equals")) and err is not None and err.get("message") == fe["message_equals"]
+        is_file = (bool(fe.get("message_equals")) and err is not None and err.get("message") == fe["message_equals"]) or \
+                  (bool(fe.get("name_equals_classname")) and bad is not None and name == cls)
         if is_file:
             f = name.replace(".", "/") + ".py" if fe.get("file_from") == "name-dotted" else cls
             k = VALID if _missing_symbol(rule, text, project_modules) else INVALID
-            last = (text.strip().splitlines() or [""])[-1][:120]
+            last = (bad.get("message") or "").strip().splitlines()[0][:120] if fe.get("name_equals_classname") and (bad.get("message") or "").strip() \
+                else (text.strip().splitlines() or [""])[-1][:120]
             out.append(TestOutcome(prefix + _norm(f), "(dosya yüklenemedi)", [], k, "eksik sembol" if k == VALID else last))
             continue
-        f = c.get("file") or (cls.replace(".", "/") + ".py")
+        f = c.get("file") or (cls if rule.get("test_file_from") == "classname" else cls.replace(".", "/") + ".py")
         ts = rule.get("tag_source", {})
-        tags = [p.get("value") for p in c.findall(f"properties/property[@name='{ts.get('property', 'wi')}']")]
+        if ts.get("name_regex"):
+            tags = [m.group("tag") for m in re.finditer(ts["name_regex"], name)]
+        else:
+            tags = [p.get("value") for p in c.findall(f"properties/property[@name='{ts.get('property', 'wi')}']")]
         if c.find("skipped") is not None:
             k, why = INVALID, "skip: test çalışmadı"
         elif bad is None:
@@ -70,6 +75,11 @@ def parse_junit(rule: dict, report: Path, project_modules: set[str], base_dir: s
             k, why = VALID, (bad.get("message") or "")[:120]
         out.append(TestOutcome(prefix + _norm(f), name, [t for t in tags if t], k, why))
     return None, out
+
+
+def report_base(rule: dict, service_path: str) -> str:
+    """Rapordaki yolların göreli olduğu klasör; repo kökü için ''."""
+    return "" if rule.get("report_paths") != "service" or service_path in (".", "./", "") else service_path
 
 
 def project_modules(repo_dir: Path, service_paths: list[str]) -> set[str]:
