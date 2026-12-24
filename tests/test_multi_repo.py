@@ -207,6 +207,7 @@ class Hub:
         if path.endswith("acceptance.yml/dispatches"):
             i = body["inputs"]
             refs = json.loads(i["refs"])
+            assert body["ref"] == f"wi/{self.wi}/work" and i["sha"] == self.head(HUB, body["ref"])
             assert refs["conduit-api"] == self.head(API, f"wi/{self.wi}/work") and refs["conduit-web"] == self.head(WEB, f"wi/{self.wi}/work")
             ok = all(self.ci(f"{ORG}/{r}", s) == "success" for r, s in refs.items())
             if ok and self.fail_acceptance:

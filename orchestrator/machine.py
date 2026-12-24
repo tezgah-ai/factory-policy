@@ -316,8 +316,8 @@ class Orchestrator:
             n = wi.data["acceptance_n"] = wi.data.get("acceptance_n", 0) + 1
             run_key = f"{digest}-{n}"
             refs = {r.split("/")[1]: s for r, s in heads.items() if r != wi.repo}
-            self.gh.post(f"repos/{wi.repo}/actions/workflows/acceptance.yml/dispatches",
-                         {"ref": "main", "inputs": {"work_item": wi.id, "run_key": run_key, "sha": heads[wi.repo], "refs": json.dumps(refs)}})
+            self.gh.post(f"repos/{wi.repo}/actions/workflows/acceptance.yml/dispatches",   # işin branch'inde koşar: agent kodu main'in cache'ine yazamaz
+                         {"ref": f"wi/{wi.id}/work", "inputs": {"work_item": wi.id, "run_key": run_key, "sha": heads[wi.repo], "refs": json.dumps(refs)}})
             wi.data["acceptance"] = {"digest": digest, "run_key": run_key}
             wi.data.get("waits", {}).pop(wait, None)
             self.store.audit(wi.id, "orchestrator", "acceptance.dispatched", {"run_key": run_key, "heads": heads})
