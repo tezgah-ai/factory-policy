@@ -20,7 +20,7 @@ Bir acceptance example'in **aynı gereksinimden çıkan başka bir örneğidir**
 
 ## Testler (`repo/holdout/<change-id>/test_holdout.py`)
 
-- Black-box'tır: uygulamaya yalnızca `api` fixture'ı üzerinden (HTTP) erişir; ürün kodunu import etmez.
+- Black-box'tır: uygulamaya yalnızca `input/holdout-conftest.py`'deki fixture'lar üzerinden erişir (`api`; varsa `page`); ürün kodunu import etmez.
 - Her test bir holdout senaryosudur. Testin ilk satırı türetildiği acceptance example'i yazar: `record_property("holdout", "AC-<capability>-<NNN>")`.
 - Testin docstring'i senaryoyu GIVEN / WHEN / THEN olarak bir iki satırla anlatır.
 - `skip`, `xfail`, `importorskip` kullanma. Testler birbirinden bağımsız olmalı; sabit ID'lere ya da başka testin verisine güvenme.

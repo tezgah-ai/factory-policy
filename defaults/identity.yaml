@@ -24,5 +24,6 @@ status_contexts:
   gate_policy: gate-policy
   intent_lint: intent-lint
   tests_red: tests-red
+  acceptance: acceptance       # multi-repo: birleşik preview'ın sonucu; orchestrator PR set'in her PR'ına yazar
   holdout: factory/holdout
 approve_command: "/approve"     # bootstrap modunda nokta 1 onayı: head SHA'da bu satırla başlayan review

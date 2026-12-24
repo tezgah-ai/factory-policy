@@ -3,6 +3,15 @@
 # Proje reposu bu action'ı `ci` adlı job'ından çağırır; required check'in adı `ci` olur.
 name: factory-ci
 description: Unit test'ler, preview environment ve acceptance test'ler (factory.yaml'a göre)
+inputs:
+  work_item:
+    description: Work item ID'si; boşsa branch adından okunur (birleşik acceptance koşusunda verilir)
+    required: false
+    default: ""
+  commit:
+    description: Test edilen commit; boşsa event'in head SHA'sı
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -16,9 +25,10 @@ runs:
     - shell: bash
       env:
         FACTORY_POLICY_DIR: ${{ github.action_path }}/../../..
-        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        HEAD_SHA: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
         HEAD_BRANCH: ${{ github.head_ref }}
-      run: PYTHONPATH="$FACTORY_POLICY_DIR" python -m checks.ci_runner ci --commit "$HEAD_SHA" --branch "$HEAD_BRANCH"
+        WORK_ITEM: ${{ inputs.work_item }}
+      run: PYTHONPATH="$FACTORY_POLICY_DIR" python -m checks.ci_runner ci --commit "$HEAD_SHA" --branch "$HEAD_BRANCH" --work-item "$WORK_ITEM"
     - uses: actions/upload-artifact@v4
       if: always()
       with:

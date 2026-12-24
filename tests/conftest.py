@@ -14,3 +14,13 @@ def _identity(self):
 _cp = cached_property(_identity)
 _cp.__set_name__(Policy, "identity")
 Policy.identity = _cp
+
+
+def _projects(self):
+    """Unit test'ler kayıtlı projelerin sayısından bağımsızdır; multi-repo testleri kendi projesini yazar."""
+    return {"org": "tezgah-ai", "projects": {"factory-drill-fixture": {"hub": "factory-drill-fixture", "ops_issue": None}}}
+
+
+_pp = cached_property(_projects)
+_pp.__set_name__(Policy, "projects")
+Policy.projects = _pp

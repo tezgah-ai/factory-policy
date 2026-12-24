@@ -53,6 +53,16 @@ def validate(data, policy: Policy, *, repo: str | None = None) -> list[str]:
     return errors
 
 
+def project_budget(data: dict | None) -> float | None:
+    """Projenin toplam bütçesi (`budgets.project_usd`); yazılmamışsa sınır yoktur."""
+    return ((data or {}).get("budgets") or {}).get("project_usd")
+
+
+def services_of(data: dict, repo: str) -> dict[str, dict]:
+    """Verilen repoda (kısa ad) duran servisler. `repo` alanı olmayan servis hub'dadır."""
+    return {n: s for n, s in data["services"].items() if (s.get("repo") or data["spec_home"]) == repo}
+
+
 def effective_budget(data: dict | None, policy: Policy) -> float:
     b = policy.limits["budget"]
     wi = ((data or {}).get("budgets") or {}).get("work_item_usd")

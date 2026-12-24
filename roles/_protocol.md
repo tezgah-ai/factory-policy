@@ -5,6 +5,7 @@
 | Yol | İçerik |
 | :-- | :-- |
 | `repo/` | Proje reposunun rolüne göre süzülmüş kopyası. Göremediğin dosyalar bilerek verilmemiştir. |
+| `context/<repo>/` | Yalnızca multi-repo işlerde: projenin öteki repolarından rolüne verilen dosyalar. Salt okunurdur; listesi `input/context-tree.txt`'tedir. |
 | `input/` | Bu session'ın girdileri. `input/tree.txt` `repo/` altındaki bütün dosyaların listesidir. |
 | `outbox/` | Çıktıların. Session bitmeden `outbox/request.json` yazmak zorunludur. |
 

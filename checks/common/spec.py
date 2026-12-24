@@ -115,6 +115,28 @@ class Change:
     def task_repos(self) -> list[str]:
         return re.findall(r"^## (.+?)\s*$", self.read("tasks.md") or "", re.M)
 
+    def tasks_by_repo(self) -> dict[str, list[str]]:
+        """tasks.md'nin repo başlıkları -> görev numaraları."""
+        out: dict[str, list[str]] = {}
+        cur = None
+        for ln in (self.read("tasks.md") or "").splitlines():
+            if m := re.match(r"^## (.+?)\s*$", ln):
+                cur = out.setdefault(m.group(1), [])
+            elif cur is not None and (m := re.match(r"^- \[[ xX]\] (\d+(?:\.\d+)+)\b", ln)):
+                cur.append(m.group(1))
+        return out
+
+
+def pr_set(change: Change, factory_yaml: dict) -> list[str]:
+    """PR set'in repoları merge order'la: tasks.md'nin sırası (provider → consumer), en son hub.
+    Hub, tasks.md'de olmasa da PR set'tedir: acceptance test'ler orada durur."""
+    hub = factory_yaml["spec_home"]
+    return [r for r in dict.fromkeys(change.task_repos()) if r != hub] + [hub]
+
+
+def is_multi_repo(factory_yaml: dict | None) -> bool:
+    return len((factory_yaml or {}).get("repos") or []) > 1
+
 
 def list_changes(root: Path) -> list[str]:
     d = Path(root) / "openspec" / "changes"

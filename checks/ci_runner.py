@@ -71,6 +71,8 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str) ->
         summary["skipped"] = "archive PR'ı"
         return summary
     for name, svc in fy["services"].items():
+        if svc.get("repo") and svc["repo"] != fy["spec_home"]:
+            continue   # service repo'sunun unit test'leri kendi CI'ında koşar (multi-repo)
         rc = sh(svc["test"]["command"])
         summary["unit"][name] = {"rc": rc, "report": svc["test"]["report"]}
         summary["ok"] &= rc == 0

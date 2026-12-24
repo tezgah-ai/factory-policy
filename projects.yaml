@@ -1,7 +1,12 @@
 # Proje kaydı: fabrikaya bağlı projeler ve hub repoları. Orchestrator yalnızca buradaki projelerde çalışır.
+# `repos`: multi-repo projenin service repo'ları (hub'ın factory.yaml'ındaki `repos` ile aynı; tek repoda yazılmaz).
 schema: factory/projects@1
 org: tezgah-ai
 projects:
   factory-drill-fixture:
     hub: factory-drill-fixture
     ops_issue: null          # proje başına ops issue numarası; orchestrator ilk çalıştırmada açar
+  conduit:                   # Faz 2: RealWorld (Conduit); üç repo
+    hub: conduit-hub
+    repos: [conduit-api, conduit-web]
+    ops_issue: null

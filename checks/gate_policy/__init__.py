@@ -21,7 +21,7 @@ from .. import acceptance_coverage, archive_replay, factory_yaml
 from ..common.identity import Identity, Who
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
-from ..common.spec import BRANCH, TRAILER_WI, find_change_by_work_item
+from ..common.spec import BRANCH, TRAILER_WI, find_change_by_work_item, is_multi_repo, pr_set
 from .. import intent_lint
 
 
@@ -48,6 +48,14 @@ class PRData:
     kill_switch: str | None = None   # None: okunamadı
     intent_lint: Result | None = field(default=None)
     archive_replay: Callable[[str], dict[str, bytes]] | None = None   # change_id -> pin'li CLI'ın main'de ürettiği openspec/ ağacı
+
+    hub_dir: Path | None = None   # service repo'sunun PR'ında hub'ın main'i (factory.yaml ve onaylı change oradadır)
+    pr_merged: Callable[[str], bool] | None = None   # kısa repo adı -> aynı branch adlı PR merge olmuş mu (merge order)
+
+    @property
+    def spec_dir(self) -> Path:
+        """factory.yaml ve openspec/ ağacının main'deki yeri: hub'da base, service repo'sunda hub."""
+        return self.hub_dir or self.base_dir
 
     @property
     def head_sha(self) -> str:
@@ -127,7 +135,7 @@ def evaluate(d: PRData, policy: Policy) -> Result:
 
     # --- factory.yaml (main'deki sürüm; G6: okunamazsa dur) ------------------------------------
     try:
-        fy = yaml.safe_load((d.base_dir / "factory.yaml").read_text(encoding="utf-8")) or {}
+        fy = yaml.safe_load((d.spec_dir / "factory.yaml").read_text(encoding="utf-8")) or {}
     except Exception:
         fy = None
     is_project = fy is not None
@@ -250,13 +258,33 @@ def evaluate(d: PRData, policy: Policy) -> Result:
         return res
 
     # --- work item PR'ı ----------------------------------------------------------------------
-    change = find_change_by_work_item(d.base_dir, wi) if wi else None
+    change = find_change_by_work_item(d.spec_dir, wi) if wi else None
     if change is None:
         res.add("scope", False, "bu work item'ın main'de onaylı bir change'i yok (spec PR'ı merge olmamış)", mode=M("scope"))
     else:
         intent = change.intent()
         in_scope = d.repo_name in intent.get("repos", []) or d.repo_name == fy.get("spec_home")
         res.add("scope", in_scope, f"repo `{d.repo_name}` onaylı repos listesinde değil: {intent.get('repos')}", mode=M("scope"))
+
+    # merge order ve birleşik acceptance (yalnızca multi-repo; tek repoda acceptance `ci`'ın içindedir)
+    multi = is_multi_repo(fy)
+    if multi and change is not None and not is_archive:
+        order = pr_set(change, fy)
+        for r in order[: order.index(d.repo_name)] if d.repo_name in order else []:
+            try:
+                merged = d.pr_merged is not None and d.pr_merged(r)
+                why = f"önce `{r}` PR'ı merge olmalı (merge order: {' → '.join(order)})"
+            except Exception as e:
+                merged, why = False, f"`{r}` PR'ının durumu okunamadı: {str(e)[:150]}"
+            res.add("merge-order", merged, why, mode=M("merge-order"), ref=r, ok_message=f"`{r}` merge oldu")
+        actx = policy.identity["status_contexts"]["acceptance"]
+        st = d.statuses.get(actx)
+        if st is None:
+            res.add("acceptance-result", False, f"head SHA'da `{actx}` sonucu yok (birleşik preview)", mode=M("acceptance-result"))
+        elif not ident.may_write_verdict("orchestrator", st.get("creator")):
+            res.add("acceptance-result", False, f"`{actx}` sonucunu orchestrator'ın kimliği yazmamış ({(st.get('creator') or {}).get('login')}); sayılmaz", mode=M("acceptance-result"))
+        else:
+            res.add("acceptance-result", st.get("state") == "success", f"`{actx}`: {st.get('state')} — {st.get('description') or ''}", mode=M("acceptance-result"))
 
     # spec-integrity: onaylı change'e ve arşive yalnızca kendi yolundan dokunulur
     touched_changes = sorted(f for f in changed if re.match(r"^openspec/changes/(?!archive/)", f))
@@ -303,7 +331,10 @@ def evaluate(d: PRData, policy: Policy) -> Result:
 
     # acceptance-coverage
     if change is not None and "test" in touched:
-        acceptance_coverage.run(d.pr_dir, d.base_dir, change, policy, res, added_lines=plus)
+        if d.hub_dir is not None:   # service repo'su: acceptance/ yoktur; yalnızca reponun görevlerine bakılır
+            acceptance_coverage.task_unit_tests(d.pr_dir, change, change.tasks_by_repo().get(d.repo_name, []), policy, res)
+        else:
+            acceptance_coverage.run(d.pr_dir, d.base_dir, change, policy, res, added_lines=plus, tasks_repo=d.repo_name if multi else None)
 
     # manifest kapsamı (M2)
     for c in d.commits:

@@ -7,6 +7,7 @@ rules:
   correlation-id: enforce
   scope: enforce
   merge-order: enforce
+  acceptance-result: enforce   # multi-repo: birleşik preview'ın sonucu. Tek repoda aynı iş required `ci`'ın içindedir; bu yüzden enforce başlar
   manifest-scope: enforce
   intent-lint: enforce
   point1-approval: enforce

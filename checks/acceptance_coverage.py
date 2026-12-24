@@ -20,7 +20,8 @@ def count_tag(text: str, tag: str) -> int:
     return len(re.findall(re.escape(tag) + r"(?!\d)", text))
 
 
-def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Result, *, added_lines: dict[str, str] | None = None) -> None:
+def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Result, *, added_lines: dict[str, str] | None = None, tasks_repo: str | None = None) -> None:
+    # tasks_repo: multi-repo'da hub'ın adı; görevlerin unit test'leri service repo'larındadır ve burada aranmaz
     mode = policy.mode("acceptance-coverage")
     add = lambda ok, msg, **kw: res.add("acceptance-coverage", ok, msg, mode=mode, **kw)  # noqa: E731
     scenarios = change.scenarios()
@@ -83,7 +84,12 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
             for num in set(re.findall(re.escape(change.id) + r"#(\d+(?:\.\d+)+)", text)):
                 add(num in tasks, "eklenen etiket tasks.md'de olmayan bir görev numarası taşıyor", file=path, ref=f"{change.id}#{num}")
 
-    # Her görevin en az bir unit test'i (Faz 1'de observe)
+    if tasks_repo is None:
+        task_unit_tests(pr_dir, change, change.task_numbers(), policy, res)
+
+
+def task_unit_tests(pr_dir: Path, change: Change, tasks: list[str], policy: Policy, res: Result) -> None:
+    """Her görevin en az bir unit test'i (Faz 1'de observe). Multi-repo'da `tasks` yalnızca o reponun görevleridir."""
     tmode = policy.mode("task-unit-tests")
     if tmode != "off":
         tagged = set()
@@ -93,7 +99,7 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
                     tagged |= set(re.findall(re.escape(change.id) + r"#(\d+(?:\.\d+)+)", p.read_text(encoding="utf-8", errors="replace")))
                 except OSError:
                     pass
-        missing = [t for t in change.task_numbers() if t not in tagged]
+        missing = [t for t in tasks if t not in tagged]
         res.add("task-unit-tests", not missing, f"unit test'i olmayan görevler: {missing}", mode=tmode)
 
 

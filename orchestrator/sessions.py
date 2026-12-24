@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from checks.common.paths import any_match
 from checks.common.policy import Policy, schema_errors
 
 from .gitops import Repo
@@ -35,6 +36,15 @@ class HoldoutTable:
 
     def classify(self, path: str) -> str:
         return "holdout" if path.startswith("holdout/") else self.table.classify(path)
+
+
+@dataclass
+class Context:
+    """Multi-repo: session'ın yazmadığı, `context/<repo>/` altında okuduğu repo. `paths` None ise rolün gördüğü
+    bütün class'lar, değilse yalnızca bu desenlere uyan dosyalar (interface ve contract) verilir."""
+    name: str
+    repo: Repo
+    paths: list[str] | None = None
 
 
 @dataclass
@@ -63,7 +73,8 @@ def snapshot(root: Path) -> dict[str, str]:
     return out
 
 
-def build_workspace(ws: Path, repo: Repo, role: dict, table, *, main_ref: str, branch_ref: str | None, inputs: dict[str, str]) -> dict[str, str]:
+def build_workspace(ws: Path, repo: Repo, role: dict, table, *, main_ref: str, branch_ref: str | None, inputs: dict[str, str],
+                    context: list[Context] = (), branch: str | None = None) -> dict[str, str]:
     """Role göre süzülmüş workspace. Dönen değer repo/ klasörünün başlangıç snapshot'ıdır."""
     if ws.exists():
         shutil.rmtree(ws)
@@ -78,6 +89,14 @@ def build_workspace(ws: Path, repo: Repo, role: dict, table, *, main_ref: str, b
         # main'in üstüne work item branch'inin yalnızca verilen class'ları (test writer coder'ın kodunu görmez)
         changed = set(repo.changed_files(main_ref, branch_ref))
         repo.export(branch_ref, ws / "repo", keep=lambda p: p in changed and table.classify(p) in overlay)
+    listing = []
+    for c in context:
+        c_ref = f"origin/{branch}" if sees.get("ref") == "branch" and branch and c.repo.has_branch(branch) else main_ref
+        got = c.repo.export(c_ref, ws / "context" / c.name,
+                            keep=lambda p, c=c: table.classify(p) in classes and (c.paths is None or any_match(c.paths, p)))
+        listing += [f"context/{c.name}/{p}" for p in got]
+    if context:
+        (ws / "input" / "context-tree.txt").write_text("\n".join(sorted(listing)) + "\n", encoding="utf-8")
     for name, text in inputs.items():
         f = ws / "input" / name
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -133,14 +152,15 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
 
 
 def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str, work_item: str, task: str,
-                inputs: dict[str, str], main_ref: str = "origin/main", branch: str | None = None) -> SessionResult:
+                inputs: dict[str, str], main_ref: str = "origin/main", branch: str | None = None,
+                context: list[Context] = ()) -> SessionResult:
     role = policy.role(role_name)
-    ws = home / "sessions" / f"{work_item}-{role_name}-{int(time.time())}"
+    ws = home / "sessions" / (f"{work_item}-{role_name}-" + (f"{repo.full_name.split('/')[1]}-" if context else "") + str(int(time.time())))
     branch_ref = f"origin/{branch}" if branch and repo.has_branch(branch) else None
     protocol = (policy.root / "roles" / "_protocol.md").read_text(encoding="utf-8")
     prompt_md = (policy.root / "roles" / role_name / "prompt.md").read_text(encoding="utf-8")
     full = f"{prompt_md}\n\n{protocol}\n\n# Bu session'ın görevi\n\n{task}\n"
-    before = build_workspace(ws, repo, role, table, main_ref=main_ref, branch_ref=branch_ref, inputs={**inputs, "task.md": full})
+    before = build_workspace(ws, repo, role, table, main_ref=main_ref, branch_ref=branch_ref, inputs={**inputs, "task.md": full}, context=context, branch=branch)
     out = run_agent(ws, full, role, policy, home)
     res = SessionResult(role_name, ok=not out.get("is_error", False), workspace=ws, cost_usd=float(out.get("total_cost_usd") or 0),
                         turns=int(out.get("num_turns") or 0), seconds=round(out.get("seconds", 0), 1))

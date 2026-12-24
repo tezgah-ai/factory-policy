@@ -155,6 +155,16 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
     repos_in_tasks = ch.task_repos()
     add("tasks-repos", sorted(repos_in_tasks) == sorted(intent["repos"]) and len(repos_in_tasks) == len(set(repos_in_tasks)),
         f"tasks.md repo başlıkları ({repos_in_tasks}) repos listesiyle ({intent['repos']}) birebir aynı olmalı", file=f"{rel}/tasks.md")
+    nums = ch.task_numbers()
+    add("tasks-repos", len(nums) == len(set(nums)), f"görev numaraları repolar arasında da tekrarsız olmalı: {sorted({n for n in nums if nums.count(n) > 1})}", file=f"{rel}/tasks.md")
+    # merge order: tasks.md'nin repo sırası servis bağımlılıklarına uyar (provider önce)
+    for name, svc in (fy.get("services") or {}).items():
+        here = svc.get("repo") or fy.get("spec_home")
+        for dep in svc.get("depends_on", []):
+            there = (fy["services"].get(dep) or {}).get("repo") or fy.get("spec_home")
+            if here != there and fy.get("spec_home") not in (here, there) and here in repos_in_tasks and there in repos_in_tasks:
+                add("tasks-repos", repos_in_tasks.index(there) < repos_in_tasks.index(here),
+                    f"`{there}` (`{dep}`) `{here}` reposundan önce gelmeli: `{name}` ona bağlı (merge order)", file=f"{rel}/tasks.md")
     add("tasks-repos", bool(ch.task_numbers()), "tasks.md en az bir numaralı görev taşımalı (`- [ ] 1.1 ...`)", file=f"{rel}/tasks.md")
 
     # --- proposal.md ---------------------------------------------------------------------

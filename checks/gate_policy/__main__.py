@@ -92,7 +92,7 @@ def pushers(gh: GitHub, repo: str, branch: str, shas: list[str]) -> dict[str, di
     return out
 
 
-def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str | None) -> PRData:
+def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str | None, policy: Policy | None = None) -> PRData:
     pr = gh.get(f"repos/{repo}/pulls/{number}")
     files = gh.paginate(f"repos/{repo}/pulls/{number}/files")
     raw = gh.paginate(f"repos/{repo}/pulls/{number}/commits")
@@ -109,7 +109,21 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     pr_dir = checkout(head_repo, pr["head"]["sha"], workdir / f"pr-{number}", token)
     base_sha = gh.get(f"repos/{repo}/branches/{pr['base']['ref']}")["commit"]["sha"]
     base_dir = checkout(repo, base_sha, workdir / f"base-{number}", token)
-    return PRData(repo, number, pr, files, commits, reviews, statuses, pr_dir, base_dir, kill_switch)
+    data = PRData(repo, number, pr, files, commits, reviews, statuses, pr_dir, base_dir, kill_switch)
+    owner, short = repo.split("/")
+    hub = policy.hub_of(short) if policy else None
+    if hub and hub != short:
+        hub_sha = gh.get(f"repos/{owner}/{hub}/branches/main")["commit"]["sha"]
+        data.hub_dir = checkout(f"{owner}/{hub}", hub_sha, workdir / f"hub-{number}", token)
+    data.pr_merged = lambda other: pr_merged(gh, f"{owner}/{other}", pr["head"]["ref"])
+    return data
+
+
+def pr_merged(gh: GitHub, repo: str, branch: str) -> bool:
+    """`branch`'ten main'e açılmış PR merge olmuş ve aynı branch'ten açık PR kalmamış."""
+    prs = [p for p in gh.paginate(f"repos/{repo}/pulls", params={"state": "all", "head": f"{repo.split('/')[0]}:{branch}", "base": "main"})
+           if p["head"]["ref"] == branch]
+    return any(p.get("merged_at") for p in prs) and not any(p["state"] == "open" for p in prs)
 
 
 def set_status(gh: GitHub, repo: str, sha: str, context: str, ok: bool, description: str, url: str | None = None) -> None:
@@ -130,7 +144,7 @@ def upsert_comment(gh: GitHub, repo: str, number: int, body: str) -> None:
 
 
 def run_one(gh: GitHub, policy: Policy, repo: str, number: int, kill_switch: str | None, *, dry_run: bool, workdir: Path) -> Result:
-    data = collect(gh, repo, number, workdir, kill_switch)
+    data = collect(gh, repo, number, workdir, kill_switch, policy)
     if data.pr["state"] != "open":
         return Result("gate-policy", notes=[f"PR #{number} açık değil; değerlendirilmedi"])
     data.archive_replay = lambda change_id: archive_replay.replay(data.base_dir, change_id, str(policy.versions["openspec"]))
