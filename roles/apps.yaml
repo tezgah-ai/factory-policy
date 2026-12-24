@@ -1,0 +1,36 @@
+# Rollerin GitHub App'leri (F3, izin tablosu). tools/create_apps.py manifest'leri buradan üretir.
+# Kimlik (app_id, actor) roles/agents.yaml'dadır; bu dosya yalnızca App'in adını, izinlerini ve kurulduğu repoları taşır.
+#
+# install:  project = projects.yaml'daki hub repoları; holdout = hub'ların factory.yaml'ındaki holdout_repo;
+#           policy = factory-policy.
+# K4: hiçbir App administration, workflows, organizasyon variable/secret yazma ya da members:write taşımaz.
+# Verdict'ler MVP'de commit status'tür (statuses: write); checks: write F3'ün check-run hedefi için durur.
+schema: factory/apps@1
+name_prefix: "tezgah-"
+homepage: "https://github.com/tezgah-ai/factory-policy"
+apps:
+  intent-agent:
+    permissions: {contents: write, pull_requests: write}
+    install: [project]
+  test-writer:
+    permissions: {contents: write, pull_requests: write}
+    install: [project]
+  coder:
+    permissions: {contents: write, pull_requests: write}
+    install: [project]
+  verifier:
+    permissions: {contents: read, pull_requests: read, statuses: write, checks: write, actions: read}
+    install: [project]
+  code-reviewer:
+    permissions: {contents: read, pull_requests: read, statuses: write, checks: write, actions: read}
+    install: [project]
+  holdout-writer:
+    permissions: {contents: write, pull_requests: write}
+    install: [holdout]          # K3: proje reposuna kurulmaz; workspace'i orchestrator kurar
+  archive:
+    permissions: {contents: write, pull_requests: write}
+    install: [project]
+  orchestrator:
+    optional: true              # kod henüz bu App'i kullanmıyor: orchestrator operator token'ıyla çalışır (ORC-S1)
+    permissions: {contents: read, issues: write, pull_requests: write, statuses: write, checks: read, actions: write, members: read}
+    install: [project, holdout, policy]

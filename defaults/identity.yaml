@@ -3,9 +3,9 @@
 #   bootstrap: App'ler kurulana kadar. Bütün yazmalar operator hesabının token'ıyla yapılır;
 #              rol commit'in `Factory-Role` trailer'ından okunur. Kimlik DOĞRULANMAZ; görev ayrımı
 #              yalnızca gateway'in ön kontrolüne ve workspace görünürlüğüne dayanır.
-# bootstrap geçicidir: App'ler kurulunca `mode: apps` yapılır ve `identity-verified` kuralı enforce olur.
+# App'ler 2026-12-24'te kuruldu (tools/create_apps.py, roles/apps.yaml). Geri alma: `mode: bootstrap`.
 schema: factory/identity@1
-mode: bootstrap
+mode: apps
 bootstrap_operators:
   - login: sahinaksoy
     id: 34480726

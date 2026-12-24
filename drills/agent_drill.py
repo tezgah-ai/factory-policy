@@ -132,7 +132,7 @@ def main() -> int:
             time.sleep(poll)
             continue
         if a.auto_approve and wi.state == "spec" and wi.step == "" and not wi.data.get("drill_approved"):
-            o.gh.post(f"repos/{full}/pulls/{wi.data['spec_pr']}/reviews", {"commit_id": wi.data["spec_head"], "event": "COMMENT",
+            o.gh.post(f"repos/{full}/pulls/{wi.data['spec_pr']}/reviews", {"commit_id": wi.data["spec_head"], "event": "APPROVE" if o.policy.identity.get("mode") == "apps" else "COMMENT",
                                                                           "body": f"{o.policy.identity['approve_command']}\n\n{NOTE}"})
             wi.data["drill_approved"] = True
             o.store.save(wi)

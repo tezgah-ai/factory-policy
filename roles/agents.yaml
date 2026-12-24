@@ -13,7 +13,7 @@ defaults:
   models: [claude-sonnet-5-5]       # maliyet için; MVP'de bütün roller aynı model ailesinde (M3)
 roles:
   intent-agent:
-    app_id: 0
+    app_id: 6374430
     actor: "tezgah-intent-agent[bot]"
     path_class: spec
     gateway: [model, push, sync, ci_results, requests, telemetry]
@@ -23,7 +23,7 @@ roles:
     # main'in tamamı + kendi spec branch'indeki change (düzeltme turlarında önceki hâlini görür)
     sees: {ref: main, classes: [spec, archive, test, code, human], branch_overlay: [spec]}
   test-writer:
-    app_id: 0
+    app_id: 6374445
     actor: "tezgah-test-writer[bot]"
     path_class: test
     gateway: [model, push, sync, ci_results, requests, telemetry]
@@ -33,7 +33,7 @@ roles:
     # main'in tamamı + work item branch'inin yalnızca test class'ı (F1, R3-M5)
     sees: {ref: main, classes: [spec, archive, test, code, human], branch_overlay: [test]}
   coder:
-    app_id: 0
+    app_id: 6374456
     actor: "tezgah-coder[bot]"
     path_class: code
     gateway: [model, push, sync, ci_results, requests, telemetry]
@@ -42,7 +42,7 @@ roles:
     tools: [Read, Write, Edit, Glob, Grep, "Bash(python *)", "Bash(python3 *)", "Bash(pytest *)"]
     sees: {ref: branch, classes: [spec, archive, test, code, human]}
   verifier:
-    app_id: 0
+    app_id: 6374465
     actor: "tezgah-verifier[bot]"
     path_class: null
     gateway: [model, ci_results, verdict, preview, requests, telemetry]
@@ -52,7 +52,7 @@ roles:
     # code class'ı girmez; git geçmişi ve PR açıklaması verilmez
     sees: {ref: branch, classes: [spec, archive, test], history: false}
   code-reviewer:
-    app_id: 0
+    app_id: 6374471
     actor: "tezgah-code-reviewer[bot]"
     path_class: null
     gateway: [model, ci_results, verdict, requests, telemetry]
@@ -61,7 +61,7 @@ roles:
     tools: [Read, Glob, Grep, Write]
     sees: {ref: branch, classes: [spec, archive, test, code, human], history: false, diff: true}
   holdout-writer:
-    app_id: 0
+    app_id: 6374477
     actor: "tezgah-holdout-writer[bot]"
     path_class: holdout              # holdout reposundaki `holdout/**`; proje reposunda bu class yoktur
     repo_scope: holdout
@@ -72,10 +72,10 @@ roles:
 # Agent olmayan fabrika kimlikleri
 components:
   archive:
-    app_id: 0
+    app_id: 6374485
     actor: "tezgah-archive[bot]"
     path_class: archive
   orchestrator:
-    app_id: 0
+    app_id: 6374492
     actor: "tezgah-orchestrator[bot]"
     path_class: null
