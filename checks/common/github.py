@@ -29,8 +29,12 @@ def default_token() -> str:
 
 class GitHub:
     def __init__(self, token: str | None = None, api: str | None = None):
-        self.token = token or default_token()
+        self._token = token or default_token()   # str ya da çağrılınca güncel token'ı veren işlev (App token'ı bir saatte dolar)
         self.api = (api or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+
+    @property
+    def token(self) -> str:
+        return self._token() if callable(self._token) else self._token
 
     def request(self, method: str, path: str, body=None, *, accept: str = "application/vnd.github+json", raw: bool = False, params: dict | None = None):
         url = path if path.startswith("http") else self.api + "/" + path.lstrip("/")

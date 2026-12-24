@@ -31,6 +31,7 @@ apps:
     permissions: {contents: write, pull_requests: write}
     install: [project]
   orchestrator:
-    optional: true              # kod henüz bu App'i kullanmıyor: orchestrator operator token'ıyla çalışır (ORC-S1)
-    permissions: {contents: read, issues: write, pull_requests: write, statuses: write, checks: read, actions: write, members: read}
+    # orchestrator'ın kendi kimliği (identity.yaml, orchestrator_identity: app)
+    # organization_actions_variables: read = kill switch variable'ını okumak için (yazamaz; K4)
+    permissions: {contents: read, issues: write, pull_requests: write, statuses: write, checks: read, actions: write, members: read, organization_actions_variables: read}
     install: [project, holdout, policy]

@@ -45,19 +45,21 @@ class Orchestrator:
     def __init__(self, home: Path, policy: Policy | None = None, gh: GitHub | None = None):
         self.home = Path(home)
         self.policy = policy or Policy()
-        self.gh = gh or GitHub()
         self.store = Store(self.home)
         self.org = self.policy.projects["org"]
+        self._apps = None
+        # Orchestrator'ın kendi kimliği: kendi App'i (identity.yaml, orchestrator_identity: app) ya da operator token'ı.
+        self.as_app = gh is None and self.policy.identity.get("mode") == "apps" and self.policy.identity.get("orchestrator_identity") == "app"
+        self.gh = gh or (GitHub(lambda: self.apps.org_token("orchestrator", self.org)) if self.as_app else GitHub())
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
-        self._apps = None
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
     def repo(self, full: str) -> Repo:
         if full not in self._repos:
-            self._repos[full] = Repo(full, self.home, self.gh.token)
+            self._repos[full] = Repo(full, self.home, lambda: self.gh.token)
         return self._repos[full]
 
     def kill_switch(self) -> bool:
@@ -107,10 +109,14 @@ class Orchestrator:
         """apps modunda rolün App token'ı; bootstrap modunda None (operator token'ı kullanılır)."""
         if self.policy.identity.get("mode") != "apps":
             return None
+        return self.apps.token(role, repo)
+
+    @property
+    def apps(self):
         if self._apps is None:
             from .apptoken import AppTokens
             self._apps = AppTokens(self.policy, self.home)
-        return self._apps.token(role, repo)
+        return self._apps
 
     def role_gh(self, role: str, repo: str) -> GitHub:
         """Rolün kimliğiyle GitHub istemcisi (apps modu); bootstrap modunda operator istemcisi. PR'ı rolün App'i açar (F3):
@@ -189,11 +195,13 @@ class Orchestrator:
             return None
         return run["conclusion"] == "success"
 
-    def merge(self, wi: WorkItem, pr: int, title: str) -> str | None:
+    def merge(self, wi: WorkItem, pr: int, title: str, role: str) -> str | None:
+        """PR'ı açan rolün kimliğiyle merge eder (apps modu; F3): orchestrator'ın App'i `contents:write` taşımaz."""
         if self.kill_switch():
             return None
+        gh = self.role_gh(role, wi.repo)
         try:
-            r = self.gh.put(f"repos/{wi.repo}/pulls/{pr}/merge", {"merge_method": "merge", "commit_title": f"{title} (#{pr})",
+            r = gh.put(f"repos/{wi.repo}/pulls/{pr}/merge", {"merge_method": "merge", "commit_title": f"{title} (#{pr})",
                                                                   "commit_message": f"Factory-Work-Item: {wi.id}"})
         except GitHubError as e:
             self.store.audit(wi.id, "orchestrator", "merge.refused", {"pr": pr, "error": str(e)[:300]})
@@ -201,7 +209,7 @@ class Orchestrator:
         self.store.audit(wi.id, "orchestrator", "pr.merged", {"pr": pr, "sha": r["sha"]})
         try:
             ref = self.gh.get(f"repos/{wi.repo}/pulls/{pr}")["head"]["ref"]
-            self.gh.delete(f"repos/{wi.repo}/git/refs/heads/{ref}")
+            gh.delete(f"repos/{wi.repo}/git/refs/heads/{ref}")
         except GitHubError:
             pass
         return r["sha"]
@@ -480,7 +488,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if ok and green:
                 self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha})
-                if self.merge(wi, pr_no, f"spec: {wi.data['change_id']}"):
+                if self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
                     self.store.save(wi)
                 return
             return self.park(wi, f"onaydan sonra spec PR'ı merge edilemedi: gate-policy={'geçti' if ok else 'başarısız'}, ci={'geçti' if green else 'başarısız'} (#{pr_no})")
@@ -786,7 +794,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if not (ok and green):
                 return self.park(wi, f"gate-policy başarısız (#{pr_no}):\n\n{self.gate_comment(wi.repo, pr_no)[:2500]}")
-            merged = self.merge(wi, pr_no, f"{wi.data['change_id']}: {issue['title']}")
+            merged = self.merge(wi, pr_no, f"{wi.data['change_id']}: {issue['title']}", "test-writer")
             if merged:
                 wi.data["merge_sha"] = merged
                 self.store.transition(wi, "merged_test", "", "work item PR'ı merge oldu")
@@ -930,7 +938,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if not (ok and green):
                 return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.")
-            if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}"):
+            if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", "archive"):
                 self.finish(wi)
 
     def finish(self, wi: WorkItem) -> None:

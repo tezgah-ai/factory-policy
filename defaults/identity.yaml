@@ -6,6 +6,10 @@
 # App'ler 2026-12-24'te kuruldu (tools/create_apps.py, roles/apps.yaml). Geri alma: `mode: bootstrap`.
 schema: factory/identity@1
 mode: apps
+# Orchestrator'ın kendi yazmaları (issue yorumu, label, workflow tetikleme, tests-red ve holdout status'leri):
+#   app:      `orchestrator` App'i. Merge'ü PR'ı açan rolün App'i yapar; operator token'ı gerekmez.
+#   operator: operator hesabının token'ı (gh auth).
+orchestrator_identity: app
 bootstrap_operators:
   - login: sahinaksoy
     id: 34480726
