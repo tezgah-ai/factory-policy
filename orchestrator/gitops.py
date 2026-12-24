@@ -18,9 +18,16 @@ class GitError(RuntimeError):
 
 class Repo:
     def __init__(self, full_name: str, home: Path, token: str):
-        self.full_name, self.token = full_name, token
+        self.full_name, self._token = full_name, token   # token: str ya da güncel token'ı veren işlev
         self.dir = Path(home) / "repos" / full_name.replace("/", "__")
-        self._auth = self._auth_args(token)
+
+    @property
+    def token(self) -> str:
+        return self._token() if callable(self._token) else self._token
+
+    @property
+    def _auth(self) -> list[str]:
+        return self._auth_args(self.token)
 
     @staticmethod
     def _auth_args(token: str) -> list[str]:

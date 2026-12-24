@@ -10,6 +10,7 @@ yalnızca verilen repo için üretilir ve süresi dolana kadar bellekte tutulur.
 from __future__ import annotations
 
 import base64
+import calendar
 import json
 import time
 from pathlib import Path
@@ -40,7 +41,14 @@ class AppTokens:
 
     def token(self, role: str, repo: str) -> str:
         """`role` adına `repo` (owner/name) için installation token'ı."""
-        hit = self._cache.get((role, repo))
+        return self._issue(role, repo, f"repos/{repo}/installation", {"repositories": [repo.split("/")[1]]})
+
+    def org_token(self, role: str, org: str) -> str:
+        """`role` App'inin organizasyondaki kurulumunun bütün repoları için token (orchestrator'ın kendi kimliği)."""
+        return self._issue(role, org, f"orgs/{org}/installation", {})
+
+    def _issue(self, role: str, scope: str, installation: str, body: dict) -> str:
+        hit = self._cache.get((role, scope))
         if hit and hit[0] - time.time() > 300:
             return hit[1]
         app_id = self.policy.role(role).get("app_id")
@@ -48,8 +56,8 @@ class AppTokens:
         if not app_id or not key.is_file():
             raise RuntimeError(f"`{role}` rolünün App'i kurulu değil (app_id: {app_id}, key: {key}); identity.mode `apps` iken her rolün App'i gerekir")
         gh = self.client(app_jwt(app_id, key.read_bytes()))
-        inst = gh.get(f"repos/{repo}/installation")["id"]
-        tok = gh.post(f"app/installations/{inst}/access_tokens", {"repositories": [repo.split("/")[1]]})
-        exp = time.mktime(time.strptime(tok["expires_at"], "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
-        self._cache[(role, repo)] = (exp, tok["token"])
+        inst = gh.get(installation)["id"]
+        tok = gh.post(f"app/installations/{inst}/access_tokens", body)
+        exp = calendar.timegm(time.strptime(tok["expires_at"], "%Y-%m-%dT%H:%M:%SZ"))
+        self._cache[(role, scope)] = (exp, tok["token"])
         return tok["token"]

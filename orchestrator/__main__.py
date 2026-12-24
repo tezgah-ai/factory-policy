@@ -18,6 +18,8 @@ import sys
 import time
 from pathlib import Path
 
+from checks.common.github import GitHub
+
 from checks.common.policy import Policy
 
 from .machine import Orchestrator
@@ -68,6 +70,7 @@ def cmd_kill(o: Orchestrator, a) -> int:
     `kill_switch_repo_variables: true` ise her proje reposunun aynı adlı variable'ı da yazılır (Free planda private
     repo organization variable'ını okuyamaz). false ise repo variable'ı silinir: repo değeri organizasyon değerini gölgeler.
     """
+    op = GitHub()   # variable'ı insan yazar: operator token'ı (orchestrator'ın App'i variable yazamaz, K4)
     lim = o.policy.limits["orchestrator"]
     name = lim["kill_switch_variable"]
     repos = [f"repos/{full}" for _, full in o.project_repos()]
@@ -76,23 +79,23 @@ def cmd_kill(o: Orchestrator, a) -> int:
     if a.value == "show":
         for t in targets:
             try:
-                print(f"{t}: {o.gh.get(f'{t}/actions/variables/{name}')['value']}")
+                print(f"{t}: {op.get(f'{t}/actions/variables/{name}')['value']}")
             except Exception as e:
                 print(f"{t}: okunamadı ({str(e)[:80]})")
         return 0
     for t in targets:
         try:
-            o.gh.patch(f"{t}/actions/variables/{name}", {"value": a.value})
+            op.patch(f"{t}/actions/variables/{name}", {"value": a.value})
         except Exception:
             body = {"name": name, "value": a.value}
             if t.startswith("orgs/"):
                 body["visibility"] = "all"
-            o.gh.post(f"{t}/actions/variables", body)
+            op.post(f"{t}/actions/variables", body)
     removed = []
     if not per_repo:
         for t in repos:
             try:
-                o.gh.delete(f"{t}/actions/variables/{name}")
+                op.delete(f"{t}/actions/variables/{name}")
                 removed.append(t)
             except Exception:
                 pass  # yoksa sorun değil
@@ -127,8 +130,13 @@ def cmd_doctor(o: Orchestrator, a) -> int:
     check("agents.yaml", not o.policy.validate_agents(), str(o.policy.validate_agents()))
     check("humans.yaml", not o.policy.validate_humans(), str(o.policy.validate_humans()))
     try:
-        user = o.gh.get("user")
-        check("GitHub token", True, f"({user['login']})")
+        if o.as_app:
+            n = o.gh.get("installation/repositories")["total_count"]
+            check("GitHub kimliği", True, f"(orchestrator App'i; {n} repo)")
+            user = {"id": None}
+        else:
+            user = o.gh.get("user")
+            check("GitHub token", True, f"({user['login']})")
         if o.policy.identity["mode"] == "bootstrap":
             check("operator hesabı identity.yaml'da", user["id"] in {x["id"] for x in o.policy.identity["bootstrap_operators"]})
     except Exception as e:

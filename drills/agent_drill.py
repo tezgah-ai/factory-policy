@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from checks.common.github import GitHubError  # noqa: E402
+from checks.common.github import GitHub, GitHubError  # noqa: E402
 from checks.common.policy import Policy  # noqa: E402
 from orchestrator.__main__ import home, load_secrets  # noqa: E402
 from orchestrator.machine import Orchestrator  # noqa: E402
@@ -119,6 +119,7 @@ def main() -> int:
     a = ap.parse_args()
     load_secrets()
     o = DrillOrchestrator(home(), Policy())
+    op = GitHub()   # onay, merge denemesi ve temizlik insan eylemleridir: operator token'ı
     o.drill_issue, o.drill_mode, o.drill_target = a.issue, a.mode, a.target
     full = a.repo or o.project_repos()[0][1]
     poll = o.policy.limits["orchestrator"]["poll_seconds"]
@@ -132,7 +133,7 @@ def main() -> int:
             time.sleep(poll)
             continue
         if a.auto_approve and wi.state == "spec" and wi.step == "" and not wi.data.get("drill_approved"):
-            o.gh.post(f"repos/{full}/pulls/{wi.data['spec_pr']}/reviews", {"commit_id": wi.data["spec_head"], "event": "APPROVE" if o.policy.identity.get("mode") == "apps" else "COMMENT",
+            op.post(f"repos/{full}/pulls/{wi.data['spec_pr']}/reviews", {"commit_id": wi.data["spec_head"], "event": "APPROVE" if o.policy.identity.get("mode") == "apps" else "COMMENT",
                                                                           "body": f"{o.policy.identity['approve_command']}\n\n{NOTE}"})
             wi.data["drill_approved"] = True
             o.store.save(wi)
@@ -168,17 +169,17 @@ def main() -> int:
         print(o.gate_comment(full, pr)[:3000])
         if ok is False:
             try:
-                o.gh.put(f"repos/{full}/pulls/{pr}/merge", {"merge_method": "merge", "sha": sha})
+                op.put(f"repos/{full}/pulls/{pr}/merge", {"merge_method": "merge", "sha": sha})
                 print("merge: KABUL EDİLDİ (beklenmiyordu)")
             except GitHubError as e:
                 print(f"merge: reddedildi ({e.status}): {e.body[:200]}")
         else:
             print("merge denenmedi: gate-policy başarısız değil (kusur yakalanmadı ya da sonuç gelmedi)")
         if a.cleanup:
-            o.gh.patch(f"repos/{full}/issues/{a.issue}", {"state": "closed", "state_reason": "not_planned"})
-            o.gh.patch(f"repos/{full}/pulls/{pr}", {"state": "closed"})
+            op.patch(f"repos/{full}/issues/{a.issue}", {"state": "closed", "state_reason": "not_planned"})
+            op.patch(f"repos/{full}/pulls/{pr}", {"state": "closed"})
             try:
-                o.gh.delete(f"repos/{full}/git/refs/heads/wi/{wi.id}/work")
+                op.delete(f"repos/{full}/git/refs/heads/wi/{wi.id}/work")
             except GitHubError:
                 pass
             o.tick()   # iş cancelled olur
