@@ -38,7 +38,7 @@ class Repo:
         cmd = ["git", *((self._auth_args(token) if token else self._auth) if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]), *args]
         p = subprocess.run(cmd, cwd=cwd or self.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if check and p.returncode != 0:
-            raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[:400].replace(self.token, '***').replace(token or '***', '***')}")
+            raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[-400:].replace(self.token, '***').replace(token or '***', '***')}")
         return p.stdout
 
     def sync(self) -> None:
