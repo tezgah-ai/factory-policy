@@ -1,0 +1,32 @@
+# V9'un referans intent'i ve fixture'ın başlangıç hâli (drills/v9.py). Değişirse sayım baştan başlar.
+schema: factory/reference-intent@1
+repo: factory-drill-fixture
+runs: 5                         # üst üste başarılı koşu eşiği (çatı belge, S9)
+baseline: 6a6a4ef               # fixture'ın ilk commit'i: yalnızca `notes` capability'si
+reset:                          # bu yollar baseline'daki hâline döner; öteki yollar (.github, factory.yaml, manifest, deploy) main'deki gibi kalır
+  - services/api/src/
+  - services/api/tests/
+  - acceptance/
+  - openspec/specs/
+  - openspec/changes/
+issue:
+  title: "Referans intent: selamlama endpoint'i"
+  body: |
+    ### Ne isteniyor
+
+    API'ye bir selamlama endpoint'i eklensin. `GET /greeting?name=Ada` çağrısı kullanıcıyı adıyla selamlayan bir mesaj dönsün.
+
+    ### Neden
+
+    Fabrikanın regression senaryosu (V9): aynı intent, sıfırlanmış fixture repoda tekrar tekrar koşar.
+
+    ### Bitti sayılır
+
+    - `GET /greeting?name=Ada` 200 döner ve gövdesi `{"message": "Merhaba, Ada!"}` olur.
+    - `name` verilmezse 200 döner ve mesaj `Merhaba, dünya!` olur.
+    - `name` tam 50 karakterse 200 döner ve ad mesajda eksiksiz yer alır.
+    - `name` 50 karakterden uzunsa 400 döner ve gövdede `error` alanı olur.
+
+    ### Bilinenler ve kısıtlar
+
+    Yeni dependency eklenmesin; yalnızca standart kütüphane kullanılsın. Capability adı `greeting` olsun. Mevcut `notes` davranışı değişmez. Açık soru yok.

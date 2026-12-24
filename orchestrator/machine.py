@@ -54,6 +54,7 @@ class Orchestrator:
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
+        self._discover_error = ""
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
@@ -346,7 +347,15 @@ class Orchestrator:
 
     # --- tick --------------------------------------------------------------------------
     def tick(self) -> None:
-        self.discover()
+        try:
+            self.discover()
+        except Exception as e:   # ağ ya da GitHub'a erişim yok: süreç düşmez, bu tick atlanır; aynı hata ardı ardına bir kez yazılır
+            err = f"{type(e).__name__}: {e}"[:500]
+            if err != self._discover_error:
+                self.store.audit(None, "orchestrator", "error", {"where": "discover", "error": err})
+            self._discover_error = err
+            return
+        self._discover_error = ""
         try:
             self.watch_untracked_prs()
         except Exception as e:
