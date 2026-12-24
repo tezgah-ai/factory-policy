@@ -112,6 +112,12 @@ class Orchestrator:
             self._apps = AppTokens(self.policy, self.home)
         return self._apps.token(role, repo)
 
+    def role_gh(self, role: str, repo: str) -> GitHub:
+        """Rolün kimliğiyle GitHub istemcisi (apps modu); bootstrap modunda operator istemcisi. PR'ı rolün App'i açar (F3):
+        operator hesabı kendi açmadığı spec PR'ına Approve verebilir."""
+        tok = self.role_token(role, repo)
+        return GitHub(tok) if tok else self.gh
+
     def comment(self, repo: str, number: int, body: str) -> None:
         self.gh.post(f"repos/{repo}/issues/{number}/comments", {"body": f"{MARK}\n{body}"})
 
@@ -391,8 +397,9 @@ class Orchestrator:
                 self.store.transition(wi, "spec", "", "intent-lint geçti")
                 self.label(wi.repo, wi.issue, add=["needs:product"])
                 cmd = self.policy.identity["approve_command"]
+                how = "*Review changes → Approve* seçin" if self.policy.identity.get("mode") == "apps" else f"*Review changes → Comment* ile `{cmd}` yazın"
                 self.comment(wi.repo, wi.issue, f"📝 Spec hazır: #{wi.data['spec_pr']}. **Nokta 1 onayı bekleniyor.**\n\n"
-                             f"- Onaylamak için PR'da *Review changes → Comment* ile `{cmd}` yazın.\n"
+                             f"- Onaylamak için PR'da {how}.\n"
                              f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın.")
                 return
             fb = self.gate_comment(wi.repo, wi.data["spec_pr"]) or st.get("description", "")
@@ -437,7 +444,7 @@ class Orchestrator:
             sha = repo.sha(f"origin/{branch}")
         if not wi.data.get("spec_pr"):
             body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
-            pr = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"spec: {issue['title']}", "head": branch, "base": "main", "body": body})
+            pr = self.role_gh(res.role, wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"spec: {issue['title']}", "head": branch, "base": "main", "body": body})
             wi.data["spec_pr"] = pr["number"]
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
         self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
@@ -623,7 +630,7 @@ class Orchestrator:
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, wi.repo))
         if not wi.data.get("work_pr"):
             body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: #{wi.issue}\nSpec: #{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
-            wi.data["work_pr"] = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})["number"]
+            wi.data["work_pr"] = self.role_gh(res.role, wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})["number"]
         wi.data["work_head"], wi.data["feedback"] = sha, ""
         self.clear_wait(wi)
         self.store.transition(wi, "tests_red", "ci", f"testler push edildi ({sha[:7]})")
@@ -903,7 +910,7 @@ class Orchestrator:
                 if self.bump(wi, "archive", str(e)):
                     self.store.save(wi)
                 return
-            pr = self.gh.post(f"repos/{wi.repo}/pulls", {"title": f"archive: {change_id}", "head": branch, "base": "main",
+            pr = self.role_gh("archive", wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"archive: {change_id}", "head": branch, "base": "main",
                                                          "body": f"`{change_id}` change'i arşive taşınır ve spec'i `openspec/specs/` altına işlenir.\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"})
             wi.data.update(archive_pr=pr["number"], archive_head=sha)
             self.dispatch_gate(wi, pr["number"])
