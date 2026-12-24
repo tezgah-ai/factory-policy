@@ -121,3 +121,19 @@ def test_test_fix_pushes_and_returns_to_ci(tmp_path, monkeypatch):
     assert seen["role"] == "test-writer" and "bulgu" in seen["task"]
     assert (wi.state, wi.step, wi.data["work_head"]) == ("build", "ci", "b" * 40)
     assert any(r["event"] == "tests.changed_after_red" for r in o.store.audit_rows(wi.id))
+
+
+def test_tick_survives_unreachable_github(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+
+    def down():
+        raise OSError("getaddrinfo failed")
+    monkeypatch.setattr(o, "discover", down)
+    o.tick()
+    o.tick()   # aynı hata audit log'u doldurmaz
+    assert [r["event"] for r in o.store.audit_rows()] == ["error"]
+    monkeypatch.setattr(o, "discover", lambda: None)
+    o.tick()
+    monkeypatch.setattr(o, "discover", down)
+    o.tick()   # arada düzeldiyse yeniden yazılır
+    assert [r["event"] for r in o.store.audit_rows()].count("error") == 2
