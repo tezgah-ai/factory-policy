@@ -30,3 +30,7 @@ orchestrator:
   kill_switch_repo_variables: false   # true: variable proje repolarına da yazılır (Free planda private repo organization variable'ını okuyamaz)
   human_pr_gate: members          # insan PR'larında gate-policy'yi kim için ister: off | members (humans.yaml) | all
   ci_wait_minutes: 20             # bir CI sonucunun beklenme süresi; aşılınca iş park edilir
+  gate_retries: 1                 # başarısız gate-policy aynı commit'te kaç kez kendiliğinden yeniden istenir; sonra iş park edilir
+  merge_refusals: 5               # GitHub merge'ü art arda bu kadar reddederse iş park edilir
+  findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
+  backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)

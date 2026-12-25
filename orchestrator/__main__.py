@@ -46,7 +46,7 @@ def cmd_run(o: Orchestrator, a) -> int:
     while True:
         o.tick()
         active = o.store.all(active_only=True)
-        if a.once or (a.until_idle and all(w.state == "parked" or w.step == "waiting_answer" or (w.state == "spec" and w.step == "") for w in active)):
+        if a.once or (a.until_idle and all(w.state == "parked" or w.step == "waiting_answer" or (w.state == "spec" and w.step == "" and not w.data.get("regate")) for w in active)):
             break
         time.sleep(poll)
     return cmd_status(o, a)
@@ -151,6 +151,8 @@ def cmd_doctor(o: Orchestrator, a) -> int:
             check(f"repo {full}", True)
         except Exception as e:
             check(f"repo {full}", False, str(e)[:100])
+    files = sorted(o.store.backup_dir().glob("factory-*.db"))
+    print(f"yedekler: {o.store.backup_dir()} ({len(files)} dosya; son: {files[-1].name if files else 'yok'})")
     print(f"kimlik modu: {o.policy.identity['mode']}; kayıtlar: {o.home}")
     return 0 if ok else 1
 

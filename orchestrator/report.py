@@ -12,6 +12,8 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from statistics import median
 
+from checks.common.github import GitHub
+
 from .store import Store
 
 INTERVENTIONS = {"resume": "resume", "düzeltme istendi": "/revise", "cevap geldi": "soruya cevap"}
@@ -34,7 +36,7 @@ def collect(store: Store, since: str = "") -> list[dict]:
             continue
         m = {"id": w.id, "issue": f"{w.repo.split('/')[1]}#{w.issue}", "change": w.data.get("change_id", ""), "state": w.state + (f"/{w.step}" if w.step else ""),
              "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [], "intervened_by": [],
-             "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False,
+             "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False, "tracked": None,
              "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None}
         approved = deployed = done = None
         for r in ev:
@@ -60,6 +62,8 @@ def collect(store: Store, since: str = "") -> list[dict]:
                 m["findings"][r["actor"]] += d.get("findings", 0)
                 if not d.get("pass"):
                     m["verdict_fails"][r["actor"]] += 1
+            elif e == "findings.tracked":
+                m["tracked"] = {k: d[k] for k in ("repo", "issue", "findings")}
             elif e == "ci.result":
                 m["ci_runs"] += 1
                 m["flaky_runs"] += 1 if d.get("flaky") else 0
@@ -78,7 +82,18 @@ def collect(store: Store, since: str = "") -> list[dict]:
     return out
 
 
-def markdown(items: list[dict]) -> str:
+def open_issues(items: list[dict], gh) -> dict[tuple, bool]:
+    """Takip issue'larının GitHub'daki durumu; okunamayan sonuçta yer almaz."""
+    out = {}
+    for t in (m["tracked"] for m in items if m["tracked"]):
+        try:
+            out[t["repo"], t["issue"]] = gh.get(f"repos/{t['repo']}/issues/{t['issue']}")["state"] == "open"
+        except Exception:
+            pass
+    return out
+
+
+def markdown(items: list[dict], states: dict[tuple, bool] | None = None) -> str:
     real = [m for m in items if not m["drill"]]
     finished = [m for m in real if m["done"] or m["state"].startswith(("cancelled", "parked"))]
     done = [m for m in real if m["done"]]
@@ -115,6 +130,11 @@ def markdown(items: list[dict]) -> str:
     tot.append(f"- Flaky sayılan CI koşusu: {flaky}/{ci}" + ("" if ci else " (`ci.result` event'i bu sürümden önce yazılmıyordu)"))
     tot.append(f"- Bulgular: verifier {sum(m['findings'].get('verifier', 0) for m in real)}, code reviewer {sum(m['findings'].get('code-reviewer', 0) for m in real)}; "
                f"verdict reddi: verifier {sum(m['verdict_fails'].get('verifier', 0) for m in real)}, code reviewer {sum(m['verdict_fails'].get('code-reviewer', 0) for m in real)}")
+    tracked = [m["tracked"] for m in real if m["tracked"]]
+    if tracked:
+        known = [states[t["repo"], t["issue"]] for t in tracked if (t["repo"], t["issue"]) in (states or {})]
+        tot.append(f"- Takip issue'suna yazılan bulgu: {sum(t['findings'] for t in tracked)} ({len(tracked)} issue; açık: {sum(known)}"
+                   + (f", durumu okunamayan: {len(tracked) - len(known)}" if len(known) < len(tracked) else "") + ")")
     hold = [m["holdout"] for m in real if m["holdout"]]
     tot.append(f"- Holdout raporu olan iş: {len(hold)}" + (f" ({', '.join(hold)})" if hold else ""))
     parks = Counter(p for m in real for p in m["parks"])
@@ -125,5 +145,14 @@ def markdown(items: list[dict]) -> str:
 
 def main(store: Store, since: str = "", as_json: bool = False) -> int:
     items = collect(store, since)
-    print(json.dumps(items, ensure_ascii=False, indent=2, default=dict) if as_json else markdown(items))
+    if as_json:
+        print(json.dumps(items, ensure_ascii=False, indent=2, default=dict))
+        return 0
+    states = {}
+    if any(m["tracked"] for m in items):
+        try:
+            states = open_issues(items, GitHub())
+        except Exception:   # token yok: rapor yine yazılır
+            pass
+    print(markdown(items, states))
     return 0

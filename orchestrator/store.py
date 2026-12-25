@@ -105,6 +105,29 @@ class Store:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"[{rec['ts'][11:19]}] {work_item or '-':30} {actor:14} {event} {json.dumps(rec['detail'], ensure_ascii=False)[:220]}", flush=True)
 
+    def backup_dir(self) -> Path:
+        """Başka bir diskte olmalıdır; varsayılan kayıtların yanıdır ve yalnızca dosya bozulmasına karşı korur."""
+        return Path(os.environ.get("FACTORY_BACKUP_DIR") or self.home / "backups")
+
+    def backup(self, keep: int) -> Path:
+        """factory.db'nin (işler ve audit log) tutarlı kopyası. Kopya açılıp doğrulanır; en yeni `keep` tanesi kalır."""
+        d = self.backup_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / f"factory-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}.db"
+        tmp = f.with_suffix(".tmp")
+        copy = sqlite3.connect(tmp)
+        try:
+            self.db.backup(copy)
+            n = "SELECT COUNT(*) FROM audit"
+            if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or copy.execute(n).fetchone()[0] != self.db.execute(n).fetchone()[0]:
+                raise RuntimeError(f"yedek doğrulanamadı: {tmp}")
+        finally:
+            copy.close()
+        tmp.replace(f)
+        for old in sorted(d.glob("factory-*.db"))[:-max(keep, 1)]:
+            old.unlink()
+        return f
+
     def last_event(self, event: str) -> dict | None:
         row = self.db.execute("SELECT * FROM audit WHERE event = ? ORDER BY seq DESC LIMIT 1", (event,)).fetchone()
         return dict(row) | {"detail": json.loads(row["detail"])} if row else None

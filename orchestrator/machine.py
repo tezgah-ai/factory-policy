@@ -232,7 +232,14 @@ class Orchestrator:
                                                                   "commit_message": f"Factory-Work-Item: {wi.id}"})
         except GitHubError as e:
             self.store.audit(wi.id, "orchestrator", "merge.refused", {"repo": full, "pr": pr, "error": str(e)[:300]})
+            n = wi.data["merge_refused"] = wi.data.get("merge_refused", 0) + 1
+            if n >= self.policy.limits["orchestrator"]["merge_refusals"]:
+                self.park(wi, f"GitHub {full} reposundaki #{pr} PR'ının merge'ünü {n} kez reddetti: {str(e)[:300]}\n\n"
+                              "Conflict varsa PR'da çözüp PR'ı kendiniz merge edin, sonra `resume` verin; iş merge edilmiş PR'dan sürer.", resume_at=wi.step)
+            else:
+                self.store.save(wi)
             return None
+        wi.data.pop("merge_refused", None)
         self.store.audit(wi.id, "orchestrator", "pr.merged", {"repo": full, "pr": pr, "sha": r["sha"]})
         try:
             ref = self.gh.get(f"repos/{full}/pulls/{pr}")["head"]["ref"]
@@ -341,7 +348,7 @@ class Orchestrator:
         run = next((r for r in runs if r.get("display_title") == title), None)
         if run is None or run["status"] != "completed":
             if self.waited_too_long(wi, wait):
-                self.park(wi, "birleşik preview'ın acceptance sonucu beklenen sürede gelmedi (hub'ın `acceptance` workflow'una bakın)")
+                self.park(wi, "birleşik preview'ın acceptance sonucu beklenen sürede gelmedi (hub'ın `acceptance` workflow'una bakın)", resume_at=wi.step)
             else:
                 self.store.save(wi)
             return None
@@ -386,8 +393,10 @@ class Orchestrator:
         return "\n\n".join(f"### {r.split('/')[1]}{' (birleşik preview, acceptance)' if r == wi.repo else ''}: {run['conclusion']}\n\n"
                             + self.junit_digest(d, fy, None if r == wi.repo else r.split("/")[1]) for r, (run, d) in res.items())
 
-    def park(self, wi: WorkItem, reason: str, need: str = "technical") -> None:
+    def park(self, wi: WorkItem, reason: str, need: str = "technical", resume_at: str = "") -> None:
+        """resume_at: `resume` gelince sürülecek adım. Boşsa state baştan çalışır (yeni session koşar)."""
         wi.parked_from, wi.parked_reason = wi.state, reason
+        wi.data["resume_at"] = resume_at
         self.store.transition(wi, "parked", "", reason)
         self.label(wi.repo, wi.issue, add=[f"needs:{need}"])
         self.comment(wi.repo, wi.issue, f"⏸️ **İş park edildi** (`{wi.parked_from}` state'inde).\n\n**Sebep:** {reason}\n\n"
@@ -409,6 +418,7 @@ class Orchestrator:
                              + (f"- Holdout branch'i: `{left['holdout_branch']}`.\n" if left["holdout_branch"] else ""))
             except GitHubError:
                 pass
+        self.backup()
 
     def bump(self, wi: WorkItem, counter: str, feedback: str) -> bool:
         """Tur sayacını artırır. Sınır aşılırsa işi park eder ve False döner (loop detection)."""
@@ -557,13 +567,45 @@ class Orchestrator:
                 self.label(wi.repo, wi.issue, remove=["resume", "needs:product", "needs:technical"])
                 wi.data["rounds"], wi.data["session_failures"] = {}, 0
                 wi.data.pop("acceptance", None)   # birleşik koşu yeniden istenir
+                wi.data.pop("merge_refused", None)
                 self.clear_wait(wi)
                 self.intervention(wi, "resume", ev.get("actor"), ev.get("created_at", ""))
-                self.store.transition(wi, wi.parked_from or "intent", "", "resume")
+                state = wi.parked_from or "intent"
+                self.store.transition(wi, state, self.resume_step(wi, state), "resume")
             return
         if self.kill_switch():
             return  # hiçbir session başlamaz, hiçbir PR merge olmaz
         getattr(self, f"s_{wi.state}")(wi, issue)
+
+    def resume_step(self, wi: WorkItem, state: str) -> str:
+        """Park edilen işin sürüleceği adım. gate-policy bekleyen adımlarda kontrol yeniden istenir (`regate`)."""
+        step = wi.data.pop("resume_at", "")
+        if state == "deployed_test" and not step:   # bu state'in boş adımı yoktur
+            step = "archive_ci" if wi.data.get("archive_pr") else "archive"
+        if step in ("lint", "gate", "archive_ci"):
+            wi.data["regate"] = True
+        # spec'te önce park sırasında yazılmış `/revise` okunur; yoksa s_spec kontrolü yeniden ister
+        return "" if state == "spec" else step
+
+    def regate(self, wi: WorkItem, pr: int, full: str | None = None) -> bool:
+        """`resume` sonrası gate-policy'yi bir kez yeniden ister. True: istendi, sonuç sonraki tick'lerde okunur."""
+        if not wi.data.pop("regate", None):
+            return False
+        self.dispatch_gate(wi, pr, full)
+        self.store.save(wi)
+        return True
+
+    def retry_gate(self, wi: WorkItem, pr: int, sha: str, full: str | None = None) -> bool:
+        """Başarısız gate-policy'yi aynı commit'te kendiliğinden yeniden ister: GitHub yeni yazılmış bir status'ü geç
+        gösterebilir (Conduit intent 1). Sınır dolunca False döner ve iş park edilir."""
+        done = wi.data.setdefault("gate_retries", {})
+        if done.get(sha, 0) >= self.policy.limits["orchestrator"]["gate_retries"]:
+            return False
+        done[sha] = done.get(sha, 0) + 1
+        self.store.audit(wi.id, "orchestrator", "gate_policy.retried", {"repo": full or wi.repo, "pr": pr, "sha": sha, "n": done[sha]})
+        self.dispatch_gate(wi, pr, full)
+        self.store.save(wi)
+        return True
 
     # --- intent ------------------------------------------------------------------------
     def human_comments(self, wi: WorkItem, since_id: int = 0) -> list[dict]:
@@ -584,10 +626,12 @@ class Orchestrator:
             return
         if wi.step == "lint":
             sha = wi.data["spec_head"]
+            if self.regate(wi, wi.data["spec_pr"]):
+                return
             st = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
             if st is None:
                 if self.waited_too_long(wi, "lint"):
-                    self.park(wi, "intent-lint sonucu beklenen sürede gelmedi (factory-checks workflow'una bakın)")
+                    self.park(wi, "intent-lint sonucu beklenen sürede gelmedi (factory-checks workflow'una bakın)", resume_at="lint")
                 else:
                     self.store.save(wi)
                 return
@@ -681,17 +725,21 @@ class Orchestrator:
             green = self.checks_green(wi.repo, sha)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
-                    self.park(wi, "gate-policy ya da ci sonucu beklenen sürede gelmedi")
+                    self.park(wi, "gate-policy ya da ci sonucu beklenen sürede gelmedi", resume_at="gate")
                 else:
                     self.store.save(wi)
                 return
             self.clear_wait(wi)
             if ok and green:
-                self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha})
+                if wi.data.get("approval_audited") != sha:   # merge yeniden denenirse onay bir kez yazılır
+                    self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha})
+                    wi.data["approval_audited"] = sha
                 if self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
                     self.store.save(wi)
                 return
-            return self.park(wi, f"onaydan sonra spec PR'ı merge edilemedi: gate-policy={'geçti' if ok else 'başarısız'}, ci={'geçti' if green else 'başarısız'} (#{pr_no})")
+            if green and self.retry_gate(wi, pr_no, sha):
+                return
+            return self.park(wi, f"onaydan sonra spec PR'ı merge edilemedi: gate-policy={'geçti' if ok else 'başarısız'}, ci={'geçti' if green else 'başarısız'} (#{pr_no})", resume_at="gate")
         # onay ya da düzeltme isteği
         events = [(r["submitted_at"], r) for r in self.gh.paginate(f"repos/{wi.repo}/pulls/{pr_no}/reviews") if r.get("submitted_at")]
         events += [(c["created_at"], c) for c in self.gh.paginate(f"repos/{wi.repo}/issues/{pr_no}/comments")]
@@ -704,6 +752,7 @@ class Orchestrator:
             if body.startswith("/revise"):
                 wi.data["spec_seen"] = when
                 wi.data["rounds"] = {}
+                wi.data.pop("regate", None)
                 wi.data["revise"] = (wi.data.get("revise", "") + f"\n- ({ev['user']['login']}) {body[len('/revise'):].strip()}").strip()
                 wi.data["feedback"] = ""
                 self.label(wi.repo, wi.issue, remove=["needs:product"])
@@ -712,9 +761,12 @@ class Orchestrator:
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"] = when, ev["user"]["login"]
+                wi.data.pop("regate", None)
                 self.dispatch_gate(wi, pr_no)
                 self.clear_wait(wi)
                 return self.store.transition(wi, "spec", "gate", f"onay: {ev['user']['login']}")
+        if self.regate(wi, pr_no):   # park edilmiş onaylı spec: onay daha önce okundu, yalnızca kontrol yenilenir
+            self.store.transition(wi, "spec", "gate", f"onay daha önce verildi: {wi.data.get('approved_by')}")
 
     # --- tests_red ---------------------------------------------------------------------------
     def change(self, wi: WorkItem, ref: str = "origin/main") -> tuple[Path, Change]:
@@ -757,7 +809,7 @@ class Orchestrator:
         run = self.ci_run(full, sha)
         if run is None or run["status"] != "completed":
             if self.waited_too_long(wi, key):
-                self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})")
+                self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})", resume_at=wi.step)
             else:
                 self.store.save(wi)
             return None
@@ -843,7 +895,7 @@ class Orchestrator:
                 wi.data["feedback"] = ""
                 return self.store.transition(wi, "build", "", "valid red")
             if any(x["value"] == "environment_unavailable" for x in bad.values()):
-                return self.park(wi, "preview environment sağlıksız; tests-red değerlendirilemedi")
+                return self.park(wi, "preview environment sağlıksız; tests-red değerlendirilemedi", resume_at="ci")
             rows = "\n".join(f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in result["tests"])
             heads = "; ".join((f"{r.split('/')[1]}: " if self.multi(wi) else "") + f"`{x['value']}`. {x.get('reason', '')}" for r, x in bad.items())
             fb = (f"tests-red sonucu: {heads}\n\n{rows}\n\n"
@@ -1065,18 +1117,25 @@ class Orchestrator:
         if wi.step == "gate":
             full = left[0]   # merge order: önceki merge olmadan sıradakinde gate-policy istenmez
             n, head = self.pr_field(wi, full, "work_pr"), self.pr_field(wi, full, "work_head")
+            if self.regate(wi, n, full):
+                wi.data["gate_resumed"] = head
+                return self.store.save(wi)
             ok, green = self.gate_ok(wi, head, n, full), self.checks_green(full, head)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
-                    self.park(wi, f"gate-policy sonucu beklenen sürede gelmedi ({self.pr_ref(wi, full)})")
+                    self.park(wi, f"gate-policy sonucu beklenen sürede gelmedi ({self.pr_ref(wi, full)})", resume_at="gate")
                 else:
                     self.store.save(wi)
                 return
             self.clear_wait(wi)
             if not (ok and green):
+                if green and self.retry_gate(wi, n, head, full):
+                    return
                 done = [self.pr_ref(wi, r) for r in order if r not in left]
+                # ilk `resume` yalnızca kontrolü yeniler; aynı commit'te yine kalırsa sonraki `resume` verify'ı baştan koşar
+                at = "" if wi.data.get("gate_resumed") == head else "gate"
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
-                                 + f":\n\n{self.gate_comment(full, n)[:2500]}")
+                                 + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
             merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
             if merged:
                 self.set_pr_field(wi, full, "merge_sha", merged)
@@ -1162,7 +1221,10 @@ class Orchestrator:
             rows = "\n".join(f"| {f['severity']} | {f['category']} | {f.get('target', '')} | `{f.get('path', '')}`{':' + str(f['line']) if f.get('line') else ''} | {f['summary']} |" for f in v["findings"])
             self.comment(wi.repo, pr_no, f"### {'✅' if passed else '❌'} {role}: {v['summary']}\n\n" + (
                 "| Seviye | Kategori | Hedef | Yer | Bulgu |\n| :-- | :-- | :-- | :-- | :-- |\n" + rows if rows else "Bulgu yok.") + f"\n\n<sub>commit `{sha[:7]}`</sub>")
-            self.store.audit(wi.id, role, "verdict", {"sha": sha, "pass": passed, "summary": v["summary"], "findings": len(v["findings"])})
+            items = [{k: f[k] for k in ("severity", "category", "target", "path", "line", "summary") if f.get(k) is not None} for f in v["findings"]]
+            self.store.audit(wi.id, role, "verdict", {"sha": sha, "pass": passed, "summary": v["summary"], "findings": len(items), "items": items})
+            wi.data.setdefault("findings", {})[role] = items   # son verdict; iş kapanırken takip issue'suna yazılır
+            self.store.save(wi)
             if not passed:
                 failures.append((role, v))
         if not failures:
@@ -1234,24 +1296,60 @@ class Orchestrator:
             sha, pr_no = wi.data["archive_head"], wi.data["archive_pr"]
             if self.gh.get(f"repos/{wi.repo}/pulls/{pr_no}")["merged"]:
                 return self.finish(wi)
+            if self.regate(wi, pr_no):
+                return
             ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
             if ok is None or green is None:
                 if self.waited_too_long(wi, "archive"):
-                    self.park(wi, f"archive PR'ının kontrolleri beklenen sürede gelmedi (#{pr_no})")
+                    self.park(wi, f"archive PR'ının kontrolleri beklenen sürede gelmedi (#{pr_no})", resume_at="archive_ci")
                 else:
                     self.store.save(wi)
                 return
             self.clear_wait(wi)
             if not (ok and green):
-                return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.")
+                if green and self.retry_gate(wi, pr_no, sha):
+                    return
+                return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.", resume_at="archive_ci")
             if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", "archive"):
                 self.finish(wi)
 
+    def track_findings(self, wi: WorkItem) -> None:
+        """Son verdict'lerin işi tutmayan bulgularını hub'da iş başına bir issue'ya yazar. Hata işin kapanmasını tutmaz."""
+        rows = [(role, f) for role, fs in wi.data.get("findings", {}).items() for f in fs]
+        if not rows or wi.data.get("findings_issue") or not self.policy.limits["orchestrator"]["findings_issue"]:
+            return
+        rows.sort(key=lambda r: -SEVERITY.index(r[1]["severity"]))
+        body = (f"{MARK}\n`{wi.data.get('change_id')}` işinin (#{wi.issue}) reviewer bulguları. İşi tutmadılar ve hâlâ açıklar. "
+                "Giderilen ya da kabul edilen satırı işaretleyin; hepsi bitince issue'yu kapatın. Fabrika bu issue'dan kendiliğinden iş başlatmaz.\n\n"
+                + "\n".join(f"- [ ] **{f['severity']}** / {f['category']} ({role}) `{f.get('path', '')}{':' + str(f['line']) if f.get('line') else ''}`: "
+                            + " ".join(f["summary"].split()) for role, f in rows)
+                + f"\n\nPR'lar: {self.pr_refs(wi)}. Work item: `{wi.id}`\n")
+        try:
+            n = self.gh.post(f"repos/{wi.repo}/issues", {"title": f"Reviewer bulguları: {wi.data.get('change_id')}", "body": body})["number"]
+            wi.data["findings_issue"] = n
+            self.store.save(wi)
+            self.store.audit(wi.id, "orchestrator", "findings.tracked", {"repo": wi.repo, "issue": n, "findings": len(rows)})
+            self.label(wi.repo, n, add=["reviewer-findings"])
+        except Exception as e:
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "track_findings", "error": f"{type(e).__name__}: {e}"[:300]})
+
+    def backup(self) -> None:
+        """Kayıtların yedeği. Hata işi tutmaz; audit log'a yazılır."""
+        try:
+            f = self.store.backup(self.policy.limits["orchestrator"]["backup_keep"])
+            self.store.audit(None, "orchestrator", "backup.written", {"file": str(f)})
+        except Exception as e:
+            self.store.audit(None, "orchestrator", "error", {"where": "backup", "error": f"{type(e).__name__}: {e}"[:300]})
+
     def finish(self, wi: WorkItem) -> None:
+        self.track_findings(wi)
         self.store.transition(wi, "deployed_test", "done", "arşivlendi")
+        self.backup()
         self.label(wi.repo, wi.issue, remove=["needs:product", "needs:technical"])
         self.comment(wi.repo, wi.issue, f"✅ **İş tamamlandı** (`deployed_test`).\n\n- Spec: #{wi.data.get('spec_pr')}\n- Kod ve testler: {self.pr_refs(wi)}\n"
-                     f"- Archive: #{wi.data.get('archive_pr')}\n- Test deploy'u: {wi.data.get('deploy_run')}\n- Maliyet: {wi.cost_usd:.2f} USD\n\n"
+                     f"- Archive: #{wi.data.get('archive_pr')}\n- Test deploy'u: {wi.data.get('deploy_run')}\n"
+                     + (f"- Açık reviewer bulguları: #{wi.data['findings_issue']}\n" if wi.data.get("findings_issue") else "") +
+                     f"- Maliyet: {wi.cost_usd:.2f} USD\n\n"
                      "Geri alma yolu: work item PR'ının merge commit'ini revert eden insan PR'ı.")
         self.gh.patch(f"repos/{wi.repo}/issues/{wi.issue}", {"state": "closed", "state_reason": "completed"})
 
