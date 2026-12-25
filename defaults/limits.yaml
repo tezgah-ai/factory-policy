@@ -34,3 +34,5 @@ orchestrator:
   merge_refusals: 5               # GitHub merge'ü art arda bu kadar reddederse iş park edilir
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)
+  records_repo: factory-records   # biten işlerin audit log'u, CI raporları ve kayıt yedeği bu private repoya yazılır; "" kapatır
+  records_per_tick: 3             # bir tick'te en çok kaç işin kaydı aktarılır
