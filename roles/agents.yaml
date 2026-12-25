@@ -10,7 +10,8 @@
 schema: factory/agent-roles@1
 defaults:
   runtime: claude-code-headless
-  models: [claude-sonnet-5-5]       # maliyet için; MVP'de bütün roller aynı model ailesinde (M3)
+  models: [claude-sonnet-5-6]       # maliyet için; MVP'de bütün roller aynı model ailesinde (M3)
+  effort: medium                    # açıkça yazılır: modelin varsayılanı sürümle değişir (5.5 high, 5.6 medium)
 roles:
   intent-agent:
     app_id: 6374430

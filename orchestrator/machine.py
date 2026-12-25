@@ -434,7 +434,7 @@ class Orchestrator:
             if not optional:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
-        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0]})
+        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort")})
         res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role,
                                    work_item=wi.id, task=task, inputs=inputs, branch=branch, context=context or [])
         wi.cost_usd += res.cost_usd
