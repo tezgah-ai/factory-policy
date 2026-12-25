@@ -33,7 +33,7 @@ def collect(store: Store, since: str = "") -> list[dict]:
         if not ev or (since and ev[0]["ts"] < since):
             continue
         m = {"id": w.id, "issue": f"{w.repo.split('/')[1]}#{w.issue}", "change": w.data.get("change_id", ""), "state": w.state + (f"/{w.step}" if w.step else ""),
-             "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [],
+             "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [], "intervened_by": [],
              "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False,
              "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None}
         approved = deployed = done = None
@@ -52,6 +52,8 @@ def collect(store: Store, since: str = "") -> list[dict]:
                     deployed = r["ts"]
                 if d["to"] == "deployed_test/done":
                     done = r["ts"]
+            elif e == "intervention":   # sayım transition'dan yapılır; bu event kimin yaptığını taşır (eski kayıtlarda yoktur)
+                m["intervened_by"].append(r["actor"])
             elif e == "point1.approved":
                 approved = r["ts"]
             elif e == "verdict":
@@ -99,6 +101,10 @@ def markdown(items: list[dict]) -> str:
         f"- Nokta 1 onayı dışında insan müdahalesi olmadan biten: {len(clean)}/{len(done)}; toplam müdahale: {sum(len(m['interventions']) for m in real)}"
         f" ({', '.join(f'{k}: {v}' for k, v in Counter(i for m in real for i in m['interventions']).items()) or 'yok'}); park: {sum(len(m['parks']) for m in real)}",
     ]
+    who = Counter(a for m in real for a in m["intervened_by"])
+    unknown = sum(max(0, len(m["interventions"]) - len(m["intervened_by"])) for m in real)
+    if who or unknown:
+        tot.append("- Müdahale edenler: " + ", ".join([f"{k} {v}" for k, v in who.most_common()] + ([f"kayıtta yok {unknown}"] if unknown else [])))
     if done:
         tot.append(f"- Süre (issue → arşiv), medyan: {median(m['minutes'] for m in done):.1f} dk; onay → test deploy'u, medyan: "
                    f"{median([m['approval_to_deploy_minutes'] for m in done if m['approval_to_deploy_minutes']] or [0]):.1f} dk")
