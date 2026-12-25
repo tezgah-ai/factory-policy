@@ -149,6 +149,19 @@ class Orchestrator:
             except GitHubError:
                 pass
 
+    def intervention(self, wi: WorkItem, kind: str, user: dict | None, at: str = "") -> None:
+        """Nokta 1 onayı dışındaki insan adımı: kimin yaptığı audit log'a yazılır."""
+        login = (user or {}).get("login") or "bilinmiyor"
+        self.store.audit(wi.id, f"{'bot' if (user or {}).get('type') == 'Bot' else 'human'}:{login}", "intervention", {"kind": kind, "at": at})
+
+    def label_event(self, wi: WorkItem, name: str) -> dict:
+        """Label'ı en son ekleyen GitHub event'i. Okunamazsa boş döner: kayıt eksik kalır, iş durmaz."""
+        try:
+            events = self.gh.paginate(f"repos/{wi.repo}/issues/{wi.issue}/events")
+        except GitHubError:
+            return {}
+        return next((e for e in reversed(events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == name), {})
+
     def status(self, repo: str, sha: str, context: str) -> dict | None:
         for s in self.gh.paginate(f"repos/{repo}/commits/{sha}/statuses"):
             if s["context"] == context:
@@ -540,10 +553,12 @@ class Orchestrator:
             return self.cancel(wi, "issue kapatıldı")
         if wi.state == "parked":
             if "resume" in labels:
+                ev = self.label_event(wi, "resume")
                 self.label(wi.repo, wi.issue, remove=["resume", "needs:product", "needs:technical"])
                 wi.data["rounds"], wi.data["session_failures"] = {}, 0
                 wi.data.pop("acceptance", None)   # birleşik koşu yeniden istenir
                 self.clear_wait(wi)
+                self.intervention(wi, "resume", ev.get("actor"), ev.get("created_at", ""))
                 self.store.transition(wi, wi.parked_from or "intent", "", "resume")
             return
         if self.kill_switch():
@@ -564,6 +579,7 @@ class Orchestrator:
             new = self.human_comments(wi, wi.data.get("asked_after", 0))
             if new:
                 self.label(wi.repo, wi.issue, remove=["needs:product"])
+                self.intervention(wi, "soruya cevap", new[0]["user"], new[0].get("created_at", ""))
                 self.store.transition(wi, "intent", "", "cevap geldi")
             return
         if wi.step == "lint":
@@ -691,6 +707,7 @@ class Orchestrator:
                 wi.data["revise"] = (wi.data.get("revise", "") + f"\n- ({ev['user']['login']}) {body[len('/revise'):].strip()}").strip()
                 wi.data["feedback"] = ""
                 self.label(wi.repo, wi.issue, remove=["needs:product"])
+                self.intervention(wi, "/revise", ev["user"], when)
                 return self.store.transition(wi, "intent", "", "düzeltme istendi")
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
