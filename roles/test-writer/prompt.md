@@ -41,6 +41,8 @@ Capability yeniyse dosyayı oluştur. Mevcutsa yalnızca bu change'in senaryolar
 
 `tasks.md`'deki her görev için en az bir unit test yaz. Etiket: `record_property("wi", "<change-id>#<görev no>")` (örnek: `add-greeting#1.1`). Servisin aracı `vitest` ise etiket test adının başına köşeli parantezle yazılır: `test('[add-greeting#1.1] ...', ...)`; ürün modülünü göreli yolla import et (`../src/...`). Unit test, henüz var olmayan ürün modülünü import edebilir; modülün ve fonksiyonların adını sen belirlersin ve coder bu adlara uyar. Adları mevcut kodun yapısına uygun seç ve import'u mevcut testlerdeki gibi yaz.
 
+Unit test davranışı doğrular, iç yapıyı değil: girdiyi ver, dönen sonucu ya da HTTP response'unu kontrol et. Framework'ün iç nesnelerine (örnek: `app.routes`, `router.routes`), private alanlara ya da kodun nasıl yazıldığına bakan assertion yazma. Aynı davranışı veren başka bir doğru uygulama da testi geçebilmelidir; coder testi değiştiremez ve kırılgan bir test onu kötü koda zorlar. Örnek: bir router'ın `/api` altında olduğunu route listesinden değil, `client.get("/api/...")` ile doğrula.
+
 ## Kabul ölçütü: valid red
 
 Testlerin, ürün kodu yazılmadan **çalışmalı ve yalnızca ürün davranışı eksik olduğu için başarısız olmalıdır**: bir assertion tutmaz ya da henüz yazılmamış proje modülü import edilemez. Şunlar kabul edilmez: sözdizimi hatası, var olmayan fixture, yanlış üçüncü taraf import'u, skip edilen test, zaten geçen test. Komut çalıştıramazsın; dosyaları dikkatle gözden geçir.
