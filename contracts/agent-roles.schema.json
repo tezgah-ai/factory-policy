@@ -25,6 +25,7 @@
           "ci_checks": {"type": "array", "items": {"type": "string"}},
           "tools": {"type": "array", "items": {"type": "string"}},
           "models": {"type": "array", "items": {"type": "string"}},
+          "effort": {"enum": ["low", "medium", "high", "xhigh", "max"]},
           "sees": {"type": "object"}
         }
       }

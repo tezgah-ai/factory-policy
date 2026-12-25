@@ -132,7 +132,7 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
     for t in role.get("tools", []):
         if t.startswith("Bash") and lim.get("allow_bash", False):
             tools.append(t)
-    cmd = [exe, "-p", "--model", role["models"][0], "--output-format", "json", "--max-turns", str(lim["max_turns"]),
+    cmd = [exe, "-p", "--model", role["models"][0], *(["--effort", role["effort"]] if role.get("effort") else []), "--output-format", "json", "--max-turns", str(lim["max_turns"]),
            "--setting-sources", "", "--allowedTools", *tools]
     denied = ["WebFetch", "WebSearch", "Agent", "Task", "NotebookEdit"] + ([] if lim.get("allow_bash", False) else ["Bash", "PowerShell"])
     cmd += ["--disallowedTools", *denied]
