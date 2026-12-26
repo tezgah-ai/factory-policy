@@ -227,6 +227,7 @@ def run_one(gh: GitHub, policy: Policy, repo: str, number: int, kill_switch: str
     if data.pr["state"] != "open":
         return Result("gate-policy", notes=[f"PR #{number} açık değil; değerlendirilmedi"])
     data.archive_replay = lambda change_id: archive_replay.replay(data.base_dir, change_id, str(policy.versions["openspec"]))
+    data.issue_closed = lambda n: gh.get(f"repos/{repo}/issues/{n}")["state"] == "closed"
     res = evaluate(data, policy)
     sc = policy.identity["status_contexts"]
     run_url = None

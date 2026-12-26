@@ -521,6 +521,19 @@ def test_contradiction_in_approved_spec_reopens_it_and_work_goes_on(world, tmp_p
     assert len(events_of(o, wi, "spec.amended")) == 1
 
 
+def test_written_code_is_measured_again_before_the_coder_after_an_amendment(world, tmp_path):
+    """conduit-hub#76: testler düzeldi, coder eski koşunun raporuyla üç kez boşa çağrıldı."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    wi.state, wi.step = "build", ""
+    wi.data.update(todo=["tezgah-ai/conduit-web"], feedback="eski rapor", amend={"from": "build", "why": "w", "pr": 99, "after": {"todo": ["tezgah-ai/conduit-web"], "feedback": "eski rapor"}}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    before = len(seen)
+    o.amended(wi)
+    wi = drive(o, wi, {"build"})
+    assert (wi.step, wi.data["todo"], wi.data["feedback"]) == ("ci", [], "") and "coder" not in [n for n, *_ in seen[before:]]
+
+
 def events_of(o, wi, name):
     return [r for r in o.store.audit_rows(wi.id) if r["event"] == name]
 
@@ -657,3 +670,50 @@ def test_ci_runner_leaves_service_repo_tests_to_their_ci(monkeypatch, tmp_path):
     monkeypatch.setattr(ci_runner, "adapter", lambda fy, step, *a: {"ok": True, "url": "http://x"})
     s = ci_runner.run_ci(yaml.safe_load(FY), WI, "a" * 40, tmp_path, "")
     assert s["ok"] and s["unit"] == {} and len(ran) == 1 and "acceptance" in ran[0]
+
+
+HUMAN = {"login": "sahinaksoy", "id": 34480726, "type": "User"}
+
+
+def say(gh, monkeypatch, *bodies):
+    rows = [{"id": 100 + i, "body": b, "user": HUMAN, "created_at": f"2099-01-01T00:00:0{i}Z"} for i, b in enumerate(bodies)]
+    real = Hub.paginate
+    monkeypatch.setattr(gh, "paginate", lambda path, params=None, **kw: rows if path.endswith("/issues/1/comments") else real(gh, path, params, **kw))
+    return rows
+
+
+def test_plain_comment_after_approval_is_answered_once_and_revise_reopens_the_spec(world, tmp_path, monkeypatch):
+    """factory-drill-fixture#229: onaydan sonra yazılan istek sessizce düşüyordu."""
+    o, gh, wi, seen = world
+    said = []
+    monkeypatch.setattr(o, "comment", lambda repo, n, body: said.append(body))
+    wi.data["read_upto"] = 0
+    o.store.save(wi)
+    wi = drive(o, wi, {"verify"})
+    rows = say(gh, monkeypatch, "Bir de sürümün tarihi görünsün.")
+    assert o.late_comments(wi) is False and o.late_comments(wi) is False
+    assert len([b for b in said if "yalnızca `/revise`" in b]) == 1 and wi.state == "verify"
+    rows.append({"id": 200, "body": "/revise", "user": HUMAN, "created_at": "2099-01-02T00:00:00Z"})
+    o.advance(wi)
+    assert wi.state == "intent" and "insan şunu istedi" in wi.data["feedback"] and wi.data["amend"]["pr"] == 99
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü ve tarihi gösterir")})
+    wi.data["spec_pr"] = 98
+    o.amended(wi)
+    wi = drive(o, wi, {"merged_test"})
+    assert len(events_of(o, wi, "spec.amended")) == 1
+
+
+def test_cancelled_job_cleans_up_after_itself(world, monkeypatch):
+    o, gh, wi, seen = world
+    monkeypatch.setattr(gh, "patch", lambda path, body=None, **kw: gh.prs["/".join(path.split("/")[1:3])][int(path.split("/")[-1])].update(body), raising=False)
+    wi = drive(o, wi, {"verify"})
+    opened = {full: dict(p) for full, p in gh.prs.items()}
+    o.cancel(wi, "issue kapatıldı")
+    monkeypatch.setattr(o, "checks_green", lambda repo, sha: True)
+    gh.order = [HUB]
+    for _ in range(6):
+        if wi.step:
+            o.advance(wi)
+    assert (wi.state, wi.step) == ("cancelled", "") and all(gh.prs[f][n]["state"] == "closed" for f, p in opened.items() for n in p)
+    assert not [f for f in gh.tree(HUB, f"wi/{wi.id}/archive") if f.startswith(f"openspec/changes/{CH}/")]
+    assert ("merge", HUB) in gh.log and o.store.all(active_only=True) == []

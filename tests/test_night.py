@@ -198,7 +198,7 @@ def test_cancel_after_spec_merge_reports_leftover_change(tmp_path):
     wi.data.update(change_id="add-x", work_pr=9)
     o.store.transition(wi, "build", "")
     o.cancel(wi, "issue kapatıldı")
-    assert wi.state == "cancelled"
+    assert (wi.state, wi.step) == ("cancelled", "cleanup") and [w.id for w in o.store.all(active_only=True)] == [wi.id]
     body = next(b["body"] for p, b in gh.posts if p.endswith("/issues/1/comments"))
     assert "openspec/changes/add-x/" in body and "#9" in body
     wi2 = o.store.create("factory-drill-fixture", REPO, 2, "sha")

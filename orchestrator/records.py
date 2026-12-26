@@ -82,7 +82,7 @@ class Records:
         return self._gh
 
     def pending(self) -> list[WorkItem]:
-        return [w for w in self.o.store.all() if (w.state == "cancelled" or (w.state == "deployed_test" and w.step == "done")) and not w.data.get("records")]
+        return [w for w in self.o.store.all() if ((w.state == "cancelled" and not w.step) or (w.state == "deployed_test" and w.step == "done")) and not w.data.get("records")]
 
     def publish(self) -> int:
         """Bekleyen kayıtları tek commit'te aktarır; aktarılan iş sayısını döndürür. Tick başına en çok `records_per_tick` iş."""

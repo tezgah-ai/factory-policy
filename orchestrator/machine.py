@@ -521,21 +521,62 @@ class Orchestrator:
 
     def cancel(self, wi: WorkItem, reason: str) -> None:
         """İşi iptal eder. Spec PR'ı merge olduysa onaylı change main'de kalır ve capability'ye yeni iş açılmasını tutar
-        (one-change-per-capability); orchestrator onu silmez, issue'ya yazar (2026-12-23 drill'i)."""
+        (one-change-per-capability); `clean_up` onu bir PR ile kaldırır ve açık work item PR'larını kapatır."""
         spec_merged = wi.state in ("tests_red", "build", "verify") or (wi.state == "parked" and wi.parked_from in ("tests_red", "build", "verify"))
-        self.store.transition(wi, "cancelled", "", reason)
+        self.store.transition(wi, "cancelled", "cleanup" if spec_merged and wi.data.get("change_id") else "", reason)
         if spec_merged and wi.data.get("change_id"):
             left = {"change": wi.data["change_id"], "work_pr": wi.data.get("work_pr"), "prs": wi.data.get("prs", {}), "holdout_branch": (wi.data.get("holdout") or {}).get("branch")}
             self.store.audit(wi.id, "orchestrator", "cancelled.leftovers", left)
             try:
                 self.comment(wi.repo, wi.issue, f"🛑 **İş iptal edildi** ({reason}). Geride kalanlar:\n\n"
-                             f"- Onaylı change main'de duruyor: `openspec/changes/{left['change']}/`. Aynı capability'ye yeni iş açılabilmesi için "
-                             f"bir insan PR'ıyla silin (ya da issue'yu yeniden açmadan önce bırakın).\n"
-                             + (f"- Work item PR'ı: {self.pr_refs(wi)} (açıksa kapatın; merge olmuş PR main'de kalır).\n" if left["work_pr"] or left["prs"] else "")
+                             f"- Onaylı change main'de duruyor: `openspec/changes/{left['change']}/`. Fabrika onu bir PR ile kendisi kaldırır; o zamana kadar aynı konudaki işler bekler.\n"
+                             + (f"- Work item PR'ı: {self.pr_refs(wi)} (açıksa fabrika kapatır; merge olmuş PR main'de kalır).\n" if left["work_pr"] or left["prs"] else "")
                              + (f"- Holdout branch'i: `{left['holdout_branch']}`.\n" if left["holdout_branch"] else ""))
             except GitHubError:
                 pass
         self.backup()
+
+    def clean_up(self, wi: WorkItem) -> None:
+        """İptal edilen işin kalıntısı: açık PR'lar kapatılır, onaylı change bir PR ile main'den kaldırılır. Kod main'e girdiyse change'e dokunulmaz."""
+        change_id = wi.data["change_id"]
+        if wi.step == "cleanup":
+            prs = [(full, n) for full in self.pr_set(wi) if (n := self.pr_field(wi, full, "work_pr"))]
+            got = {full: self.gh.get(f"repos/{full}/pulls/{n}") for full, n in prs}
+            for full, n in prs:
+                if got[full]["state"] == "open":
+                    self.gh.patch(f"repos/{full}/pulls/{n}", {"state": "closed"})
+            repo = self.repo(wi.repo)
+            repo.sync()
+            if change_id not in list_changes(self.change(wi)[0]):
+                return self.store.transition(wi, "cancelled", "", "main'de kalıntı yok")
+            if any(p["merged"] for p in got.values()):
+                self.comment(wi.repo, wi.issue, f"⚠️ Kodun bir bölümü merge olduğu için `openspec/changes/{change_id}/` kendiliğinden kaldırılmadı; bir insan karar vermeli.")
+                self.label(wi.repo, wi.issue, add=["needs:technical"])
+                return self.store.transition(wi, "cancelled", "", "kod kısmen merge olmuş, change insana kaldı")
+            branch = f"wi/{wi.id}/archive"
+            sha = repo.commit_and_push(branch, "origin/main", lambda wt: shutil.rmtree(wt / "openspec" / "changes" / change_id, ignore_errors=True),
+                                       f"withdraw: {change_id}\n\nFactory-Work-Item: {wi.id}\nFactory-Role: archive\n",
+                                       ("factory archive", self.policy.identity["bootstrap_commit_email"]), token=self.role_token("archive", wi.repo)) or repo.sha(f"origin/{branch}")
+            pr = self.open_pr("archive", wi.repo, branch, f"withdraw: {change_id}", f"Intent iptal edildi (#{wi.issue}); onaylı ama yapılmamış change kaldırılır.\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n")
+            wi.data.update(archive_pr=pr, archive_head=sha)
+            self.dispatch_gate(wi, pr)
+            self.clear_wait(wi)
+            return self.store.transition(wi, "cancelled", "cleanup_ci", f"kaldırma PR'ı açıldı (#{pr})")
+        sha, pr_no = wi.data["archive_head"], wi.data["archive_pr"]
+        if not self.gh.get(f"repos/{wi.repo}/pulls/{pr_no}")["merged"]:
+            ok, green = self.gate_ok(wi, sha, pr_no), self.checks_green(wi.repo, sha)
+            late = (ok is None or green is None) and self.waited_too_long(wi, "archive")
+            if (ok is None or green is None) and not late:
+                return self.store.save(wi)
+            if not late and not (ok and green) and ((green and self.retry_gate(wi, pr_no, sha)) or (not green and self.rerun_ci(wi, wi.repo, sha))):
+                return
+            if late or not (ok and green):
+                self.comment(wi.repo, wi.issue, f"⚠️ `openspec/changes/{change_id}/` kaldırılamadı: #{pr_no} kontrolleri geçmedi. Bir insan PR'ıyla silinmeden aynı konudaki işler ilerlemez.")
+                self.label(wi.repo, wi.issue, add=["needs:technical"])
+                return self.store.transition(wi, "cancelled", "", "change kaldırılamadı")
+            if not self.merge(wi, pr_no, f"withdraw: {change_id}", "archive"):
+                return
+        self.store.transition(wi, "cancelled", "", "onaylı change main'den kaldırıldı")
 
     def bump(self, wi: WorkItem, counter: str, feedback: str) -> bool:
         """Tur sayacını artırır. Sınır aşılırsa işi park eder ve False döner (loop detection)."""
@@ -824,6 +865,8 @@ class Orchestrator:
         labels = {lb["name"] for lb in issue["labels"]}
         if wi.state == "deployed_test" and wi.step == "done":
             return
+        if wi.state == "cancelled":
+            return None if self.kill_switch() else self.clean_up(wi)
         if issue["state"] == "closed" and wi.state not in ("merged_test", "deployed_test"):   # merge olmuş iş iptal edilmez: deploy ve arşiv sürer
             return self.cancel(wi, "issue kapatıldı")
         if wi.state == "parked":
@@ -844,6 +887,8 @@ class Orchestrator:
             return
         if self.kill_switch():
             return  # hiçbir session başlamaz, hiçbir PR merge olmaz
+        if self.late_comments(wi):
+            return
         getattr(self, f"s_{wi.state}")(wi, issue)
 
     def resume_step(self, wi: WorkItem, state: str) -> str:
@@ -902,9 +947,39 @@ class Orchestrator:
                 out.append(c)
         return out
 
+    def late_comments(self, wi: WorkItem) -> bool:
+        """Spec yazıldıktan sonra issue'ya gelen insan yorumu sessizce düşmez. `/revise` onaylı spec'i yeniden açar; düz yoruma ne yapılacağı bir kez yazılır.
+        True: iş başka bir state'e geçti."""
+        if "read_upto" not in wi.data or wi.state == "intent" and wi.step in ("", "waiting_answer"):   # agent issue'yu birazdan okuyacak
+            return False
+        new = self.human_comments(wi, wi.data["read_upto"])
+        if not new:
+            return False
+        ask = next((c for c in new if (c["body"] or "").strip().startswith("/revise")), None)
+        if ask and wi.state in ("intent", "spec"):   # s_spec okur; intent'te spec hazır olunca sıra ona gelir
+            return False
+        wi.data["read_upto"] = max(c["id"] for c in new)
+        coding = wi.state in ("tests_red", "build", "verify")
+        merged = coding and any(self.gh.get(f"repos/{full}/pulls/{n}")["merged"] for full in self.pr_set(wi) if (n := self.pr_field(wi, full, "work_pr")))
+        if ask and coding and not merged:
+            said = "\n\n".join(f"{c['user']['login']}: " + ((c["body"] or "").strip().removeprefix("/revise").strip() or "(yukarıdaki yorumlarımı uygula)") for c in new)
+            self.intervention(wi, "/revise", ask["user"], ask.get("created_at", ""))
+            self.reopen_spec(wi, said, {}, human=True)
+            return True
+        if coding and not merged or wi.state in ("intent", "spec"):
+            how = ("Bu iş onaylanan spec'le sürüyor; son yorumunuz işe alınmadı. Bu işte uygulanmasını istiyorsanız yalnızca `/revise` yazın: spec yorumunuza göre düzeltilir ve onayınıza yeniden gelir."
+                   if coding else "Spec bu yorumdan önce yazıldı. Uygulanmasını istiyorsanız yalnızca `/revise` yazın: spec yorumunuza göre düzeltilir.") + " Bilgi notuysa bir şey yapmanız gerekmez."
+        else:
+            how = "Bu işin kodu merge oldu; yorumunuz bu işe alınmadı. Yeni bir istekse ayrı bir issue açın."
+        self.comment(wi.repo, wi.issue, "💬 " + how)
+        self.store.audit(wi.id, "orchestrator", "comment.late", {"state": f"{wi.state}/{wi.step}", "ids": [c["id"] for c in new]})
+        self.store.save(wi)
+        return False
+
     def issue_text(self, wi: WorkItem, issue: dict) -> str:
         """Issue ve insan yorumları. Agent'ın kendi soruları da yazılır: "önerdiğin gibi olsun" cevabı onlarsız anlaşılmaz."""
         human = {c["id"] for c in self.human_comments(wi)}
+        wi.data["read_upto"] = max(human, default=0)
         out = f"# {issue['title']}\n\n{issue['body'] or ''}\n"
         for c in self.gh.paginate(f"repos/{wi.repo}/issues/{wi.issue}/comments"):
             body = c["body"] or ""
@@ -939,7 +1014,7 @@ class Orchestrator:
         if (wi.state, wi.step) != (state, "queued"):
             jobs = {w.data.get("change_id"): w for w in self.store.all() if w.repo == wi.repo}
             names = ", ".join(f"`{cap}` ({f'#{jobs[c].issue}' if c in jobs else c})" for c, cap in ahead.items())
-            dead = [c for c in ahead if c in jobs and jobs[c].state == "cancelled"]
+            dead = [c for c in ahead if c in jobs and jobs[c].state == "cancelled" and not jobs[c].step]
             held = [f"#{jobs[c].issue}" for c in ahead if c in jobs and jobs[c].state == "parked"]
             self.comment(wi.repo, wi.issue, f"⏳ Aynı konuda süren bir iş var: {names}. Bu iş o bitince kendiliğinden sürer."
                          + (f"\n\n⚠️ Şu change'lerin işi iptal edilmiş, ama change main'de duruyor: {', '.join(f'`openspec/changes/{c}/`' for c in dead)}. Bir insan PR'ıyla silinmeden bu iş ilerlemez." if dead else "")
@@ -1169,25 +1244,35 @@ class Orchestrator:
         rounds.update(spec_fix=rounds.get("spec_fix", 0) + 1, intent=0)
         why = str(res.request.get("reason") or reason)
         after = wi.data.pop("after_tests", None)
+        self.store.audit(wi.id, res.role, "spec.amend_requested", {"from": f"{wi.state}/{wi.step}", "spec_pr": wi.data["spec_pr"], "request": res.request})
+        self.reopen_spec(wi, why, after, who=who)
+
+    def reopen_spec(self, wi: WorkItem, why: str, after: dict | None, who: str = "", human: bool = False) -> None:
+        """Merge olmuş spec'i yeni bir spec PR'ıyla düzelttirir; fark yeni onay ister."""
         if wi.state == "build":   # testler düzelince coder yarım kalan işini sürdürür
             after = {"todo": list(wi.data.get("todo") or self.code_repos(wi)), "feedback": wi.data.get("feedback", "")}
-        self.store.audit(wi.id, res.role, "spec.amend_requested", {"from": f"{wi.state}/{wi.step}", "spec_pr": wi.data["spec_pr"], "request": res.request})
+        if human:
+            self.store.audit(wi.id, "orchestrator", "spec.amend_requested", {"from": f"{wi.state}/{wi.step}", "spec_pr": wi.data["spec_pr"], "request": {"type": "revise", "reason": why}})
+            wi.data["rounds"] = {}
         wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "after": after}
         wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback=(
+            f"Bu change onaylanmıştı ve main'dedir. İş yazılırken insan şunu istedi:\n\n{why}\n\n"
+            "Change'i yalnızca bu istek için değiştir: gerekiyorsa senaryo ve görev ekle, değiştir ya da kaldır; var olan ID'leri başka anlamda kullanma. Repo listesi aynı kalır; istek başka bir repo "
+            "gerektiriyorsa ya da bambaşka bir özellikse `blocked` ile söyle. `outbox/pr.md`'nin ilk bölümünde neyin değiştiğini kısaca yaz: insan yalnızca bu farkı onaylayacak.") if human else (
             f"Bu change onaylanmıştı ve main'dedir. İş yazılırken {who} onaylı bir acceptance example'ın bugünkü sistemle çeliştiğini bildirdi:\n\n{why}\n\n"
             "Bildirimi `openspec/specs/` ve kodla doğrula, sonra yalnızca bu çelişkiyi gider: ilgisiz senaryoya, senaryo ID'lerine, göreve ve repo listesine dokunma. İşin istediği davranış değişmesin; "
             "istenen davranıştan vazgeçmek gerekiyorsa `blocked` ile sor. `outbox/pr.md`'nin ilk bölümünde neyin, neden değiştiğini kısaca yaz: insan yalnızca bu farkı onaylayacak."))
         for k in ("reviewed", "regate", "gate_dispatched", "no_change"):
             wi.data.pop(k, None)
         self.clear_wait(wi)
-        self.comment(wi.repo, wi.issue, f"↩️ {who} onaylı spec'te bir çelişki buldu; spec düzeltiliyor ve yalnızca bu fark için yeni onay istenecek.\n\n> " + why[:1500].replace("\n", "\n> "))
-        self.store.transition(wi, "intent", "", "onaylı spec'te çelişki bulundu")
+        self.comment(wi.repo, wi.issue, ("↩️ İsteğiniz alındı; onaylı spec" if human else f"↩️ {who} onaylı spec'te bir çelişki buldu; spec") + " düzeltiliyor ve yalnızca bu fark için yeni onay istenecek.\n\n> " + why[:1500].replace("\n", "\n> "))
+        self.store.transition(wi, "intent", "", "insan onaylı spec'i değiştirdi" if human else "onaylı spec'te çelişki bulundu")
 
     def amended(self, wi: WorkItem) -> None:
         """Düzeltilen spec merge oldu: test writer yalnızca etkilenen testleri günceller, iş kaldığı yerden sürer."""
         a = wi.data.pop("amend")
         self.store.audit(wi.id, "orchestrator", "spec.amended", {"pr": wi.data["spec_pr"], "previous": a["pr"]})
-        fb = f"Onaylı spec düzeltildi (spec PR'ı #{wi.data['spec_pr']}). Sebep:\n\n{a['why']}\n\nTestlerini change'in bugünkü metniyle karşılaştır; yalnızca artık uymayanları düzelt. Hepsi uyuyorsa dosya değiştirme, `done` gönder."
+        fb = f"Onaylı spec düzeltildi (spec PR'ı #{wi.data['spec_pr']}). Sebep:\n\n{a['why']}\n\nTestlerini change'in bugünkü metniyle karşılaştır; yalnızca artık uymayanları düzelt, yeni senaryo ve görevlerin testini ekle, kaldırılanlarınkini sil. Hepsi uyuyorsa dosya değiştirme, `done` gönder."
         if wi.data.get("work_pr"):   # hub'ın branch'i de düzeltilen change'i taşımalı: agent'lar ve CI onu okur
             repo, own = self.repo(wi.repo), self.policy.role("test-writer")["path_class"]
             repo.sync()
@@ -1802,8 +1887,12 @@ class Orchestrator:
             if todo:
                 return self.store.save(wi)
             wi.data["feedback"] = ""
-            wi.data.pop("spec_amended", None)
+            amended = wi.data.pop("spec_amended", None)
             self.clear_wait(wi)
+            if amended and wi.data.get("after_tests") and self.resume_step(wi, "build") == "ci":
+                wi.data.pop("after_tests")   # kod zaten yazılı: coder'ın elindeki hata raporu eski testlere aittir, önce koşu yinelenir
+                wi.data.update(todo=[], no_change=0)
+                return self.store.transition(wi, "build", "ci", "testler düzeltilen spec'e uydu, koşu yineleniyor")
             if then := wi.data.pop("after_tests", None):
                 wi.data.update(then)
                 return self.store.transition(wi, "build", "", "testler düzeltildi, kod coder'da")
