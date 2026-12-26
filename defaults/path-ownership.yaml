@@ -17,6 +17,8 @@ classes:
     - src/**
     - services/*/src/**
     - apps/*/src/**
+    - public/**                     # web uygulamasının statik dosyaları (stil, ikon): ürün kodudur
+    - apps/*/public/**
     - migrations/**
     - services/*/migrations/**
     - apps/*/migrations/**
