@@ -98,3 +98,14 @@ def test_report_shows_interventions_without_a_recorded_actor(tmp_path):
     o, wi = parked(tmp_path, IssueGH())
     o.store.transition(wi, "verify", "", "resume")               # bu kayıttan önceki audit log
     assert "kayıtta yok 1" in report.markdown(report.collect(o.store))
+
+
+def test_lint_failure_is_recorded_with_its_rules(tmp_path):
+    body = ("<!-- factory:gate-policy -->\n### ❌ gate-policy: 2 madde başarısız\n| ❌ | `point1-approval` | onay yok |  |\n"
+            "### ❌ intent-lint: 1 madde başarısız\n| ❌ | `openspec-validate` | Requirement text is very long |  |\n| ✅ | `repos` |  |  |\n")
+    o = orch(tmp_path, IssueGH())
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    o.lint_failed(wi, body)
+    d = [r["detail"] for r in o.store.audit_rows(wi.id, 10) if r["event"] == "intent_lint.failed"]
+    assert d[0]["rules"] == [{"rule": "openspec-validate", "message": "Requirement text is very long"}]
+    assert "`openspec-validate` 1" in report.markdown(report.collect(o.store))
