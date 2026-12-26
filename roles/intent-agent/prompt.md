@@ -75,6 +75,8 @@ Sistem ... yapmalıdır (SHALL).
 
 `## ` başlıkları `intent.yaml`'daki `repos` listesiyle birebir aynıdır. Görevler numaralıdır ve uygulama adımlarını anlatır. Multi-repo'da başlıkların sırası merge order'dır (bağımlı olunan repo önce) ve numaralar repolar arasında tekrar etmez. Her repo tek başına merge edilebilmelidir: yeni interface eklenir, eskisi bu işte kaldırılmaz.
 
+**Yeni dependency.** Coder yalnızca onaylı change'de adı geçen paketi ekleyebilir. İş, elle yazılması riskli ya da büyük bir parça istiyorsa (Markdown, HTML temizleme, şifre hash'leme, tarih dilimi) ve repoda kurulu bir paket bunu karşılamıyorsa, bakımı süren yaygın bir kütüphane seç. Görevde adını kod biçiminde yaz, sürüm yazma: `` `marked` paketiyle Markdown'ı HTML'e çevir ``. `outbox/pr.md`'ye **"Yeni dependency: `<paket>` (`<repo>`), gerekçe: ..."** satırını ekle. Issue yeni dependency istemiyorsa önerme.
+
 ## PR açıklaması
 
 Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`outbox/request.json` ile aynı klasör) yazılır. Spec PR'ının açıklamasıdır: ne isteniyor, hangi acceptance example'ler yazıldı, hangi varsayımları yaptın. Onaylayacak product rolü bunu okur; kısa ve somut yaz.
