@@ -48,6 +48,7 @@ from .records import Records
 from .store import Store, WorkItem
 
 MARK = "<!-- factory:orchestrator -->"
+ASKED = "❓ **Intent agent'ın soruları var.**"
 SEVERITY = ["low", "medium", "high", "critical"]
 
 
@@ -73,6 +74,7 @@ class Orchestrator:
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
         self._runner_down = False
+        self._runner_retry = 0.0
         # İşler yan yana ilerler: veritabanı, git ve GitHub yalnızca sırayı tutan thread'indir; agent koşarken sıra bırakılır.
         self.turn = threading.Lock()
         self._mine = threading.local()
@@ -585,6 +587,8 @@ class Orchestrator:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
         lim = self.policy.limits["session"]
+        if time.time() < self._runner_retry:   # az önce container hazırlanamadı; kısa bir ara verilir
+            return None
         if lim["runner"] == "docker" and not container.available():
             if not self._runner_down:   # Docker kapalı: iş hata saymadan bekler, bir kez yazılır
                 self._runner_down = True
@@ -603,6 +607,10 @@ class Orchestrator:
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
                                                            "seconds": res.seconds, "error": res.error, "total_cost_usd": round(wi.cost_usd, 4)})
+        if res.infra:   # agent hiç çalışamadı ya da çıktısı alınamadı: iş hata saymadan bekler ve yeniden dener
+            self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
+            self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
+            return None
         if not res.ok and optional:
             return None
         if not res.ok:
@@ -817,6 +825,18 @@ class Orchestrator:
                 out.append(c)
         return out
 
+    def issue_text(self, wi: WorkItem, issue: dict) -> str:
+        """Issue ve insan yorumları. Agent'ın kendi soruları da yazılır: "önerdiğin gibi olsun" cevabı onlarsız anlaşılmaz."""
+        human = {c["id"] for c in self.human_comments(wi)}
+        out = f"# {issue['title']}\n\n{issue['body'] or ''}\n"
+        for c in self.gh.paginate(f"repos/{wi.repo}/issues/{wi.issue}/comments"):
+            body = c["body"] or ""
+            if c["id"] in human:
+                out += f"\n---\n**{c['user']['login']} yorumu:**\n\n{body}\n"
+            elif body.startswith(MARK) and ASKED in body:
+                out += f"\n---\n**Senin (intent agent) önceki soruların:**\n\n{body.split(ASKED, 1)[1].partition(chr(10) + chr(10))[2]}\n"
+        return out
+
     def ahead(self, wi: WorkItem) -> dict[str, str]:
         """Bu işin spec'iyle aynı capability'ye dokunan, main'deki arşivlenmemiş change'ler: {change: capability}."""
         repo = self.repo(wi.repo)
@@ -886,8 +906,7 @@ class Orchestrator:
                 self.store.transition(wi, "intent", "", "intent-lint başarısız")
             return
         # step '': intent agent session'ı
-        comments = self.human_comments(wi)
-        issue_md = f"# {issue['title']}\n\n{issue['body'] or ''}\n" + "".join(f"\n---\n**{c['user']['login']} yorumu:**\n\n{c['body']}\n" for c in comments)
+        issue_md = self.issue_text(wi, issue)
         repo = self.repo(wi.repo)
         repo.sync()
         fy = self.factory_yaml(repo)
@@ -914,7 +933,7 @@ class Orchestrator:
         if res.request["type"] == "blocked":
             qs = res.request.get("questions") or [res.request.get("reason", "(soru yazılmadı)")]
             last = max([c["id"] for c in self.gh.paginate(f"repos/{wi.repo}/issues/{wi.issue}/comments")] or [0])
-            self.comment(wi.repo, wi.issue, "❓ **Intent agent'ın soruları var.** Cevapları bu issue'ya yorum olarak yazın:\n\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
+            self.comment(wi.repo, wi.issue, ASKED + " Cevapları bu issue'ya yorum olarak yazın:\n\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
             wi.data["asked_after"] = last + 1
             self.label(wi.repo, wi.issue, add=["needs:product"])
             return self.store.transition(wi, "intent", "waiting_answer", "açık soru")

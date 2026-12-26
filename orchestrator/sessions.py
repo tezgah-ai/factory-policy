@@ -73,6 +73,7 @@ class SessionResult:
     error: str = ""
     workspace: Path | None = None
     seconds: float = 0.0
+    infra: bool = False   # container hazırlanamadı ya da çıktısı alınamadı; agent'ın hatası değil
 
 
 def snapshot(root: Path) -> dict[str, str]:
@@ -159,7 +160,7 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
         try:
             p, seconds = container.run(ws, prompt, cmd, policy, tests=tests)
         except container.RunnerError as e:
-            return {"is_error": True, "result": f"container: {e}", "seconds": time.time() - t0}
+            return {"is_error": True, "infra": isinstance(e, container.InfraError), "result": f"container: {e}", "seconds": time.time() - t0}
         if p is None:
             return {"is_error": True, "result": "session timeout", "seconds": seconds}
         t0 = time.time() - seconds   # imaj ve dependency hazırlığı session süresine girmez
@@ -207,6 +208,7 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
     res = SessionResult(role_name, ok=not out.get("is_error", False), workspace=ws, cost_usd=float(out.get("total_cost_usd") or 0),
                         turns=int(out.get("num_turns") or 0), seconds=round(out.get("seconds", 0), 1))
     if not res.ok:
+        res.infra = bool(out.get("infra"))
         res.error = str(out.get("result") or out.get("subtype") or "session başarısız")[:500]
         return res
     if any(leaked(f.read_text(encoding="utf-8", errors="replace")) for f in (ws / "outbox").rglob("*") if f.is_file()):

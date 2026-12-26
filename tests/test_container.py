@@ -1,7 +1,9 @@
 """Container runner'ı: komut satırı, kimlik bilgisinin sızmaması, factory-test izni ve Docker kapalıyken bekleme."""
 from __future__ import annotations
 
+import io
 import subprocess
+import tarfile
 
 import pytest
 import yaml
@@ -28,11 +30,18 @@ def calls(monkeypatch, token):
     monkeypatch.setattr(container, "ensure_egress", lambda tag, hosts: seen.append(("egress", hosts)))
     monkeypatch.setattr(container, "prepare_deps", lambda tag, repo: "vol")
 
+    now = {}
+
     def fake(cmd, **kw):
-        ws = next(a for a in cmd if a.endswith(":/ws")).removesuffix(":/ws")
-        seen.append((cmd, kw))
-        (container.Path(ws) / "outbox" / "request.json").write_text('{"type": "done"}', encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, '{"is_error": false, "total_cost_usd": 0.1, "num_turns": 2}', "")
+        if cmd[1] == "create":
+            now["cmd"], now["env"] = cmd, kw["env"]
+        elif cmd[1] == "start":
+            seen.append((now["cmd"], {"env": now["env"], "input": kw["input"]}))
+            (now["ws"] / "outbox" / "request.json").write_text('{"type": "done"}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, '{"is_error": false, "total_cost_usd": 0.1, "num_turns": 2}', "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(container, "copy_in", lambda name, src, dest: now.update(ws=src))
+    monkeypatch.setattr(container, "copy_out", lambda name, src, dest: None)
     monkeypatch.setattr(container.subprocess, "run", fake)
     monkeypatch.setattr(container.shutil, "which", lambda n: n)
     return seen
@@ -49,8 +58,7 @@ def test_agent_runs_in_isolated_container_without_token_on_command_line(tmp_path
     assert cmd[cmd.index("--network") + 1] == container.NET and "no-new-privileges" in cmd and SECRET not in " ".join(cmd)
     assert "CLAUDE_CODE_OAUTH_TOKEN" in cmd and kw["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == SECRET
     assert "Bash" in cmd[cmd.index("--disallowedTools"):] and not any("factory-test" in a for a in cmd)
-    mounts = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-v"]
-    assert len(mounts) == 2 and all(str(tmp_path) in m for m in mounts)   # yalnızca workspace ve session kaydı
+    assert "-v" not in cmd and str(tmp_path) not in " ".join(cmd)   # operator makinesinden hiçbir klasör bağlanmaz
 
 
 def test_write_permission_does_not_depend_on_the_current_folder(tmp_path, calls):
@@ -109,3 +117,34 @@ def test_test_command_comes_from_project_manifest(world):  # noqa: F811
     real = yaml.safe_load((P.root / "projects.yaml").read_text(encoding="utf-8"))["projects"]["conduit"]["agent_tests"]
     o.policy.projects["projects"][wi.project]["agent_tests"] = real
     assert o.agent_tests(wi, fy, WEB) == {"command": "npm test", "after": ["npm run typecheck"]}
+
+
+def test_docker_trouble_is_not_the_agents_failure(world, monkeypatch, token):  # noqa: F811
+    """Paylaşım koptuğunda iş üç denemede park edilmişti (2026-12-26, conduit-hub#79)."""
+    o, gh, wi, seen = world
+    monkeypatch.setattr(container, "available", lambda: True)
+    monkeypatch.setattr(sessions, "run_agent", lambda *a, **k: {"is_error": True, "infra": True, "result": "container: docker create: input/output error"})
+    for _ in range(5):
+        o._runner_retry = 0
+        assert o.session(wi, "coder", "görev", {}) is None
+    assert wi.state != "parked" and not wi.data.get("session_failures") and o._runner_down
+    rows = len(o.store.audit_rows(wi.id, 1000))
+    assert o.session(wi, "coder", "görev", {}) is None and len(o.store.audit_rows(wi.id, 1000)) == rows   # ara verilirken yeni session açılmaz
+
+
+def test_files_from_the_container_stay_in_the_workspace(tmp_path):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        def add(name, data=b"x", **kw):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            for k, v in kw.items():
+                setattr(info, k, v)
+            tar.addfile(info, io.BytesIO(data))
+        add("repo/src/a.py", "ş".encode())
+        add("repo/../../kacak.txt")
+        add("/mutlak.txt")
+        add("repo/c:/x.txt")
+        add("repo/link", b"", type=tarfile.SYMTYPE, linkname="/etc/passwd")
+    container.unpack(buf.getvalue(), tmp_path / "ws")
+    assert [p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()] == ["ws/repo/src/a.py"]
