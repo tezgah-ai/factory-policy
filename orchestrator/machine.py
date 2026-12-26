@@ -1123,6 +1123,7 @@ class Orchestrator:
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()
+        self.free_numbers(wi, repo, res)
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
@@ -1137,6 +1138,40 @@ class Orchestrator:
         self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
         self.clear_wait(wi)
         self.store.transition(wi, "intent", "lint", f"spec push edildi ({sha[:7]})")
+
+    def free_numbers(self, wi: WorkItem, repo: Repo, res: sessions.SessionResult) -> None:
+        """Aynı anda yazılan iki spec aynı senaryo numarasını seçebilir; ilki merge olunca ötekinin onayı yalnızca numara yüzünden düşerdi.
+        Çakışan capability'de bu change'in yeni senaryoları, süren işlerin ve main'in son numarasından sonrasına kaydırılır."""
+        def at(ref: str, path: str) -> set[str]:
+            return set(re.findall(r"AC-[a-z0-9-]+-\d{3}(?!\d)", repo.git("grep", "-hE", "AC-[a-z0-9-]+-[0-9]{3}", ref, "--", path, check=False)))
+        root = res.workspace / "repo" / "openspec" / "changes" / wi.data["change_id"]
+        files = [p for p in root.rglob("*") if p.is_file()]
+        main, held = at("origin/main", "openspec/"), set()
+        for w in self.siblings(wi):
+            if w.data.get("change_id") and repo.has_branch(f"wi/{w.id}/spec"):
+                held |= at(f"origin/wi/{w.id}/spec", f"openspec/changes/{w.data['change_id']}/specs/")
+        held -= main
+        mine = {i for p in files if p.parent.parent.name == "specs" for i in re.findall(r"#### Scenario: (AC-[a-z0-9-]+-\d{3})(?!\d)", p.read_text(encoding="utf-8"))} - main
+        new: dict[str, str] = {}
+        for cap in {i[:-4] for i in mine & held}:
+            start = max(int(i[-3:]) for i in main | held if i[:-4] == cap)
+            new |= {i: f"{cap}-{start + n:03d}" for n, i in enumerate(sorted(i for i in mine if i[:-4] == cap), 1)}
+        if not new:
+            return
+
+        def rename(text: str) -> str:   # "`AC-x-020`–`028`" ve "`AC-x-001`, `002`" kısaltmaları da izlenir
+            def one(m: re.Match) -> str:
+                cap = m[1][:-4]
+                return new.get(m[1], m[1]) + re.sub(r"\d{3}", lambda n: new.get(f"{cap}-{n[0]}", f"-{n[0]}")[-3:], m[2])
+            return re.sub(r"(AC-[a-z0-9-]+-\d{3})(?!\d)((?:[`,–—\- ]{1,6}\d{3}(?![\d.]))*)", one, text)
+        for p in files:
+            old = p.read_bytes().decode("utf-8")
+            if (now := rename(old)) != old:
+                p.write_bytes(now.encode("utf-8"))
+                if (rel := p.relative_to(res.workspace / "repo").as_posix()) not in res.changed:
+                    res.changed.append(rel)
+        res.pr_body = rename(res.pr_body) if res.pr_body else res.pr_body
+        self.store.audit(wi.id, "orchestrator", "scenarios.renumbered", {"ids": new})
 
     def lint_failed(self, wi: WorkItem, report: str) -> None:
         """Spec'in hangi kurallardan döndüğü audit log'a yazılır; PR yorumu sonraki koşuda üzerine yazıldığı için orada kalmaz."""
