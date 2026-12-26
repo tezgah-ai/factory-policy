@@ -7,7 +7,9 @@ import time
 from orchestrator import sessions
 from orchestrator.__main__ import cmd_drain, cmd_run
 
-from .helpers import write
+from orchestrator.machine import ASKED, MARK
+
+from .helpers import OPERATOR, write
 from .test_multi_repo import API, HUB, advance_main, git, world  # noqa: F401
 from .test_orchestrator import FakeGH, orch
 from .test_resume import SHA, start
@@ -146,3 +148,15 @@ def test_drain_waits_for_running_sessions_and_starts_nothing_new(tmp_path, monke
     monkeypatch.setitem(o.policy.limits["orchestrator"], "poll_seconds", 0)
     assert cmd_run(o, type("A", (), {"once": False, "until_idle": False})) == 0
     assert log == ["başladı", "bitti"] and not (o.home / "drain").exists()
+
+
+def test_agent_sees_its_own_questions_above_the_answer(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    wi = o.store.create("p", "tezgah-ai/x", 1, "sha")
+    bot = {"login": "bot[bot]", "id": 5, "type": "Bot"}
+    said = [{"id": 1, "user": bot, "body": f"{MARK}\n🏭 Work item açıldı"},
+            {"id": 2, "user": bot, "body": f"{MARK}\n{ASKED} Cevapları yazın:\n\n1. Kaç tane? Önerim: 10"},
+            {"id": 3, "user": OPERATOR, "body": "Önerdiğin gibi."}]
+    monkeypatch.setattr(o.gh, "paginate", lambda *a, **k: iter(said))
+    text = o.issue_text(wi, {"title": "Başlık", "body": "Metin"})
+    assert text.index("Önerim: 10") < text.index("Önerdiğin gibi.") and "Work item açıldı" not in text and MARK not in text
