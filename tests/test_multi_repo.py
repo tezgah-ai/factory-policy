@@ -486,6 +486,54 @@ def test_resume_after_build_loop_retests_before_coding(world):
     assert wi.data["only_acceptance"] is True and o.resume_step(wi, "build") == "ci"
 
 
+def ask_once(monkeypatch, role: str, repo: str):
+    """Rol o repoda ilk kez koşarken onaylı spec'in çeliştiğini bildirir; sonraki session'lar olağan sürer."""
+    real, asked, prompts = sessions.run_agent, [], []
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith(f"# Rol: {role}") and not (ws / "context" / repo).exists():
+            prompts.append(prompt)
+            if not asked:
+                asked.append(1)
+                (ws / "outbox" / "request.json").write_text(json.dumps({"type": "example_change", "scenario": "AC-version-001", "reason": "main'de sayfa boyutu 10 oldu"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    return prompts
+
+
+@pytest.mark.parametrize("role,repo,back", [("coder", "conduit-web", ("verify", "test_fix")), ("test writer", "conduit-hub", ("tests_red", ""))])
+def test_contradiction_in_approved_spec_reopens_it_and_work_goes_on(world, tmp_path, monkeypatch, role, repo, back):
+    """conduit-hub#76: onaylı spec 20'lik sayfa varsayıyordu, main'e giren iş 10 yaptı."""
+    o, gh, wi, seen = world
+    prompts = ask_once(monkeypatch, role, repo)
+    wi = drive(o, wi, {"intent"})
+    assert wi.data["spec_pr"] is None and "sayfa boyutu 10" in wi.data["feedback"] and wi.data["amend"]["pr"] == 99
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    wi.data["spec_pr"] = 98   # intent agent'ın düzeltmesi onaylandı ve merge oldu
+    before = len(seen)
+    o.amended(wi)
+    assert (wi.state, wi.step) == back
+    if back[0] == "verify":
+        assert "10 karakterle" in git("show", f"{wi.data['work_head']}:openspec/changes/{CH}/specs/version/spec.md", cwd=gh.remotes / f"{HUB}.git")
+    wi = drive(o, wi, {"merged_test"})
+    assert {"spec_amended", "amend", "after_tests"}.isdisjoint(wi.data) and [n for n, *_ in seen[before:]].count("test writer") == 3
+    assert len(events_of(o, wi, "spec.amended")) == 1
+
+
+def events_of(o, wi, name):
+    return [r for r in o.store.audit_rows(wi.id) if r["event"] == name]
+
+
+def test_endless_spec_fixes_park(world, monkeypatch):
+    o, gh, wi, seen = world
+    wi.data["rounds"] = {"spec_fix": o.policy.limits["rounds"]["spec_fix"]}
+    o.store.save(wi)
+    ask_once(monkeypatch, "coder", "conduit-api")
+    wi = drive(o, wi, {"parked"})
+    assert "sayfa boyutu 10" in wi.parked_reason and "rounds.spec_fix" in wi.parked_reason
+
+
 def test_half_merged_set_is_not_pulled_in(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"verify"})
