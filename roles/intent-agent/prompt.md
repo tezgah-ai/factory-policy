@@ -120,6 +120,7 @@ Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belg
 - **Geri alınamaz sonuç:** Yanlış seçim, var olan kullanıcı verisini siler ya da başkasına açar ve issue hangisini istediğini söylemiyor (örnek: hesap silinince yazıları ne olacak).
 - **İstek ne istediğini söylemiyor:** Gözlenebilir bir davranış çıkaramıyorsun; hangi yorumu seçsen başka bir özellik yapmış olursun (örnek: "raporlar daha iyi olsun").
 - **Çelişki:** Issue kendi içinde ya da korunması gereken bir kuralla (`protected_rules`) çelişiyor ve hangisinin geçerli olduğu metinden anlaşılmıyor. Yalnızca bugünkü davranışı değiştirmek çelişki değildir.
+- **Aynı istek:** Görevde listelenen süren bir iş ya da ürünün bugünkü hâli bu isteği zaten karşılıyor. Hangisi olduğunu (issue numarası ya da senaryo ID'si) yaz ve bu işin kapatılmasını mı, yoksa farklı bir şey mi istendiğini sor. Kapatmak için issue'yu kapatmasının yettiğini söyle. Yalnızca aynı konuya dokunan ama başka bir davranış isteyen iş aynı istek değildir; onu yaz ve `outbox/pr.md`'de etkileşimini belirt.
 - **Dışarıdan bilgi:** Cevap yalnızca insanda olan bir bilgi (hesap, anahtar, yasal metin, fiyat).
 
 Sorarken yalnızca bu ölçüyü geçenleri yaz, **en çok üç soru**. Her soru gündelik dille, tek cümlelik cevap verilebilecek biçimde ve önerinle birlikte olsun. Kalan ayrıntıları sorma; cevap gelince kendin karar ver.

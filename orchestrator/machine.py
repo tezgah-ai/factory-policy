@@ -892,6 +892,15 @@ class Orchestrator:
         mine = {m[2] for f in repo.files(f"origin/wi/{wi.id}/spec") if (m := touched.match(f)) and m[1] == wi.data["change_id"]}
         return {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
 
+    def siblings(self, wi: WorkItem) -> list[WorkItem]:
+        """Aynı hub'da süren öteki işler; park edilenler de sayılır."""
+        return [w for w in self.store.all() if w.repo == wi.repo and w.id != wi.id and w.state != "cancelled" and w.step != "done"]
+
+    def taken_ids(self, wi: WorkItem, repo: Repo) -> set[str]:
+        """Başka işlerin kullandığı change adları: süren işler, main'deki change'ler ve arşiv."""
+        ids = {w.data["change_id"] for w in self.siblings(wi) if w.data.get("change_id")}
+        return ids | {re.sub(r"^\d{4}-\d\d-\d\d-", "", m[1]) for f in repo.files("origin/main") if (m := re.match(r"openspec/changes/(?:archive/)?([^/]+)/", f))}
+
     def queued(self, wi: WorkItem, state: str) -> bool:
         """Aynı capability'de tek change sürer: önce başlayan iş arşivlenene kadar bu iş agent harcamadan bekler. True: bekliyor."""
         ahead = self.ahead(wi)
@@ -959,6 +968,7 @@ class Orchestrator:
                 self.store.transition(wi, "intent", "", "intent-lint başarısız")
             return
         # step '': intent agent session'ı
+        wi.data["title"] = issue["title"]
         issue_md = self.issue_text(wi, issue)
         repo = self.repo(wi.repo)
         repo.sync()
@@ -969,6 +979,7 @@ class Orchestrator:
         wi.data["multi"] = is_multi_repo(fy)
         existing = wi.data.get("change_id")
         stale = bool(existing) and self.stale_spec(wi, repo)
+        others = [f"- #{w.issue} `{w.data.get('change_id') or 'spec yazılıyor'}`: {w.data.get('title', '')}" for w in self.siblings(wi)]
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
                 + (f"Proje birden çok repodan oluşuyor: {', '.join('`' + r + '`' for r in fy['repos'])}; hub `{fy['spec_home']}`. Hub `repo/`'dadır, ötekiler "
@@ -978,6 +989,7 @@ class Orchestrator:
                 + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma. "
                    "`outbox/pr.md`'yi spec'in son hâline göre baştan yaz: PR açıklaması onunla değişir.\n" if existing else "")
                 + ("Bu change yazıldıktan sonra `repo/openspec/specs/` değişti. `MODIFIED` ve `REMOVED` bloklarını bugünkü spec metnine göre yeniden kur.\n" if stale else "")
+                + ("\nProjede süren öteki işler (spec'leri main'de olmayabilir; change adlarını kullanma):\n" + "\n".join(others) + "\n" if others else "")
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
         res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md")},
@@ -999,6 +1011,10 @@ class Orchestrator:
         ids = {m.group(1) for p in res.changed if (m := re.match(r"^openspec/changes/([^/]+)/", p))} or {existing}
         if len(ids) != 1 or (existing and ids != {existing}):
             if self.bump(wi, "intent", f"Tek bir change klasörüne yazmalısın; dokunulan klasörler: {sorted(ids)}"):
+                self.store.save(wi)
+            return
+        if not existing and ids & self.taken_ids(wi, repo):
+            if self.bump(wi, "intent", f"`{next(iter(ids))}` adını başka bir iş kullanıyor ya da kullanmış; change klasörüne başka bir ad ver."):
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()

@@ -151,6 +151,30 @@ def test_drain_waits_for_running_sessions_and_starts_nothing_new(tmp_path, monke
     assert log == ["başladı", "bitti"] and not (o.home / "drain").exists()
 
 
+def test_second_request_sees_running_jobs_and_cannot_reuse_a_name(world, monkeypatch):   # noqa: F811
+    """fixture#197 ve #211: aynı istek, aynı change adı; ikisi birbirini görmüyordu."""
+    o, gh, first, _ = world
+    first.data["title"] = "Sürümü göster"
+    o.store.save(first)
+    mine, prompts = o.store.create("conduit", HUB, 2, "sha"), []
+
+    def agent(ws, prompt, role, pol, home):
+        prompts.append(prompt)
+        name = first.data["change_id"] if len(prompts) == 1 else "show-version"
+        d = ws / "repo/openspec/changes" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "proposal.md").write_text("x\n", encoding="utf-8")
+        (ws / "outbox/request.json").write_text('{"type": "done"}', encoding="utf-8")
+        return {"total_cost_usd": 0.1, "num_turns": 1}
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    issue = {"title": "Sürüm nerede", "body": "", "labels": [], "state": "open"}
+    o.s_intent(mine, issue)
+    assert "change_id" not in mine.data and "başka bir ad" in mine.data["feedback"]
+    assert f"#1 `{first.data['change_id']}`: Sürümü göster" in prompts[0]
+    o.s_intent(mine, issue)
+    assert mine.data["change_id"] == "show-version" and mine.data["spec_pr"]
+
+
 def test_agent_sees_its_own_questions_above_the_answer(tmp_path, monkeypatch):
     o = orch(tmp_path, FakeGH())
     wi = o.store.create("p", "tezgah-ai/x", 1, "sha")
