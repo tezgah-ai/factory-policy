@@ -1313,7 +1313,7 @@ class Orchestrator:
             heads = "; ".join((f"{r.split('/')[1]}: " if self.multi(wi) else "") + f"`{x['value']}`. {x.get('reason', '')}" for r, x in bad.items())
             fb = (f"tests-red sonucu: {heads}\n\n{rows}\n\n"
                   "Beklenen: işin her testi çalışmalı ve yalnızca ürün davranışı henüz yazılmadığı için başarısız olmalı (assertion ya da eksik proje sembolü). "
-                  "Skip, sözdizimi hatası, eksik fixture, yanlış import ya da zaten geçen test kabul edilmez.\n\n" + self.digest(wi, res, fy))
+                  "Skip, sözdizimi hatası, eksik fixture ve yanlış import kabul edilmez. Korunan davranışı doğrulayan test zaten geçebilir (green), ama işin en az bir testi kırmızı olmalıdır.\n\n" + self.digest(wi, res, fy))
             wi.data["todo"] = list(bad)
             if self.bump(wi, "tests_fix", fb):
                 self.store.transition(wi, "tests_red", "", value)
