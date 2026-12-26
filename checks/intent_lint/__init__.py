@@ -6,16 +6,20 @@ change ID ve head branch adı. Girdi okunamazsa sonuç başarısızdır (G6).
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
 import yaml
 
+from .. import archive_replay
+from ..common.delta import OPS, Effect, main_requirements, scenario_key, spec_effect
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
-from ..common.spec import (BRANCH, SCENARIO_ID, Change, all_ids_elsewhere, list_changes, main_spec_scenarios,
+from ..common.spec import (BRANCH, SCENARIO_ID, SCENARIO_ID_ANY, Change, all_ids_elsewhere, list_changes, main_spec_scenarios,
                            openspec_validate, parse_spec_md)
 
 EVIDENCE = re.compile(r"(openspec/specs/\S+|[\w.-]+:[^\s:]+:\d+|AC-[a-z0-9-]+-\d{3}|\[tahmin\])")
@@ -115,24 +119,30 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
     caps = ch.capabilities()
     add("delta-present", bool(caps), "change en az bir capability için spec delta'sı taşımalı", file=f"{rel}/specs")
     ids_here: list[str] = []
+    effect = spec_effect(base_dir, ch)
     elsewhere = all_ids_elsewhere(base_dir, change_id)
     for cap in caps:
         f = f"{rel}/specs/{cap}/spec.md"
         d = parse_spec_md((pr_dir / f).read_text(encoding="utf-8"))
-        extra = [s for s in d["sections"] if s not in ("ADDED Requirements", "Purpose")]
-        add("added-only", not extra, f"Faz 1'de yalnızca ADDED (ve yeni capability'de Purpose) bölümü olur; bulunan: {extra}", file=f)
+        allowed_heads = [f"{op} Requirements" for op in OPS]
+        extra = [s for s in d["sections"] if s not in (*allowed_heads, "Purpose")]
+        add("delta-sections", not extra, f"yalnızca {', '.join(allowed_heads)} (ve yeni capability'de Purpose) bölümü olur; bulunan: {extra}", file=f)
+        errs = [msg for c, msg in effect.errors if c == cap]
+        add("delta-applies", not errs, "; ".join(errs[:4]), file=f)
         is_new = not (base_dir / "openspec" / "specs" / cap / "spec.md").is_file()
         if is_new:
             add("purpose", len(d["purpose"]) >= 50, "yeni capability en az 50 karakterlik `## Purpose` bölümü ister", file=f)
-        else:
-            existing = (base_dir / "openspec" / "specs" / cap / "spec.md").read_text(encoding="utf-8")
-            dup = [n for n, _ in d["requirements"].get("ADDED Requirements", []) if re.search(rf"^### Requirement:\s*{re.escape(n)}\s*$", existing, re.M)]
-            add("added-only", not dup, f"eklenen gereksinim adı openspec/specs/{cap}'te zaten var: {dup}", file=f)
-        reqs = d["requirements"].get("ADDED Requirements", [])
-        add("requirement-scenarios", bool(reqs) and all(c >= 1 for _, c in reqs),
+        elif effect.touched.get(cap):
+            # MODIFIED ve REMOVED bugünkü metne göre yazılır; main'deki spec o arada değiştiyse delta eski metni geri getirebilir
+            mine = pr_dir / "openspec" / "specs" / cap / "spec.md"
+            fresh = mine.is_file() and _lines(mine) == _lines(base_dir / "openspec" / "specs" / cap / "spec.md")
+            add("base-fresh", fresh, f"openspec/specs/{cap}/spec.md bu change yazıldıktan sonra main'de değişmiş; delta güncel spec'e göre yeniden yazılmalı", file=f)
+        reqs = d["requirements"].get("ADDED Requirements", []) + d["requirements"].get("MODIFIED Requirements", [])
+        other_ops = any(s in d["sections"] for s in ("REMOVED Requirements", "RENAMED Requirements"))
+        add("requirement-scenarios", (bool(reqs) or other_ops) and all(c >= 1 for _, c in reqs),
             "her gereksinim en az bir senaryo içerir: " + ", ".join(n for n, c in reqs if c < 1), file=f)
         add("scenario-id", not d["bad_headings"], f"ID biçimine uymayan senaryo başlığı: {d['bad_headings']}", file=f)
-        for s in d["sections"].get("ADDED Requirements", []):
+        for s in d["sections"].get("ADDED Requirements", []) + d["sections"].get("MODIFIED Requirements", []):
             mm = SCENARIO_ID.match(s.id)
             if mm and mm.group(1) != cap:
                 add("scenario-id", False, f"ID'nin capability parçası klasör adıyla (`{cap}`) aynı olmalı", file=f, ref=s.id)
@@ -142,14 +152,16 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
         # capability başına tek change
         others = [c for c in list_changes(base_dir) if c != change_id and (base_dir / "openspec" / "changes" / c / "specs" / cap).is_dir()]
         add("one-change-per-capability", not others, f"`{cap}` capability'sine dokunan arşivlenmemiş başka change var: {others}", file=f)
-    _behavior_suspects(res, policy, base_dir, ch, caps)
+    _behavior_suspects(res, policy, base_dir, ch, caps, effect)
     dups = sorted({i for i in ids_here if ids_here.count(i) > 1})
     add("id-unique", not dups, f"change içinde yinelenen ID: {dups}")
-    used = sorted(i for i in set(ids_here) if i in elsewhere)
+    add("id-unique", not effect.duplicates, f"change uygulanınca birden çok gereksinimde geçen ID: {effect.duplicates}")
+    kept = set(effect.modified) | set(effect.carried)   # mevcut senaryo: MODIFIED bloğunda kalan ya da başka bir gereksinime taşınan
+    used = sorted(i for i in set(ids_here) - kept if i in elsewhere)
     add("id-unique", not used, "daha önce kullanılmış ID: " + ", ".join(f"{i} ({elsewhere[i]})" for i in used))
     bad = [i for i in intent["nondeterministic"] if i not in ids_here]
     add("nondeterministic", not bad, f"nondeterministic listesinde change'de olmayan ID: {bad}", file=f"{rel}/intent.yaml")
-    add("added-only", not intent["behavior_changes"], "Faz 1'de behavior_changes boştur", file=f"{rel}/intent.yaml")
+    _behavior_changes(add, intent, effect, base_dir, ch, policy, rel, skip_openspec)
 
     # --- tasks.md ------------------------------------------------------------------------
     repos_in_tasks = ch.task_repos()
@@ -168,7 +180,7 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
     add("tasks-repos", bool(ch.task_numbers()), "tasks.md en az bir numaralı görev taşımalı (`- [ ] 1.1 ...`)", file=f"{rel}/tasks.md")
 
     # --- proposal.md ---------------------------------------------------------------------
-    _proposal(res, add, ch, intent, policy, rel)
+    _proposal(res, add, ch, intent, policy, rel, effect)
 
     # --- etki analizi eski değil -----------------------------------------------------------
     stale_days = policy.limits.get("intent_lint", {}).get("stale_days", 14)
@@ -193,7 +205,42 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
         res.data["approved_diff"] = diff
         res.notes.append(f"Onaylı change'e göre fark: eklenen {diff['added']}, değişen {diff['modified']}, silinen {diff['removed']}")
     res.data["scenarios"] = sorted(set(ids_here))
+    res.data["behavior"] = {"modified": effect.modified, "removed": effect.removed, "carried": effect.carried, "statements": [n for n, _, _ in effect.statements]}
     return res
+
+
+def _lines(p: Path) -> list[str]:
+    return p.read_text(encoding="utf-8").splitlines()
+
+
+def _behavior_changes(add, intent: dict, e: Effect, base_dir: Path, ch: Change, policy: Policy, rel: str, skip_openspec: bool) -> None:
+    """`behavior_changes`, delta'nın gerçekten değiştirdiği senaryolarla birebir aynıdır. Hesap, archive'ın pin'li CLI ile ürettiği
+    spec'le de karşılaştırılır: archive farklı bir sonuç yazacaksa ya da reddedecekse onaya gidilmez."""
+    kinds = {"modified": "değişen", "removed": "kaldırılan"}
+    declared = {(b["scenario"], b["kind"]) for b in intent["behavior_changes"]}
+    real = {(b["scenario"], b["kind"]) for b in e.listed()}
+    show = lambda rows: ", ".join(f"{i} ({kinds[k]})" for i, k in sorted(rows)) or "yok"  # noqa: E731
+    add("behavior-changes", declared == real, f"behavior_changes delta'nın değiştirdiği senaryolarla aynı olmalı; eksik: {show(real - declared)}, fazla: {show(declared - real)}",
+        file=f"{rel}/intent.yaml")
+    if skip_openspec or e.errors or not any(e.touched.values()):
+        return
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(base_dir / "openspec", root / "openspec")
+            dest = root / "openspec" / "changes" / ch.id
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.copytree(ch.dir, dest)
+            after = Path(tmp) / "after"
+            for name, data in archive_replay.replay(root, ch.id, str(policy.versions["openspec"])).items():
+                (after / name).parent.mkdir(parents=True, exist_ok=True)
+                (after / name).write_bytes(data)
+            got = {s.id: scenario_key(s) for cap in ch.capabilities() for r in main_requirements(after, cap).values() for s in r.scenarios}
+        want = {i: scenario_key(s) for i, s in e.new.items()}
+        diff = sorted(i for i in set(got) | set(want) if got.get(i) != want.get(i))
+        add("behavior-changes", not diff, f"OpenSpec archive'ının ürettiği spec beklenenden farklı: {diff[:6]}", file=rel)
+    except Exception as x:
+        add("behavior-changes", False, f"OpenSpec archive'ı bu change'i uygulayamadı: {str(x)[-300:]}", file=rel)
 
 
 REQUEST = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[^\s`?]*)")
@@ -224,21 +271,25 @@ def _requests(s) -> set[tuple[str, str]]:
     return out
 
 
-def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, caps: list[str]) -> None:
+def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, caps: list[str], effect: Effect | None = None) -> None:
     """behavior-change-suspect (observe): ADDED olarak yazılmış bir senaryo, capability'nin mevcut bir senaryosuyla aynı
     isteği (method ve path) yapıyorsa raporlar. Yeni bir endpoint hiç işaretlenmez. Kanıt değildir; nokta 1 onaycısına
-    işarettir: mevcut bir endpoint'in bir girdideki cevabı değişiyor olabilir (Faz 1'de davranış değişikliği ADDED ile
-    yazılamaz; `trim-greeting-name` gözlemi)."""
+    işarettir: mevcut bir endpoint'in bir girdideki cevabı değişiyor olabilir (`trim-greeting-name` gözlemi). Change'in
+    MODIFIED ya da REMOVED ile zaten bildirdiği senaryolar sayılmaz."""
     mode = policy.mode("behavior-change-suspect")
     if mode == "off":
         return
+    told = set(effect.modified) | set(effect.removed) if effect else set()
     groups: dict[tuple, tuple[list[str], set[str]]] = {}   # istek kümesi -> (yeni senaryolar, mevcut senaryolar)
     for cap in caps:
         main = base_dir / "openspec" / "specs" / cap / "spec.md"
         if not main.is_file():
             continue
-        old = [(o.id, _requests(o)) for scs in parse_spec_md(main.read_text(encoding="utf-8"))["sections"].values() for o in scs]
+        old = [(o.id, _requests(o)) for scs in parse_spec_md(main.read_text(encoding="utf-8"))["sections"].values() for o in scs if o.id not in told]
+        known = {i for i, _ in old} | told
         for new in ch.delta(cap)["sections"].get("ADDED Requirements", []):
+            if new.id in known:   # başka bir gereksinime taşınan mevcut senaryo
+                continue
             reqs = _requests(new)
             same = {oid for oid, r in old if r & reqs}
             if same:
@@ -253,7 +304,7 @@ def _behavior_suspects(res: Result, policy: Policy, base_dir: Path, ch: Change, 
         res.add("behavior-change-suspect", True)
 
 
-def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: str) -> None:
+def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: str, effect: Effect) -> None:
     f = f"{rel}/proposal.md"
     text = ch.read("proposal.md")
     if text is None:
@@ -269,14 +320,23 @@ def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: s
     impact = secs["Etki analizi"]
     sub = md_sections(impact, 3)
     add("proposal-sections", list(sub) == IMPACT_SUBSECTIONS, f"\"Etki analizi\" şu beş `### ` alt başlığını bu sırayla taşır: {IMPACT_SUBSECTIONS}", file=f)
-    add("proposal-sections", secs["Davranış değişiklikleri"] == "Yok", "Faz 1'de \"Davranış değişiklikleri\" bölümü `Yok` yazar", file=f)
+    changed_ids = set(effect.modified) | set(effect.removed)
+    body = secs["Davranış değişiklikleri"]
+    if not effect.changes_behavior:
+        add("proposal-sections", body == "Yok", "change mevcut bir senaryoyu ya da gereksinimi değiştirmiyor: \"Davranış değişiklikleri\" bölümü `Yok` yazar", file=f)
+    else:
+        ids, names = backtick_ids(body), {n for n, _, _ in effect.statements}
+        ok = ids is not None and bool(ids) and changed_ids <= set(ids) <= changed_ids | names and (bool(changed_ids) or names <= set(ids))
+        add("proposal-sections", ok, "\"Davranış değişiklikleri\" her değişen ya da kaldırılan senaryoyu (yalnızca gereksinim cümlesi değişiyorsa gereksinimin adını) "
+            f"``- `<ID>`: bugün ... → bu işten sonra ...`` biçiminde yazar. Beklenen: {sorted(changed_ids or names)}", file=f)
     if list(sub) != IMPACT_SUBSECTIONS:
         return
     items = list_items(sub["Mevcut durum"])
     noev = [i.splitlines()[0][:60] for i in items if not EVIDENCE.search(i)]
     add("proposal-sections", bool(items) and not noev, "\"Mevcut durum\" kalemleri kanıt ya da `[tahmin]` taşımalı: " + "; ".join(noev), file=f)
-    add("no-affected-examples", sub["Etkilenen mevcut acceptance example'ler"] == "Yok",
-        "Faz 1'de davranış değişikliği yok: bölüm `Yok` yazmalı. İş park edilir ve product rolü karar verir.", file=f)
+    body = sub["Etkilenen mevcut acceptance example'ler"]
+    add("affected-examples", body == "Yok" if not changed_ids else set(SCENARIO_ID_ANY.findall(body)) == changed_ids,
+        f"bölüm delta'nın değiştirdiği ya da kaldırdığı senaryoları yazar, yoksa tam olarak `Yok`. Beklenen: {sorted(changed_ids) or 'Yok'}", file=f)
     # Kısıtlar ve Başarı kriterleri: ID kümeleri intent.yaml ile aynı
     for head, want in (("Kısıtlar", intent["constraints"]), ("Başarı kriterleri", [c["id"] for c in intent["criteria"]])):
         body = secs[head]

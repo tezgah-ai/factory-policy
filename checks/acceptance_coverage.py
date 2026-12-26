@@ -10,6 +10,7 @@ from pathlib import Path
 
 import yaml
 
+from .common.delta import spec_effect
 from .common.policy import Policy, schema_errors
 from .common.result import Result
 from .common.spec import SCENARIO_ID, Change, main_spec_scenarios
@@ -24,10 +25,13 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
     # tasks_repo: multi-repo'da hub'ın adı; görevlerin unit test'leri service repo'larındadır ve burada aranmaz
     mode = policy.mode("acceptance-coverage")
     add = lambda ok, msg, **kw: res.add("acceptance-coverage", ok, msg, mode=mode, **kw)  # noqa: E731
-    scenarios = change.scenarios()
+    effect = spec_effect(base_dir, change)
+    scenarios = {i: effect.new[i] for i in effect.own}   # MODIFIED bloğunda değişmeden taşınan senaryo işin senaryosu değildir
     by_cap: dict[str, list[str]] = {}
+    for sid in [*scenarios, *effect.removed]:
+        by_cap.setdefault(SCENARIO_ID.match(sid).group(1), [])
     for sid in scenarios:
-        by_cap.setdefault(SCENARIO_ID.match(sid).group(1), []).append(sid)
+        by_cap[SCENARIO_ID.match(sid).group(1)].append(sid)
 
     for cap, ids in sorted(by_cap.items()):
         rel = f"acceptance/{cap}/trace.yaml"
@@ -45,15 +49,20 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
             add(False, "; ".join(errs[:5]), file=rel)
             continue
         entries = trace["scenarios"]
-        # Küme eşitliği: dosyadaki ID'ler = main spec'teki ID'ler ∪ işin ID'leri
-        expected = {i for i, c in main_spec_scenarios(base_dir, cap).items()} | set(ids)
+        # Küme eşitliği: dosyadaki ID'ler = (main spec'teki ID'ler ∪ işin ID'leri) − işin kaldırdığı ID'ler
+        gone = {i for i in effect.removed if SCENARIO_ID.match(i).group(1) == cap}
+        expected = ({i for i, c in main_spec_scenarios(base_dir, cap).items()} | set(ids)) - gone
         add(set(entries) == expected, f"trace.yaml'daki ID'ler beklenen kümeyle aynı olmalı; eksik: {sorted(expected - set(entries))}, fazla: {sorted(set(entries) - expected)}", file=rel)
         # Önceki işlerin kayıtları değişmez
         base_f = base_dir / rel
         if base_f.is_file():
             old = (yaml.safe_load(base_f.read_text(encoding="utf-8")) or {}).get("scenarios", {})
-            changed = sorted(i for i in old if i not in ids and entries.get(i) != old[i])
+            changed = sorted(i for i in old if i not in ids and i not in gone and entries.get(i) != old[i])
             add(not changed, f"işin change'inde olmayan ID'lerin kayıtları bu PR'da değişemez: {changed}", file=rel)
+        for sid in sorted(gone):
+            left = sorted(p.relative_to(pr_dir).as_posix() for p in (pr_dir / "acceptance" / cap).rglob("*") if p.is_file() and p.name != "trace.yaml"
+                          and count_tag(p.read_text(encoding="utf-8", errors="replace"), sid))
+            add(not left, "bu işin kaldırdığı acceptance example'in testi duruyor", file=", ".join(left), ref=sid)
         for sid in ids:
             want = len(scenarios[sid].then_lines)
             ent = entries.get(sid)
@@ -80,7 +89,7 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
             for sid in set(re.findall(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d{3}", text)):
                 if path.endswith("trace.yaml"):
                     continue
-                add(sid in scenarios, "eklenen etiket change'de olmayan bir senaryo ID'si taşıyor", file=path, ref=sid)
+                add(sid in scenarios or sid in effect.carried, "eklenen etiket change'de olmayan bir senaryo ID'si taşıyor", file=path, ref=sid)
             for num in set(re.findall(re.escape(change.id) + r"#(\d+(?:\.\d+)+)", text)):
                 add(num in tasks, "eklenen etiket tasks.md'de olmayan bir görev numarası taşıyor", file=path, ref=f"{change.id}#{num}")
 
@@ -103,12 +112,43 @@ def task_unit_tests(pr_dir: Path, change: Change, tasks: list[str], policy: Poli
         res.add("task-unit-tests", not missing, f"unit test'i olmayan görevler: {missing}", mode=tmode)
 
 
-def skip_markers(added_lines: dict[str, str], policy: Policy, tool: str) -> list[tuple[str, str]]:
-    """acceptance/ altına eklenen satırlardaki skip işaretleri (fiilen quarantine)."""
+def lost_tests(base_dir: Path, pr_dir: Path, files: list[dict], policy: Policy, tool: str) -> tuple[list[tuple[str, str, str]], int]:
+    """(PR'ın sildiği acceptance test'ler: (dosya, ad, gövde), eklediği test sayısı). Silinen test PR'ın diff'inde de aranır: branch
+    main'den gerideyse main'e sonradan eklenen test silinmiş sayılmaz."""
+    rx = policy.tool(tool).get("test_definition")
+    if not rx:
+        return [], 0
+    rx = re.compile(rx)
+
+    def tests(root: Path) -> dict[tuple[str, str], str]:
+        out: dict[tuple[str, str], str] = {}
+        for p in sorted((root / "acceptance").rglob("*")):
+            if not p.is_file() or p.suffix not in (".py", ".ts", ".tsx", ".js"):
+                continue
+            cur = None
+            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if m := rx.match(ln):
+                    cur = (p.relative_to(root).as_posix(), m.group(1))
+                    out[cur] = ""
+                if cur:
+                    out[cur] += ln + "\n"
+        return out
+    old, new = tests(base_dir), tests(pr_dir)
+    minus = {f.get("previous_filename") or f["filename"]: None if f.get("patch") is None else [ln[1:] for ln in f["patch"].splitlines() if ln.startswith("-")] for f in files}
+
+    def deleted(path: str, name: str) -> bool:
+        if path not in minus:
+            return False
+        return minus[path] is None or any((m := rx.match(ln)) and m.group(1) == name for ln in minus[path])   # GitHub büyük diff'i vermez
+    return [(f, n, body) for (f, n), body in old.items() if (f, n) not in new and deleted(f, n)], len(set(new) - set(old))
+
+
+def skip_markers(added_lines: dict[str, str], policy: Policy, tool: str, within=lambda path: path.startswith("acceptance/")) -> list[tuple[str, str]]:
+    """Eklenen satırlardaki skip işaretleri; varsayılan kapsam acceptance/ (fiilen quarantine)."""
     pats = [re.compile(p) for p in policy.tool(tool).get("skip_markers", [])]
     hits = []
     for path, text in added_lines.items():
-        if not path.startswith("acceptance/"):
+        if not within(path):
             continue
         for ln in text.splitlines():
             if any(p.search(ln) for p in pats):

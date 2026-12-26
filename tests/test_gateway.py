@@ -41,7 +41,7 @@ class FakeRepo:
                 out.append(rel)
         return out
 
-    def commit_and_push(self, branch, base_ref, apply, message, author, token=None):
+    def commit_and_push(self, branch, base_ref, apply, message, author, token=None, refresh=False):
         self.pushed = (branch, message, author)
         return "0" * 40
 

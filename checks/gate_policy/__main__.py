@@ -9,11 +9,15 @@ ve PR'da tek bir yorumu günceller. PR'ın içeriği yalnızca veri olarak indir
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from ..common.github import GitHub, GitHubError
@@ -115,8 +119,54 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     if hub and hub != short:
         hub_sha = gh.get(f"repos/{owner}/{hub}/branches/main")["commit"]["sha"]
         data.hub_dir = checkout(f"{owner}/{hub}", hub_sha, workdir / f"hub-{number}", token)
+    data.contracts = lambda path: contracts(gh, repo, base_sha, pr["head"]["sha"], path)
     data.pr_merged = lambda other: pr_merged(gh, f"{owner}/{other}", pr["head"]["ref"])
     return data
+
+
+def contracts(gh: GitHub, repo: str, base: str, head: str, path: str) -> tuple[str | None, str | None]:
+    """Karşılaştırma PR'ın main'den ayrıldığı commit'e göredir: main'e sonradan eklenen endpoint kaldırılmış sayılmaz."""
+    fork = gh.get(f"repos/{repo}/compare/{base}...{head}")["merge_base_commit"]["sha"]
+    return contract_text(gh, repo, fork, path), contract_text(gh, repo, head, path)
+
+
+def contract_text(gh: GitHub, repo: str, sha: str, path: str) -> str | None:
+    """Contract repoda bir dosyadır ya da koddan üretilir: `reports/` altındaki yol, o commit'in `ci` koşusunun raporundan okunur
+    (gate-policy PR'ın kodunu çalıştırmaz). Yoksa None."""
+    if not path.startswith("reports/"):
+        try:
+            return gh.request("GET", f"repos/{repo}/contents/{path}", accept="application/vnd.github.raw+json", raw=True, params={"ref": sha}).decode("utf-8")
+        except GitHubError as e:
+            if e.status == 404:
+                return None
+            raise
+    runs = [r for r in gh.get(f"repos/{repo}/actions/runs", params={"head_sha": sha, "per_page": 50})["workflow_runs"] if r["name"] == "ci" and r["status"] == "completed"]
+    if not runs:
+        raise RuntimeError(f"{sha[:7]} commit'inin ci koşusu yok")
+    run = max(runs, key=lambda r: (r["run_number"], r.get("run_attempt", 1)))
+    art = next((a for a in gh.get(f"repos/{repo}/actions/runs/{run['id']}/artifacts")["artifacts"] if a["name"] == "factory-reports" and not a["expired"]), None)
+    if art is None:
+        raise RuntimeError(f"{sha[:7]} commit'inin ci raporu yok ya da süresi dolmuş")
+    with zipfile.ZipFile(io.BytesIO(download(gh, art["archive_download_url"]))) as z:
+        name = path.removeprefix("reports/")
+        return z.read(name).decode("utf-8") if name in z.namelist() else None
+
+
+def download(gh: GitHub, url: str) -> bytes:
+    """Artifact'ı indirir; yönlendirilen imzalı URL'ye token gönderilmez."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {gh.token}", "User-Agent": "factory-policy"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=60) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location")
+        if e.code not in (301, 302, 303, 307) or not loc:
+            raise
+    with urllib.request.urlopen(loc, timeout=120) as r:
+        return r.read()
 
 
 def pr_merged(gh: GitHub, repo: str, branch: str) -> bool:
@@ -156,6 +206,8 @@ def run_one(gh: GitHub, policy: Policy, repo: str, number: int, kill_switch: str
     md = res.markdown()
     if data.intent_lint is not None:
         md += "\n" + data.intent_lint.markdown()
+    if res.data.get("unlinked_tests"):
+        md += f"\n@{repo.split('/')[0]}/technical onaylı bir intent'e bağlı olmayan assertion değişikliği var: {', '.join(res.data['unlinked_tests'])}.\n"
     md += f"\n<sub>head `{data.head_sha[:7]}` · factory-policy `{os.environ.get('FACTORY_POLICY_SHA', '?')[:7]}`</sub>\n"
     if dry_run:
         print(md)

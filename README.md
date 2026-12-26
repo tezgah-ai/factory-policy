@@ -21,7 +21,7 @@ AI-native yazılım fabrikasının kuralları ve kendine ait kodu. Tasarım: `te
 | `orchestrator/` | Work item state machine'i, session runner, session gateway |
 | `.github/actions/` | Proje repolarının çağırdığı action'lar: `ci`, `gate-policy`, `deploy`; holdout reposunun çağırdığı `holdout` |
 | `tools/` | Kurulum yardımcıları: `setup_repo.py` (label, ruleset, güvenlik taramaları), `pin_policy.py` (projedeki action'ları bir SHA'ya pin'ler) |
-| `drills/` | Elle koşulan drill'ler: `gateway_precheck.py` (sahte agent), `agent_drill.py` (gerçek agent'ın çıktısına bilinen bir kusur ekler: teste özel kod, güvenlik açığı, zayıf test), `v9.py` (referans intent'i sıfırlanmış fixture repoda üst üste koşar; veri `v9-reference.yaml`), `faz1_negative.py` (Faz 1 kurallarının ihlallerini canlıda reddettirir; agent çalışmaz) |
+| `drills/` | Elle koşulan drill'ler: `gateway_precheck.py` (sahte agent), `agent_drill.py` (gerçek agent'ın çıktısına bilinen bir kusur ekler: teste özel kod, güvenlik açığı, zayıf test), `v9.py` (referans intent'i sıfırlanmış fixture repoda üst üste koşar; veri `v9-reference.yaml`), `faz1_negative.py` (Faz 1 kurallarının ihlallerini canlıda reddettirir; agent çalışmaz), `faz2_observe.py` (altı PR ile observe kurallarını canlıda gösterir; agent çalışmaz) |
 
 Değerler veridir: bir eşiği, bir modu ya da bir izni değiştirmek kod değişikliği istemez.
 

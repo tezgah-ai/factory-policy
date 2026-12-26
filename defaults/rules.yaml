@@ -26,4 +26,9 @@ rules:
   secret-scan: observe         # PR'ın eklediği satırlarda bilinen secret desenleri
   behavior-change-suspect: observe   # ADDED senaryo mevcut bir endpoint'e (aynı method ve path) dokunuyor: davranış değişikliği olabilir
   existing-test-changed: observe      # işin olmayan bir acceptance example'in testindeki etiketli satır değişmiş (assertion zayıflatma)
+  # Faz 2'de observe başlayanlar (çatı belge, Kural modları)
+  unit-test-skip: observe      # unit test'e testi atlayan işaret eklenmiş (acceptance/ altındaki acceptance-skip enforce'tur)
+  acceptance-count: observe    # acceptance test sayısı düşmüş ve düşüş onaylı bir REMOVED ile açıklanmıyor
+  dependency-added: observe    # onaylı change'de adı geçmeyen yeni dependency
+  contract-break: observe      # servisin contract'ında (factory.yaml, services.<ad>.contract) backward incompatible değişiklik
   identity-verified: observe   # bootstrap modunda kimlik trailer'dan okunur; apps modunda enforce'a alınır

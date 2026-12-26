@@ -254,7 +254,7 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
 
 
 def push(result: SessionResult, repo: Repo, *, branch: str, base_ref: str, work_item: str, summary: str, policy: Policy,
-         token: str | None = None) -> str | None:
+         token: str | None = None, refresh: bool = False) -> str | None:
     """Gateway push'u: değişikliği rol adına commit'ler. İhlal varsa hiçbir şey push edilmez.
     apps modunda `token` rolün App'inin installation token'ıdır; bootstrap modunda None (operator token'ı)."""
     if result.violations:
@@ -272,4 +272,4 @@ def push(result: SessionResult, repo: Repo, *, branch: str, base_ref: str, work_
     ident = policy.identity
     author = (f"factory {result.role}", ident["bootstrap_commit_email"])
     msg = f"{summary}\n\nFactory-Work-Item: {work_item}\nFactory-Role: {result.role}\n"
-    return repo.commit_and_push(branch, base_ref, apply, msg, author, token=token)
+    return repo.commit_and_push(branch, base_ref, apply, msg, author, token=token, refresh=refresh)

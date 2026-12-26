@@ -23,5 +23,7 @@ skip_markers:
   - "pytest\\.skip\\("
   - "pytest\\.xfail\\("
   - "pytest\\.importorskip\\("
+# Testin tanımlandığı satır (acceptance-count)
+test_definition: "^\\s*(?:async\\s+)?def (test_\\w+)"
 # Satır etiketinin test dosyasındaki yazılışı: yorum içinde `AC-<capability>-<NNN>/<satır>`
 line_tag_comment: "#"

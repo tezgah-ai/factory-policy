@@ -95,6 +95,7 @@ def test_test_only_rejection_goes_to_test_fix_then_parks(tmp_path, monkeypatch):
     monkeypatch.setattr(o, "factory_yaml", lambda r: {"services": {}, "acceptance": {"report": "r.xml", "tool": "pytest"}})
     monkeypatch.setattr(o, "ci_result", lambda wi, sha, key: ({"conclusion": "success"}, tmp_path))
     monkeypatch.setattr(o, "change", lambda wi, ref="origin/main": (tmp_path, type("C", (), {"id": "c"})()))
+    monkeypatch.setattr(o, "behavior_note", lambda wi: "")
     monkeypatch.setattr(o, "session", lambda wi, role, task, inputs, branch=None: sessions.SessionResult(role, True, request={"type": "done"}, verdict=verdict("test")))
     o.s_verify(wi, {"title": "t"})
     assert (wi.state, wi.step) == ("verify", "test_fix") and "zayıf test" in wi.data["feedback"]
@@ -111,6 +112,7 @@ def test_test_fix_pushes_and_returns_to_ci(tmp_path, monkeypatch):
     o.store.transition(wi, "verify", "test_fix")
     monkeypatch.setattr(o, "repo", lambda full: type("R", (), {"sync": lambda self: None})())
     monkeypatch.setattr(o, "change", lambda wi, ref="origin/main": (tmp_path, type("C", (), {"id": "c"})()))
+    monkeypatch.setattr(o, "behavior_note", lambda wi: "")
     seen = {}
 
     def session(wi, role, task, inputs, branch=None):

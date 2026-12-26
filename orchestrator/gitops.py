@@ -80,9 +80,10 @@ class Repo:
     def changed_files(self, base: str, head: str) -> list[str]:
         return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
 
-    def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None) -> str | None:
+    def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None,
+                        refresh: bool = False) -> str | None:
         """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,
-        commit'ler ve push eder. Değişiklik yoksa None döner. `token` verilirse push o kimlikle yapılır (apps modu: rolün App'i)."""
+        commit'ler ve push eder. Değişiklik yoksa None döner. `refresh`: önce base_ref branch'e merge edilir. `token` verilirse push o kimlikle yapılır (apps modu: rolün App'i)."""
         wt = self.dir.parent / (self.dir.name + "__wt")
         if wt.exists():
             self.git("worktree", "remove", "--force", str(wt), check=False)
@@ -91,6 +92,8 @@ class Repo:
         start = f"origin/{branch}" if self.has_branch(branch) else base_ref
         self.git("worktree", "add", "-q", "--detach", str(wt), start)
         try:
+            if refresh and start != base_ref:
+                self.git("-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}", "merge", "-q", "--no-ff", "--no-commit", base_ref, cwd=wt)
             apply(wt)
             self.git("add", "-A", cwd=wt)
             if not self.git("status", "--porcelain", cwd=wt).strip():
