@@ -426,6 +426,66 @@ def test_conflict_no_agent_may_write_still_parks(world, tmp_path):
     repo.merge_base_into = real
 
 
+def idle_coders(monkeypatch) -> list[str]:
+    """Geri bildirim alan coder dosya değiştirmez ve nedenini yazar. Görev metinlerini döndürür."""
+    real, tasks = sessions.run_agent, []
+
+    def agent(ws, prompt, role, pol, home):
+        task = prompt.split("# Bu session'ın görevi")[1]
+        if prompt.startswith("# Rol: coder") and "Geri bildirim" in task:
+            (ws / "outbox" / "request.json").write_text('{"type": "done", "summary": "kodda sorun yok, zamanlama olabilir"}', encoding="utf-8")
+            return {"total_cost_usd": 0.1, "num_turns": 1}
+        if prompt.startswith("# Rol: test writer"):
+            tasks.append(task)
+        return real(ws, prompt, role, pol, home)
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    return tasks
+
+
+def test_red_that_is_not_in_the_code_is_retried_once(world, monkeypatch):
+    o, gh, wi, seen = world
+    idle_coders(monkeypatch)
+    gh.fail_acceptance = 1
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    rows = [r["detail"] for r in o.store.audit_rows(wi.id, 500) if r["event"] == "code.unchanged"]
+    assert len(rows) == 1 and all("zamanlama" in n for n in rows[0]["notes"]) and "no_change" not in wi.data
+
+
+def test_repeated_red_goes_to_test_writer_with_the_coders_reasons(world, monkeypatch):
+    o, gh, wi, seen = world
+    tasks = idle_coders(monkeypatch)
+    gh.fail_acceptance = 2
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert "zamanlama olabilir" in tasks[-1] and "nedenin kodda olmadığını" in tasks[-1]
+
+
+def test_red_after_main_moved_is_retested_before_any_coder_runs(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    gh.fail_acceptance, before = 1, len(seen)
+    o.advance(wi)                                       # koşu istendi
+    advance_main(o, tmp_path, HUB, {"acceptance/baska/test_baska.py": "x\n"})
+    o.advance(o.store.get(wi.id))
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step, len(seen)) == ("build", "ci", before) and wi.data["rounds"] == {"refresh": 1}
+
+
+def test_half_merged_set_is_not_pulled_in(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    other = o.store.create("conduit", HUB, 2, "sha")
+    other.data.update(pr_set=[API, WEB, HUB], prs={API: {"merge_sha": "m"}, WEB: {}})
+    o.store.transition(other, "verify", "gate")
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    head = o.pr_field(wi, API, "work_head")
+    assert o.refresh(wi) is True and o.pr_field(wi, API, "work_head") == head and wi.state == "verify"
+
+
 def test_only_one_pr_set_merges_at_a_time(world):
     o, gh, wi, seen = world
     other = o.store.create("conduit", HUB, 2, "sha")
