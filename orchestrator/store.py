@@ -114,6 +114,13 @@ class Store:
         d = self.backup_dir()
         d.mkdir(parents=True, exist_ok=True)
         f = d / f"factory-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}.db"
+        self.copy_to(f)
+        for old in sorted(d.glob("factory-*.db"))[:-max(keep, 1)]:
+            old.unlink()
+        return f
+
+    def copy_to(self, f: Path) -> None:
+        """Veritabanının doğrulanmış kopyasını `f`'ye yazar; yarım kopya hiçbir zaman `f` adıyla görünmez."""
         tmp = f.with_suffix(".tmp")
         copy = sqlite3.connect(tmp)
         try:
@@ -124,9 +131,6 @@ class Store:
         finally:
             copy.close()
         tmp.replace(f)
-        for old in sorted(d.glob("factory-*.db"))[:-max(keep, 1)]:
-            old.unlink()
-        return f
 
     def last_event(self, event: str) -> dict | None:
         row = self.db.execute("SELECT * FROM audit WHERE event = ? ORDER BY seq DESC LIMIT 1", (event,)).fetchone()
