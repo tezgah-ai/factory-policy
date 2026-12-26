@@ -53,6 +53,21 @@ def test_agent_runs_in_isolated_container_without_token_on_command_line(tmp_path
     assert len(mounts) == 2 and all(str(tmp_path) in m for m in mounts)   # yalnızca workspace ve session kaydı
 
 
+def test_write_permission_does_not_depend_on_the_current_folder(tmp_path, calls):
+    """Göreli kural, agent `cd` yapınca geçersiz kalıyordu (2026-12-26, conduit-hub#48)."""
+    assert session(tmp_path, "coder", {"command": "npm test"}).ok
+    cmd = calls[1][0]
+    allowed = cmd[cmd.index("--allowedTools") + 1:cmd.index("--disallowedTools")]
+    assert {"Read(//ws/**)", "Edit(//ws/outbox/**)", "Edit(//ws/repo/**)"} <= set(allowed) and not any("(./" in a for a in allowed)
+
+
+def test_refused_writes_are_named_in_the_error(tmp_path, monkeypatch, calls):
+    out = '{"is_error": false, "permission_denials": [{"tool_name": "Edit"}, {"tool_name": "Write"}, {"tool_name": "Bash"}]}'
+    monkeypatch.setattr(container.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, out, ""))
+    res = session(tmp_path, "coder")
+    assert not res.ok and "2 yazma isteği" in res.error
+
+
 def test_only_coder_gets_the_test_command(tmp_path, calls):
     cfg = {"command": "npm test"}
     assert session(tmp_path, "coder", cfg).ok

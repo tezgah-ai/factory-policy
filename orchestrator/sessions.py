@@ -143,9 +143,11 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
         return {"is_error": True, "result": "claude CLI bulunamadı"}
     # Dosya araçları klasörle sınırlanır: herkes workspace'i okur ve outbox/'a yazar; yalnızca push
     # işlevi olan roller repo/'ya yazar. (CLI'de Write ve Edit'in izni `Edit(...)` kuralıyla verilir.)
-    tools = ["Read(./**)", "Edit(./outbox/**)"]
+    # Container'da kural mutlak yoldur: göreli kural session'ın o anki klasörüne göre okunur ve agent `cd` yapınca yazma izni düşer.
+    at = "//ws" if boxed else "."
+    tools = [f"Read({at}/**)", f"Edit({at}/outbox/**)"]
     if "push" in role.get("gateway", []):
-        tools.append("Edit(./repo/**)")
+        tools.append(f"Edit({at}/repo/**)")
     if boxed and tests:   # tek komut: projenin testlerini workspace'in kopyasında koşar
         tools += ["Bash(factory-test)", "Bash(factory-test *)"]
     cmd = ["-p", "--model", role["models"][0], *(["--effort", role["effort"]] if role.get("effort") else []), "--output-format", "json", "--max-turns", str(lim["max_turns"]),
@@ -218,6 +220,10 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
         res.ok, res.error = False, f"outbox/request.json okunamadı: {e}"
         return res
     rtype = res.request.get("type")
+    refused = sum(d.get("tool_name") in ("Write", "Edit") for d in out.get("permission_denials") or [])
+    if not req_file.is_file() and refused:   # agent'ın değil, izin düzeninin hatası olabilir; sebep park yorumunda görünsün
+        res.ok, res.error = False, f"outbox/request.json yazılmadı; agent'ın {refused} yazma isteği izin kuralınca reddedildi"
+        return res
     if rtype not in role.get("request_types", []):
         res.ok, res.error = False, f"request type `{rtype}` bu rol için tanımlı değil ({role.get('request_types')})"
         return res
