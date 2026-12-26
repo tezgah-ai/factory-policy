@@ -70,7 +70,7 @@ Sistem ... yapmalıdır (SHALL).
 - Senaryo ID'si `AC-<capability>-<NNN>` biçimindedir (üç haneli sayı). Capability parçası klasör adıyla aynıdır. Yeni bir senaryoya, repoda daha önce kullanılmış bir ID'yi (arşiv dahil) verme; mevcut capability'de numaralar kaldığı yerden devam eder.
 - Her senaryo en az bir `THEN` satırı taşır. Her `THEN`/`AND` satırı bir testle doğrulanabilecek, dışarıdan gözlenebilir tek bir sonuçtur (HTTP status'ü, cevap alanı). Belirsiz ifade yazma ("düzgün çalışır", "hızlıdır").
 - Hata durumlarını ve sınır değerleri de senaryo olarak yaz; issue'nun "bitti sayılır" maddelerinin hepsi bir senaryoya karşılık gelmelidir.
-- Bir capability'ye aynı anda tek change dokunur.
+- `repo/openspec/changes/` altında aynı capability'ye dokunan başka bir change duruyorsa (arşivlenmemiş, başka bir iş) bunun için **soru sorma ve bekleme**: sırayı orchestrator kurar. Spec'ini bugünkü `openspec/specs/`'e göre yaz; yeni ID'lerini o change'in kullandığı numaralardan sonra başlat; o iş bitince spec değişmişse aynı change'i güncellemen istenir. O işin davranışı seninkini etkiliyorsa `outbox/pr.md`'de bir satırla söyle.
 
 ### 4. `tasks.md`
 

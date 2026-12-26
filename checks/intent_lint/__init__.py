@@ -323,7 +323,7 @@ def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: s
     changed_ids = set(effect.modified) | set(effect.removed)
     body = secs["Davranış değişiklikleri"]
     if not effect.changes_behavior:
-        add("proposal-sections", body == "Yok", "change mevcut bir senaryoyu ya da gereksinimi değiştirmiyor: \"Davranış değişiklikleri\" bölümü `Yok` yazar", file=f)
+        add("proposal-sections", bool(body), "\"Davranış değişiklikleri\" boş olamaz; değişiklik yoksa `Yok` yazar", file=f)   # senaryosu olmayan bir etkinin açıklaması onaycıya bilgidir
     else:
         ids, names = backtick_ids(body), {n for n, _, _ in effect.statements}
         ok = ids is not None and bool(ids) and changed_ids <= set(ids) <= changed_ids | names and (bool(changed_ids) or names <= set(ids))
