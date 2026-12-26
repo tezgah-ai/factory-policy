@@ -85,7 +85,7 @@ def test_wrong_version_returns_to_coder_without_waiting_for_ci(world, monkeypatc
     prompts = coder_adds(monkeypatch, ["999.0.0", "16.4.1"])
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
-    assert [n for r, n, _ in seen if r == "coder"] == ["conduit-api", "conduit-web", "conduit-web"]   # api yeniden koşmaz
+    assert sorted(n for r, n, _ in seen if r == "coder") == ["conduit-api", "conduit-web", "conduit-web"]   # api yeniden koşmaz
     assert "No matching version" in prompts[1] and wi.data["rounds"]["build"] == 1
     repo = o.repo(WEB)
     ref = f"origin/wi/{wi.id}/work"

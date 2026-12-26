@@ -80,6 +80,7 @@ def verdict(target):
 
 
 def test_test_only_rejection_goes_to_test_fix_then_parks(tmp_path, monkeypatch):
+    monkeypatch.setitem(P.limits["session"], "parallel", 1)   # sahte `session` tek tek çağrılır
     gh = FakeGH()
     o = orch(tmp_path, gh)
     wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")

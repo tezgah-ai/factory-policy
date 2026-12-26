@@ -8,7 +8,8 @@ Fabrika projenin altyapısını bilmez: test komutları ve deploy adapter'ı fac
 raporunu okur.
 
 Flakiness kuralı (F1): başarısız olan acceptance koşusu aynı commit'te bir kez daha çalıştırılır;
-sonuç değişirse test flaky'dir ve CI başarısız sayılır.
+sonuç değişirse test flaky'dir ve CI başarısız sayılır. Kod yazılmadan önceki koşuda (tests_red) testlerin
+başarısız olması beklenir; orchestrator orada ikinci koşuyu istemez (`--no-rerun`).
 """
 from __future__ import annotations
 
@@ -64,7 +65,7 @@ def failed_tests(report: Path) -> set[str] | None:
     return {f"{c.get('classname')}::{c.get('name')}" for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None}
 
 
-def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str) -> dict:
+def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, rerun: bool = True) -> dict:
     summary: dict = {"schema": "factory/ci-summary@1", "commit": commit, "work_item": work_item, "unit": {}, "preview": {}, "acceptance": {}, "ok": True}
     if branch.endswith("/archive"):
         # Archive PR'ı ürün koduna dokunmaz; preview kurulmaz ve acceptance çalışmaz (F1, R3-M8)
@@ -98,7 +99,7 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str) ->
         report = Path(acc["report"])
         rc = sh(acc["command"], {"PREVIEW_URL": url})
         flaky: list[str] = []
-        if rc != 0 and report.is_file():
+        if rc != 0 and rerun and report.is_file():
             first = failed_tests(report)
             keep = report.with_suffix(".first.xml")
             shutil.copy(report, keep)
@@ -174,6 +175,7 @@ def main(argv=None) -> int:
     ap.add_argument("--work-item", default="")
     ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     ap.add_argument("--branch", default=os.environ.get("GITHUB_HEAD_REF", ""))
+    ap.add_argument("--no-rerun", action="store_true", help="başarısız acceptance koşusu yeniden çalıştırılmaz")
     ap.add_argument("--env", default="test")
     ap.add_argument("--kill-switch", default=os.environ.get("FACTORY_KILL_SWITCH"))
     a = ap.parse_args(argv)
@@ -184,7 +186,7 @@ def main(argv=None) -> int:
         wi = a.work_item
         if not wi and a.branch.startswith("wi/"):
             wi = a.branch.split("/")[1]
-        summary = run_ci(fy, wi, a.commit, reports, a.branch)
+        summary = run_ci(fy, wi, a.commit, reports, a.branch, not a.no_rerun)
         (reports / "ci-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     elif a.mode == "holdout":
         summary = run_holdout(fy, a.tests, a.work_item, a.commit, reports)

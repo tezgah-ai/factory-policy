@@ -313,19 +313,26 @@ def drive(o, wi, until, limit=40):
     raise AssertionError(f"{wi} {until} state'ine gelmedi; {o.store.audit_rows(wi.id)[-3:]}")
 
 
-def test_pr_set_end_to_end(world):
+@pytest.mark.parametrize("width", [1, 3])
+def test_pr_set_end_to_end(world, width):
     o, gh, wi, seen = world
+    o.policy.limits["session"]["parallel"] = width
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
     assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
     assert [x for x in gh.log if x[0] == "gate"] == [("gate", API, True), ("gate", WEB, True), ("gate", HUB, True)]
-    assert [(r, n) for r, n, _ in seen] == [("test writer", "conduit-api"), ("test writer", "conduit-web"), ("test writer", "conduit-hub"),
-                                            ("coder", "conduit-api"), ("coder", "conduit-web"), ("verifier", "conduit-hub"), ("code reviewer", "conduit-hub")]
+    ran = [(r, n) for r, n, _ in seen]
+    steps = [[("test writer", "conduit-api"), ("test writer", "conduit-web"), ("test writer", "conduit-hub")],
+             [("coder", "conduit-api"), ("coder", "conduit-web")], [("verifier", "conduit-hub"), ("code reviewer", "conduit-hub")]]
+    if width == 1:
+        assert ran == sum(steps, [])
+    else:   # adımlar sırayla, adımın içindeki session'lar aynı anda
+        assert [sorted(ran[:3]), sorted(ran[3:5]), sorted(ran[5:])] == [sorted(x) for x in steps]
     # yazan roller öteki repoların yalnızca interface dosyalarını görür; verifier kodu görmez, code reviewer görür
     web_coder = next(c for r, n, c in seen if (r, n) == ("coder", "conduit-web"))
     assert "conduit-api/README.md" in web_coder and not any(p.startswith("conduit-api/src") for p in web_coder)
     assert f"conduit-hub/openspec/changes/{CH}/tasks.md" in web_coder
-    verifier, reviewer = seen[-2][2], seen[-1][2]
+    verifier, reviewer = (next(c for r, _, c in seen if r == x) for x in ("verifier", "code reviewer"))
     assert "conduit-api/tests/test_v.py" in verifier and not any("/src/" in p for p in verifier)
     assert "conduit-web/src/new.tsx" in reviewer
     for full in (API, WEB, HUB):
@@ -339,7 +346,7 @@ def test_failed_acceptance_returns_to_coders_and_unchanged_repo_is_ok(world):
     gh.fail_acceptance = 1
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
-    assert [n for r, n, _ in seen if r == "coder"] == ["conduit-api", "conduit-web"] * 2   # web ikinci turda dosya değiştirmedi
+    assert sorted(n for r, n, _ in seen if r == "coder") == ["conduit-api"] * 2 + ["conduit-web"] * 2   # web ikinci turda dosya değiştirmedi
     assert wi.data["rounds"]["build"] == 1
 
 
