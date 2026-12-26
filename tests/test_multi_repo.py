@@ -475,6 +475,17 @@ def test_red_after_main_moved_is_retested_before_any_coder_runs(world, tmp_path)
     assert (wi.state, wi.step, len(seen)) == ("build", "ci", before) and wi.data["rounds"] == {"refresh": 1}
 
 
+def test_resume_after_build_loop_retests_before_coding(world):
+    o, gh, wi, seen = world
+    assert o.resume_step(wi, "build") == ""            # kod hiç yazılmamış
+    gh.fail_acceptance = 1
+    wi = drive(o, wi, {"build"})
+    while "only_acceptance" not in wi.data:
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    assert wi.data["only_acceptance"] is True and o.resume_step(wi, "build") == "ci"
+
+
 def test_half_merged_set_is_not_pulled_in(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"verify"})
