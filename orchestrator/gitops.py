@@ -5,10 +5,14 @@ Her repo için bir önbellek clone'u tutulur. Workspace'e dosyalar `git archive`
 from __future__ import annotations
 
 import base64
+import functools
 import io
 import shutil
 import subprocess
+import threading
+import time
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -16,10 +20,23 @@ class GitError(RuntimeError):
     pass
 
 
+def networked(fn):
+    """Ağa çıkan işlem: orchestrator'ın sırası bırakılır, aynı clone'a aynı anda tek işlem dokunur."""
+    @functools.wraps(fn)
+    def run(self, *a, **k):
+        asked = time.monotonic()
+        with self.around(), self.lock:
+            if fn.__name__ == "sync" and self._fetch_started >= asked:   # beklerken başka bir iş aynı fetch'i yaptı
+                return None
+            return fn(self, *a, **k)
+    return run
+
+
 class Repo:
     def __init__(self, full_name: str, home: Path, token: str):
         self.full_name, self._token = full_name, token   # token: str ya da güncel token'ı veren işlev
         self.dir = Path(home) / "repos" / full_name.replace("/", "__")
+        self.around, self.lock, self._fetch_started = nullcontext, threading.RLock(), -1.0
 
     @property
     def token(self) -> str:
@@ -41,12 +58,15 @@ class Repo:
             raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[-400:].replace(self.token, '***').replace(token or '***', '***')}")
         return p.stdout
 
+    @networked
     def sync(self) -> None:
+        started = time.monotonic()
         if not (self.dir / ".git").is_dir():
             self.dir.mkdir(parents=True, exist_ok=True)
             self.git("init", "-q")
             self.git("remote", "add", "origin", f"https://github.com/{self.full_name}.git")
         self.git("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*", auth=True)
+        self._fetch_started = started
 
     def has_branch(self, branch: str) -> bool:
         return bool(self.git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False).strip())
@@ -80,6 +100,7 @@ class Repo:
     def changed_files(self, base: str, head: str) -> list[str]:
         return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
 
+    @networked
     def merge_base_into(self, branch: str, base_ref: str, message: str, author: tuple[str, str], may_conflict, token: str | None = None) -> tuple[str | None, list[str]]:
         """base_ref'i branch'e merge edip push eder -> (sha, conflict'li dosyalar). Conflict'li dosyaların hepsi `may_conflict`'ten
         geçerse işaretleriyle commit'lenir (coder çözer); geçmezse hiçbir şey push edilmez ve sha None döner."""
@@ -107,6 +128,7 @@ class Repo:
             self.git("worktree", "remove", "--force", str(wt), check=False)
             shutil.rmtree(wt, ignore_errors=True)
 
+    @networked
     def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None,
                         refresh: bool = False) -> str | None:
         """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,

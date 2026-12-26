@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 
 
 class GitHubError(RuntimeError):
@@ -32,13 +34,19 @@ class GitHub:
         self._token = token or default_token()   # str ya da çağrılınca güncel token'ı veren işlev (App token'ı bir saatte dolar)
         self._etags: dict[tuple[str, str], tuple[str, bytes]] = {}   # (url, accept) -> (ETag, gövde): 304 kotadan düşmez
         self.calls = {"sent": 0, "unchanged": 0}
+        self.around = nullcontext   # ağ beklenirken girilen context; orchestrator sırayı öteki işlere bırakır
+        self._lock = threading.Lock()
         self.api = (api or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
 
     @property
     def token(self) -> str:
         return self._token() if callable(self._token) else self._token
 
-    def request(self, method: str, path: str, body=None, *, accept: str = "application/vnd.github+json", raw: bool = False, params: dict | None = None):
+    def request(self, method: str, path: str, body=None, **kw):
+        with self.around():
+            return self._request(method, path, body, **kw)
+
+    def _request(self, method: str, path: str, body=None, *, accept: str = "application/vnd.github+json", raw: bool = False, params: dict | None = None):
         url = path if path.startswith("http") else self.api + "/" + path.lstrip("/")
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
@@ -57,10 +65,11 @@ class GitHub:
                     content = resp.read()
                     self.last_headers = dict(resp.headers)
                     if method == "GET" and resp.headers.get("ETag") and len(content) < 2_000_000:
-                        self._etags.pop(key, None)
-                        self._etags[key] = (resp.headers["ETag"], content)
-                        if len(self._etags) > 300:
-                            self._etags.pop(next(iter(self._etags)))
+                        with self._lock:
+                            self._etags.pop(key, None)
+                            self._etags[key] = (resp.headers["ETag"], content)
+                            if len(self._etags) > 1000:
+                                self._etags.pop(next(iter(self._etags)))
                     if raw:
                         return content
                     return json.loads(content) if content else None

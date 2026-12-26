@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 
 from orchestrator import sessions
 from orchestrator.__main__ import cmd_drain, cmd_run
@@ -160,3 +161,61 @@ def test_agent_sees_its_own_questions_above_the_answer(tmp_path, monkeypatch):
     monkeypatch.setattr(o.gh, "paginate", lambda *a, **k: iter(said))
     text = o.issue_text(wi, {"title": "Başlık", "body": "Metin"})
     assert text.index("Önerim: 10") < text.index("Önerdiğin gibi.") and "Work item açıldı" not in text and MARK not in text
+
+
+def test_jobs_wait_for_github_together_but_not_in_exclusive(tmp_path, monkeypatch):
+    """Ağ beklerken öteki işler ilerler; `exclusive` içinde ilerlemez. Veritabanına yine tek thread dokunur."""
+    o = orch(tmp_path, FakeGH())
+    monkeypatch.setattr(o, "look_around", lambda: True)
+    for n in range(3):
+        o.store.create("p", "tezgah-ai/x", n, "sha")
+    inside, seen = [], {"net": 0, "hold": 0}
+
+    def advance(wi):
+        for key, block in (("net", None), ("hold", o.exclusive)):
+            with (block or nullcontext)():
+                with o.network():
+                    inside.append(wi.id)
+                    seen[key] = max(seen[key], len(inside))
+                    time.sleep(0.15)
+                    inside.remove(wi.id)
+                assert o.turn.locked()
+                o.store.save(wi)
+    monkeypatch.setattr(o, "advance", advance)
+    o.tick()
+    o.join()
+    assert seen["net"] > 1 and not o.turn.locked()
+    assert [r["event"] for w in o.store.all() for r in o.store.audit_rows(w.id) if r["event"] == "error"] == []
+
+
+def test_exclusive_keeps_the_turn(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    monkeypatch.setattr(o, "look_around", lambda: True)
+    a, b = (o.store.create("p", "tezgah-ai/x", n, "sha") for n in (1, 2))
+    order = []
+
+    def advance(wi):
+        with o.exclusive():
+            order.append((wi.id, "kontrol"))
+            with o.network(), o.git_wait():
+                time.sleep(0.05)
+            order.append((wi.id, "merge"))
+    monkeypatch.setattr(o, "advance", advance)
+    o.tick()
+    o.join()
+    assert order == [(a.id, "kontrol"), (a.id, "merge"), (b.id, "kontrol"), (b.id, "merge")]
+
+
+def test_queue_message_names_a_cancelled_or_parked_blocker(tmp_path, monkeypatch):
+    o = start(tmp_path, FakeGH(), state="intent", step="lint")
+    wi = o.store.all()[0]
+    said, labels = [], []
+    monkeypatch.setattr(o, "comment", lambda repo, n, body: said.append(body))
+    monkeypatch.setattr(o, "label", lambda repo, n, add=(), remove=(): labels.extend(add))
+    monkeypatch.setattr(o, "ahead", lambda w: {"olu": "notes", "duran": "notes"})
+    for n, (change, state) in enumerate((("olu", "cancelled"), ("duran", "parked")), 50):
+        other = o.store.create(wi.project, wi.repo, n, "sha")
+        other.data["change_id"] = change
+        o.store.transition(other, state)
+    assert o.queued(wi, "intent") and wi.step == "queued"
+    assert "`openspec/changes/olu/`" in said[0] and "#51" in said[0].split("park edilmiş")[1] and labels == ["needs:technical"]

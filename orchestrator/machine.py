@@ -75,10 +75,13 @@ class Orchestrator:
         self._project_error: dict[str, str] = {}
         self._runner_down = False
         self._runner_retry = 0.0
-        # İşler yan yana ilerler: veritabanı, git ve GitHub yalnızca sırayı tutan thread'indir; agent koşarken sıra bırakılır.
+        # İşler yan yana ilerler: kararlar ve veritabanı yalnızca sırayı tutan thread'indir; agent, GitHub ya da git ağı beklenirken
+        # sıra bırakılır. Kontrol ile sonucu bölünmemesi gereken yerler (merge) `exclusive` içindedir.
         self.turn = threading.Lock()
         self._mine = threading.local()
         self._slots = threading.Semaphore(self.policy.limits["session"].get("total", 1))
+        self._calls = threading.Semaphore(self.policy.limits["orchestrator"].get("github_parallel", 4))
+        self.gh.around = self.network
         self._running: dict[str, threading.Thread] = {}
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
@@ -86,6 +89,7 @@ class Orchestrator:
     def repo(self, full: str) -> Repo:
         if full not in self._repos:
             self._repos[full] = Repo(full, self.home, lambda: self.gh.token)
+            self._repos[full].around = self.git_wait
         return self._repos[full]
 
     def kill_switch(self) -> bool:
@@ -153,7 +157,12 @@ class Orchestrator:
         """Rolün kimliğiyle GitHub istemcisi (apps modu); bootstrap modunda operator istemcisi. PR'ı rolün App'i açar (F3):
         operator hesabı kendi açmadığı spec PR'ına Approve verebilir."""
         tok = self.role_token(role, repo)
-        return GitHub(tok) if tok else self.gh
+        return self.client(tok) if tok else self.gh
+
+    def client(self, token: str) -> GitHub:
+        gh = GitHub(token)
+        gh.around = self.network
+        return gh
 
     def comment(self, repo: str, number: int, body: str) -> None:
         self.gh.post(f"repos/{repo}/issues/{number}/comments", {"body": f"{MARK}\n{body}"})
@@ -188,7 +197,7 @@ class Orchestrator:
 
     def set_status(self, repo: str, sha: str, context: str, ok: bool, description: str, role: str | None = None) -> None:
         tok = self.role_token(role, repo) if role else None   # verdict'i rolün kendi kimliği yazar (apps modu)
-        (GitHub(tok) if tok else self.gh).post(f"repos/{repo}/statuses/{sha}", {"state": "success" if ok else "failure", "context": context, "description": description[:140]})
+        (self.client(tok) if tok else self.gh).post(f"repos/{repo}/statuses/{sha}", {"state": "success" if ok else "failure", "context": context, "description": description[:140]})
 
     def ci_run(self, repo: str, sha: str, workflow: str = "ci") -> dict | None:
         runs = self.gh.get(f"repos/{repo}/actions/runs", params={"head_sha": sha, "per_page": 50})["workflow_runs"]
@@ -205,15 +214,17 @@ class Orchestrator:
             def redirect_request(self, *a, **k):
                 return None
         req = urllib.request.Request(art["archive_download_url"], headers={"Authorization": f"Bearer {self.gh.token}", "User-Agent": "factory-policy"})
-        try:
-            urllib.request.build_opener(NoRedirect).open(req, timeout=60)
-            return False
-        except urllib.error.HTTPError as e:
-            loc = e.headers.get("Location")
-            if e.code not in (301, 302, 303, 307) or not loc:
+        with self.network():
+            try:
+                urllib.request.build_opener(NoRedirect).open(req, timeout=60)
                 return False
-        with urllib.request.urlopen(loc, timeout=120) as r:  # imzalı URL; Authorization gönderilmez
-            zipfile.ZipFile(io.BytesIO(r.read())).extractall(dest)
+            except urllib.error.HTTPError as e:
+                loc = e.headers.get("Location")
+                if e.code not in (301, 302, 303, 307) or not loc:
+                    return False
+            with urllib.request.urlopen(loc, timeout=120) as r:  # imzalı URL; Authorization gönderilmez
+                data = r.read()
+        zipfile.ZipFile(io.BytesIO(data)).extractall(dest)
         return True
 
     def dispatch_gate(self, wi: WorkItem, pr: int, full: str | None = None) -> None:
@@ -533,6 +544,32 @@ class Orchestrator:
         finally:
             self.turn.acquire()
 
+    @contextmanager
+    def exclusive(self):
+        """Bu blokta ağ beklenirken de sıra bırakılmaz: karar ile sonucu arasına başka bir iş giremez."""
+        self._mine.hold = getattr(self._mine, "hold", 0) + 1
+        try:
+            yield
+        finally:
+            self._mine.hold -= 1
+
+    @contextmanager
+    def git_wait(self):
+        if getattr(self._mine, "hold", 0):
+            yield
+        else:
+            with self.waiting():
+                yield
+
+    @contextmanager
+    def network(self):
+        """GitHub çağrısı: sıra bırakılır; aynı anda en çok `github_parallel` çağrı yapılır."""
+        if getattr(self._mine, "hold", 0) or getattr(self._mine, "paused", None) is None:
+            yield
+        else:
+            with self.waiting(), self._calls:
+                yield
+
     def run_agent_session(self, args: dict) -> sessions.SessionResult:
         with self._slots:
             return sessions.run_session(**args)
@@ -710,6 +747,13 @@ class Orchestrator:
 
     def look_around(self) -> bool:
         """Yeni intent'ler ve işe ait olmayan PR'lar. False: GitHub'a erişilemedi, bu tick atlanır."""
+        self._mine.paused = threading.Event()   # issue ve PR listeleri okunurken süren işler ilerler
+        try:
+            return self._look_around()
+        finally:
+            self._mine.paused = None
+
+    def _look_around(self) -> bool:
         try:
             self.discover()
         except Exception as e:   # ağ ya da GitHub'a erişim yok: süreç düşmez, bu tick atlanır; aynı hata ardı ardına bir kez yazılır
@@ -719,7 +763,8 @@ class Orchestrator:
             self._discover_error = err
             return False
         self._discover_error = ""
-        self.board.sync()   # yeni işin kartı, ilk session bitmeden görünür; kendi hatasını yakalar
+        with self.exclusive():
+            self.board.sync()   # yeni işin kartı, ilk session bitmeden görünür; kendi hatasını yakalar
         try:
             self.watch_untracked_prs()
         except Exception as e:
@@ -851,9 +896,15 @@ class Orchestrator:
         if not ahead:
             return False
         if (wi.state, wi.step) != (state, "queued"):
-            jobs = {w.data.get("change_id"): w.issue for w in self.store.all() if w.repo == wi.repo}
-            names = ", ".join(f"`{cap}` ({f'#{jobs[c]}' if c in jobs else c})" for c, cap in ahead.items())
-            self.comment(wi.repo, wi.issue, f"⏳ Aynı konuda süren bir iş var: {names}. Bu iş o bitince kendiliğinden sürer.")
+            jobs = {w.data.get("change_id"): w for w in self.store.all() if w.repo == wi.repo}
+            names = ", ".join(f"`{cap}` ({f'#{jobs[c].issue}' if c in jobs else c})" for c, cap in ahead.items())
+            dead = [c for c in ahead if c in jobs and jobs[c].state == "cancelled"]
+            held = [f"#{jobs[c].issue}" for c in ahead if c in jobs and jobs[c].state == "parked"]
+            self.comment(wi.repo, wi.issue, f"⏳ Aynı konuda süren bir iş var: {names}. Bu iş o bitince kendiliğinden sürer."
+                         + (f"\n\n⚠️ Şu change'lerin işi iptal edilmiş, ama change main'de duruyor: {', '.join(f'`openspec/changes/{c}/`' for c in dead)}. Bir insan PR'ıyla silinmeden bu iş ilerlemez." if dead else "")
+                         + (f"\n\n⚠️ Beklenen iş park edilmiş: {', '.join(held)}. O iş sürdürülmeden ya da kapatılmadan bu iş ilerlemez." if held else ""))
+            if dead or held:
+                self.label(wi.repo, wi.issue, add=["needs:technical"])
             self.label(wi.repo, wi.issue, remove=["needs:product"])
             self.store.transition(wi, state, "queued", "aynı capability'de süren iş: " + ", ".join(ahead))
         return True
@@ -922,7 +973,8 @@ class Orchestrator:
                    "`context/<repo>/` altında salt okunurdur (dosya listesi `input/context-tree.txt`). `repos` listesine ve `tasks.md`'ye yalnızca kodu değişecek "
                    "service repo'larını, bağımlı olunan önce gelecek sırayla yaz; görev numaraları repolar arasında tekrar etmez (ilk repo 1.x, ikinci 2.x). "
                    "Acceptance test'ler hub'dadır; hub'ı yalnızca kendi kodu değişecekse yaz.\n" if wi.data["multi"] else "")
-                + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma.\n" if existing else "")
+                + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma. "
+                   "`outbox/pr.md`'yi spec'in son hâline göre baştan yaz: PR açıklaması onunla değişir.\n" if existing else "")
                 + ("Bu change yazıldıktan sonra `repo/openspec/specs/` değişti. `MODIFIED` ve `REMOVED` bloklarını bugünkü spec metnine göre yeniden kur.\n" if stale else "")
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
@@ -951,9 +1003,11 @@ class Orchestrator:
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
+        body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
         if not wi.data.get("spec_pr"):
-            body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
             wi.data["spec_pr"] = self.open_pr(res.role, wi.repo, branch, f"spec: {issue['title']}", body)
+        elif res.pr_body:   # onaycı spec'in son hâlinin özetini okur
+            self.role_gh(res.role, wi.repo).patch(f"repos/{wi.repo}/pulls/{wi.data['spec_pr']}", {"body": body})
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
         if self.queued(wi, "intent"):
             return
@@ -1007,8 +1061,9 @@ class Orchestrator:
                 if wi.data.get("approval_audited") != sha:   # merge yeniden denenirse onay bir kez yazılır
                     self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha})
                     wi.data["approval_audited"] = sha
-                if self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
-                    self.store.save(wi)
+                with self.exclusive():   # aynı capability'deki iki spec art arda merge olmaz
+                    if not self.queued(wi, "spec") and self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
+                        self.store.save(wi)
                 return
             lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
             if lint and lint["state"] != "success" and self.queued(wi, "spec"):
@@ -1476,9 +1531,9 @@ class Orchestrator:
             own, previous = self.policy.role(role)["path_class"], self.pr_field(wi, full, "work_head")
             sha, files = self.repo(full).merge_base_into(
                 branch, "origin/main", f"main ile birleştir\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
-                (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f, own=own: own == "code" and table.classify(f) == own, token=self.role_token(role, full))
+                (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f, own=own: table.classify(f) in ((own, "test") if own == "code" else (own,)), token=self.role_token(role, full))
             if sha is None:
-                self.park(wi, f"{full} main'i ile conflict var ve dosyalar coder'ın yazabildiği yollar değil: {', '.join(files[:8])}. "
+                self.park(wi, f"{full} main'i ile conflict var ve dosyalar agent'ların yazabildiği yollar değil: {', '.join(files[:8])}. "
                               f"`{branch}` branch'inde çözüp push edin, sonra `resume` verin.")
                 return True
             self.set_pr_field(wi, full, "work_head", sha)
@@ -1490,10 +1545,17 @@ class Orchestrator:
             f"{f.split('/')[1]}: {', '.join(d['from_main'][:15])}" for f, d in done.items()) + ". Migration zinciri, ortak liste ve route gibi iki işin de dokunduğu yerlere bak."
         self.clear_wait(wi)
         if conflicts:
-            wi.data["todo"] = list(conflicts)
-            wi.data["feedback"] = wi.data["refreshed"] + "\n\nConflict işaretlerini (`<<<<<<<`, `=======`, `>>>>>>>`) çöz; iki işin davranışını da koru:\n" + "\n".join(
-                f"- {f.split('/')[1]}: {', '.join(files)}" for f, files in conflicts.items())
-            self.store.transition(wi, "build", "", "main ile birleştirildi, conflict coder'da")
+            def work(kind: str) -> dict:
+                rows = {f: got for f, files in conflicts.items() if (got := [x for x in files if (table.classify(x) == "code") == (kind == "code")])}
+                return rows and {"todo": list(rows), "feedback": wi.data["refreshed"] + "\n\nConflict işaretlerini (`<<<<<<<`, `=======`, `>>>>>>>`) çöz; iki işin davranışını da koru:\n"
+                                 + "\n".join(f"- {f.split('/')[1]}: {', '.join(files)}" for f, files in rows.items())}
+            code, tests = work("code"), work("test")
+            wi.data.update(tests or code)
+            if tests:   # önce testler; kodda da conflict varsa sonra coder
+                wi.data["after_tests"] = code or None
+                self.store.transition(wi, "verify", "test_fix", "main ile birleştirildi, testlerdeki conflict test writer'da")
+            else:
+                self.store.transition(wi, "build", "", "main ile birleştirildi, conflict coder'da")
         else:
             wi.data["feedback"] = ""
             self.store.transition(wi, "build", "ci", "main ile birleştirildi")
@@ -1553,11 +1615,14 @@ class Orchestrator:
                 at = "" if wi.data.get("gate_resumed") == head else "gate"
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
                                  + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
-            if len(left) == len(order) and (self.others_merging(wi) or self.refresh(wi)):
-                return
-            merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
+            with self.exclusive():   # güncellik kontrolü ile merge arasına başka işin merge'ü giremez
+                if len(left) == len(order) and (self.others_merging(wi) or self.refresh(wi)):
+                    return
+                merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
+                if merged:
+                    self.set_pr_field(wi, full, "merge_sha", merged)
+                    self.store.save(wi)
             if merged:
-                self.set_pr_field(wi, full, "merge_sha", merged)
                 if len(left) == 1:
                     return self.store.transition(wi, "merged_test", "", "PR set merge oldu" if self.multi(wi) else "work item PR'ı merge oldu")
                 self.dispatch_gate(wi, self.pr_field(wi, left[1], "work_pr"), left[1])
@@ -1577,8 +1642,9 @@ class Orchestrator:
             todo = wi.data["todo"] = wi.data.get("todo") or [wi.repo]
             full = todo[0]
             task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
-                    "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). Verifier ya da code reviewer testleri "
-                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) + self.behavior_note(wi) +
+                    "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). "
+                    + ("Testler main'e giren başka bir işin testleriyle çakıştı. " if "<<<<<<<" in wi.data.get("feedback", "") else "Verifier ya da code reviewer testleri aşağıdaki bulgularla reddetti. ") +
+                    "Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) + self.behavior_note(wi) +
                     f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
             res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
             if res is None:
@@ -1594,6 +1660,9 @@ class Orchestrator:
                 return self.store.save(wi)
             wi.data["feedback"] = ""
             self.clear_wait(wi)
+            if then := wi.data.pop("after_tests", None):
+                wi.data.update(then)
+                return self.store.transition(wi, "build", "", "testlerdeki conflict çözüldü, koddaki coder'da")
             return self.store.transition(wi, "build", "ci", f"testler düzeltildi ({new[:7]})")
         repo.sync()
         fy = self.factory_yaml(repo)
