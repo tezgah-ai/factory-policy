@@ -37,6 +37,7 @@ import yaml
 from checks import factory_yaml, tests_red
 from checks.common.delta import Effect, side_by_side, spec_effect
 from checks.common.github import GitHub, GitHubError
+from checks.common.paths import matches
 from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
@@ -1772,11 +1773,11 @@ class Orchestrator:
             self.store.save(wi)
             return True
         branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
-        behind = {}
+        behind, skip = {}, self.policy.limits["orchestrator"]["refresh_ignore"]
         for full in self.pr_set(wi):
             repo = self.repo(full)
             repo.sync()
-            if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if table.classify(f) not in ("spec", "archive") or f.startswith(f"openspec/changes/{wi.data['change_id']}/")]:
+            if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if not any(matches(g, f) for g in skip) and (table.classify(f) not in ("spec", "archive") or f.startswith(f"openspec/changes/{wi.data['change_id']}/"))]:
                 behind[full] = new
         if not behind:
             return False
