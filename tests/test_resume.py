@@ -71,6 +71,7 @@ def start(tmp_path, gh, state="spec", step="", **data):
     wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
     wi.data.update({"spec_pr": 2, "spec_head": SHA, "change_id": "x"} | data)
     o.store.transition(wi, state, step)
+    o.ahead = lambda wi: {}   # sahte GitHub'ın git uzağı yok; sıra test_side_by_side.py'de denenir
     return o
 
 

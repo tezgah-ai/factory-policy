@@ -1,0 +1,124 @@
+"""İşlerin yan yana ilerlemesi ve aynı capability'ye dokunan işlerin sıraya girmesi."""
+from __future__ import annotations
+
+import threading
+import time
+
+from orchestrator import sessions
+from orchestrator.machine import Orchestrator
+
+from .helpers import write
+from .test_multi_repo import API, HUB, advance_main, git, world  # noqa: F401
+from .test_orchestrator import FakeGH, orch
+from .test_resume import SHA, start
+
+
+def test_jobs_advance_while_another_job_waits_for_its_agent(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    monkeypatch.setattr(o, "look_around", lambda: True)
+    a, b = (o.store.create("p", "tezgah-ai/x", n, "sha") for n in (1, 2))
+    go, log = threading.Event(), []
+    monkeypatch.setattr(sessions, "run_session", lambda **k: go.wait(10) and k["n"])
+
+    def advance(wi):
+        assert o.turn.locked()
+        if wi.id == a.id and not log:
+            log.append("a başladı")
+            with o.waiting():
+                o.run_agent_session({"n": 1})
+            assert o.turn.locked()
+            log.append("a bitti")
+        elif wi.id == b.id:
+            log.append("b")
+    monkeypatch.setattr(o, "advance", advance)
+    o.tick()
+    o.tick()                       # a hâlâ agent'ını bekliyor: ikinci kez başlatılmaz, b ilerler
+    assert log == ["a başladı", "b", "b"] and set(o._running) == {a.id}
+    go.set()
+    o.join()
+    assert log[-1] == "a bitti" and not o._running and not o.turn.locked()
+
+
+def test_total_limit_counts_sessions_of_all_jobs(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    o._slots = threading.Semaphore(2)
+    monkeypatch.setattr(o, "look_around", lambda: True)
+    for n in range(5):
+        o.store.create("p", "tezgah-ai/x", n, "sha")
+    now, lock = {"n": 0, "max": 0}, threading.Lock()
+
+    def run(**k):
+        with lock:
+            now["n"] += 1
+            now["max"] = max(now["max"], now["n"])
+        time.sleep(0.1)
+        with lock:
+            now["n"] -= 1
+    monkeypatch.setattr(sessions, "run_session", run)
+
+    def advance(wi):
+        with o.waiting():
+            o.run_agent_session({})
+    monkeypatch.setattr(o, "advance", advance)
+    o.tick()
+    o.join()
+    assert now == {"n": 0, "max": 2}
+
+
+def test_failing_job_releases_the_turn(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    monkeypatch.setattr(o, "look_around", lambda: True)
+    wi = o.store.create("p", "tezgah-ai/x", 1, "sha")
+
+    def advance(w):
+        with o.waiting():
+            raise RuntimeError("koptu")
+    monkeypatch.setattr(o, "advance", advance)
+    o.tick()
+    o.join()
+    assert not o.turn.locked() and "koptu" in o.store.audit_rows(wi.id)[-1]["detail"]["error"]
+
+
+def spec_branch(tmp_path, wi, cap: str) -> None:
+    src = tmp_path / "src" / "conduit-hub"
+    git("fetch", "-q", str(tmp_path / "remotes" / f"{HUB}.git"), "main", cwd=src)
+    git("checkout", "-q", "-B", "s", "FETCH_HEAD", cwd=src)
+    write(src, {f"openspec/changes/mine/specs/{cap}/spec.md": "x\n"})
+    git("add", "-A", cwd=src)
+    git("commit", "-q", "-m", "spec", cwd=src)
+    git("push", "-q", "-f", str(tmp_path / "remotes" / f"{HUB}.git"), f"HEAD:refs/heads/wi/{wi.id}/spec", cwd=src)
+    git("checkout", "-q", "main", cwd=src)
+
+
+def test_second_job_on_same_capability_waits_without_agent(world, tmp_path, monkeypatch):  # noqa: F811
+    o, gh, first, seen = world
+    monkeypatch.setattr(o.repo(HUB), "sync", lambda real=o.repo(HUB).sync: o.repo(HUB).git("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*") if (o.repo(HUB).dir / ".git").is_dir() else real())
+    said, sent = [], []
+    monkeypatch.setattr(o, "comment", lambda repo, n, body: said.append(body))
+    monkeypatch.setattr(o, "label", lambda *a, **k: None)
+    monkeypatch.setattr(o, "dispatch_gate", lambda *a, **k: sent.append(a[1]))
+    wi = o.store.create("conduit", HUB, 2, "sha")
+    wi.data.update(change_id="mine", spec_pr=5, spec_head="abc")
+    spec_branch(tmp_path, wi, "version")          # ilk işin main'deki change'i de `version`'a dokunur
+    assert o.queued(wi, "intent") and wi.step == "queued" and "#1" in said[0]
+    for _ in range(3):
+        o.s_intent(wi, {})
+    assert len(said) == 1 and not sent and not seen      # beklerken ne agent ne kontrol
+    # başka capability'ye dokunan iş beklemez
+    other = o.store.create("conduit", HUB, 3, "sha")
+    other.data.update(change_id="mine", spec_pr=6)
+    spec_branch(tmp_path, other, "baska")
+    assert not o.queued(other, "intent")
+
+
+def test_job_leaving_the_queue_does_not_read_the_old_lint_result(tmp_path, monkeypatch):
+    o = start(tmp_path, FakeGH(), state="intent", step="queued")
+    wi = o.store.all()[0]
+    old = {"context": o.policy.identity["status_contexts"]["intent_lint"], "state": "failure", "created_at": "2020-01-01T00:00:00Z"}
+    monkeypatch.setattr(o, "status", lambda *a, **k: old)
+    monkeypatch.setattr(o, "stale_spec", lambda *a: False)
+    monkeypatch.setattr(o, "lint_failed", lambda *a: (_ for _ in ()).throw(AssertionError("eski sonuç okundu")))
+    o.s_intent(wi, {})
+    assert wi.step == "lint" and wi.data["spec_head"] == SHA
+    o.s_intent(wi, {})
+    assert wi.step == "lint"

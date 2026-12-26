@@ -53,7 +53,7 @@ class Store:
     def __init__(self, home: Path):
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.home / "factory.db")
+        self.db = sqlite3.connect(self.home / "factory.db", check_same_thread=False)   # erişimi Orchestrator.turn sıralar
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.audit_file = self.home / "audit.jsonl"

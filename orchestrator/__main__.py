@@ -48,6 +48,8 @@ def cmd_run(o: Orchestrator, a) -> int:
         print(f"önceki süreçten kalan {n} agent container'ı durduruldu")
     while True:
         o.tick()
+        if a.once or a.until_idle:
+            o.join()
         active = o.store.all(active_only=True)
         if a.once or (a.until_idle and all(w.state == "parked" or w.step == "waiting_answer" or (w.state == "spec" and w.step == "" and not w.data.get("regate")) for w in active)):
             break

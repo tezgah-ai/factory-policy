@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +28,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -71,6 +73,11 @@ class Orchestrator:
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
         self._runner_down = False
+        # İşler yan yana ilerler: veritabanı, git ve GitHub yalnızca sırayı tutan thread'indir; agent koşarken sıra bırakılır.
+        self.turn = threading.Lock()
+        self._mine = threading.local()
+        self._slots = threading.Semaphore(self.policy.limits["session"].get("total", 1))
+        self._running: dict[str, threading.Thread] = {}
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
@@ -510,15 +517,37 @@ class Orchestrator:
     def factory_yaml(self, repo: Repo) -> dict:
         return yaml.safe_load(repo.git("show", "origin/main:factory.yaml"))
 
+    @contextmanager
+    def waiting(self):
+        """Agent beklenirken sırayı öteki işlere bırakır; sıra bu thread'de değilse (tek işli çağrı) bir şey yapmaz."""
+        paused = getattr(self._mine, "paused", None)
+        if paused is None:
+            yield
+            return
+        self.turn.release()
+        paused.set()
+        try:
+            yield
+        finally:
+            self.turn.acquire()
+
+    def run_agent_session(self, args: dict) -> sessions.SessionResult:
+        with self._slots:
+            return sessions.run_session(**args)
+
     def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *, optional: bool = False, **kw) -> sessions.SessionResult | None:
         """Bir agent session'ı çalıştırır. Budget cap ve kill switch burada uygulanır.
         optional: session başarısız olursa iş park edilmez ve yeniden denenmez (observe adımları: holdout)."""
         args = self.session_start(wi, role, task, inputs, branch, optional=optional, **kw)
-        return None if args is None else self.session_end(wi, sessions.run_session(**args), optional)
+        if args is None:
+            return None
+        with self.waiting():
+            res = self.run_agent_session(args)
+        return self.session_end(wi, res, optional)
 
     def parallel(self, wi: WorkItem, jobs: list[dict]) -> list[sessions.SessionResult | None]:
         """Bir işin birbirinden bağımsız session'larını aynı anda çalıştırır; sonuçlar `jobs` sırasındadır.
-        Yalnızca agent'ın kendisi thread'de koşar: git fetch, audit log, maliyet ve GitHub yazımı ana thread'de kalır."""
+        Yalnızca agent'ın kendisi thread'de koşar: git fetch, audit log, maliyet ve GitHub yazımı işin thread'inde kalır."""
         width = self.policy.limits["session"].get("parallel", 1)
         if width <= 1 or len(jobs) == 1:
             return [self.session(wi, **j) for j in jobs]
@@ -527,12 +556,15 @@ class Orchestrator:
 
         def work(args: dict) -> sessions.SessionResult:
             try:
-                return sessions.run_session(**args)
+                return self.run_agent_session(args)
             except Exception as e:   # bir session'ın hatası ötekilerin sonucunu düşürmez
                 return sessions.SessionResult(args["role_name"], False, error=f"{type(e).__name__}: {e}"[:500])
         with ThreadPoolExecutor(max_workers=width) as pool:
             running = {pool.submit(work, args): i for i, args in ready.items()}
-            for f in as_completed(running):
+            done = as_completed(running)
+            for _ in running:
+                with self.waiting():
+                    f = next(done)
                 out[running[f]] = self.session_end(wi, f.result(), jobs[running[f]].get("optional", False))
         return out
 
@@ -652,6 +684,24 @@ class Orchestrator:
 
     # --- tick --------------------------------------------------------------------------
     def tick(self) -> None:
+        with self.turn:
+            if not self.look_around():
+                return
+            active = self.store.all(active_only=True)
+        for wi in active:
+            if wi.id in self._running:   # önceki tick'te başlayan session'ı sürüyor
+                continue
+            paused = threading.Event()   # iş bu tur için bitti ya da agent'ını bekliyor
+            t = threading.Thread(target=self.step_job, args=(wi.id, paused), name=wi.id, daemon=True)
+            self._running[wi.id] = t
+            t.start()
+            paused.wait()
+        with self.turn:
+            self.board.sync()
+            self.records.publish()   # kendi hatasını yakalar
+
+    def look_around(self) -> bool:
+        """Yeni intent'ler ve işe ait olmayan PR'lar. False: GitHub'a erişilemedi, bu tick atlanır."""
         try:
             self.discover()
         except Exception as e:   # ağ ya da GitHub'a erişim yok: süreç düşmez, bu tick atlanır; aynı hata ardı ardına bir kez yazılır
@@ -659,20 +709,33 @@ class Orchestrator:
             if err != self._discover_error:
                 self.store.audit(None, "orchestrator", "error", {"where": "discover", "error": err})
             self._discover_error = err
-            return
+            return False
         self._discover_error = ""
         self.board.sync()   # yeni işin kartı, ilk session bitmeden görünür; kendi hatasını yakalar
         try:
             self.watch_untracked_prs()
         except Exception as e:
             self.store.audit(None, "orchestrator", "error", {"where": "watch_untracked_prs", "error": f"{type(e).__name__}: {e}"[:500]})
-        for wi in self.store.all(active_only=True):
+        return True
+
+    def step_job(self, wid: str, paused: threading.Event) -> None:
+        """Bir işi kendi thread'inde bir adım ilerletir. Session dışında sıra hep bu thread'dedir, yani işler birbirini yarıda görmez."""
+        with self.turn:
+            self._mine.paused = paused
+            wi = self.store.get(wid)
             try:
                 self.advance(wi)
-            except Exception as e:  # tek işin hatası döngüyü durdurmaz; görünür olur
-                self.store.audit(wi.id, "orchestrator", "error", {"state": f"{wi.state}/{wi.step}", "error": f"{type(e).__name__}: {e}"[:500]})
-        self.board.sync()
-        self.records.publish()   # kendi hatasını yakalar
+            except Exception as e:  # tek işin hatası ötekileri durdurmaz; görünür olur
+                self.store.audit(wid, "orchestrator", "error", {"state": f"{wi.state}/{wi.step}", "error": f"{type(e).__name__}: {e}"[:500]})
+            finally:
+                self._mine.paused = None
+                self._running.pop(wid, None)
+        paused.set()
+
+    def join(self) -> None:
+        """Süren session'ların bitmesini bekler (`run --once` ve testler)."""
+        while running := list(self._running.values()):
+            running[0].join()
 
     def advance(self, wi: WorkItem) -> None:
         issue = self.gh.get(f"repos/{wi.repo}/issues/{wi.issue}")
@@ -754,8 +817,37 @@ class Orchestrator:
                 out.append(c)
         return out
 
+    def ahead(self, wi: WorkItem) -> dict[str, str]:
+        """Bu işin spec'iyle aynı capability'ye dokunan, main'deki arşivlenmemiş change'ler: {change: capability}."""
+        repo = self.repo(wi.repo)
+        repo.sync()
+        touched = re.compile(r"openspec/changes/([^/]+)/specs/([^/]+)/")
+        mine = {m[2] for f in repo.files(f"origin/wi/{wi.id}/spec") if (m := touched.match(f)) and m[1] == wi.data["change_id"]}
+        return {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
+
+    def queued(self, wi: WorkItem, state: str) -> bool:
+        """Aynı capability'de tek change sürer: önce başlayan iş arşivlenene kadar bu iş agent harcamadan bekler. True: bekliyor."""
+        ahead = self.ahead(wi)
+        if not ahead:
+            return False
+        if (wi.state, wi.step) != (state, "queued"):
+            jobs = {w.data.get("change_id"): w.issue for w in self.store.all() if w.repo == wi.repo}
+            names = ", ".join(f"`{cap}` ({f'#{jobs[c]}' if c in jobs else c})" for c, cap in ahead.items())
+            self.comment(wi.repo, wi.issue, f"⏳ Aynı konuda süren bir iş var: {names}. Bu iş o bitince kendiliğinden sürer.")
+            self.label(wi.repo, wi.issue, remove=["needs:product"])
+            self.store.transition(wi, state, "queued", "aynı capability'de süren iş: " + ", ".join(ahead))
+        return True
+
     def s_intent(self, wi: WorkItem, issue: dict) -> None:
         branch = f"wi/{wi.id}/spec"
+        if wi.step == "queued":
+            if self.queued(wi, "intent"):
+                return
+            if self.stale_spec(wi, self.repo(wi.repo)):   # beklenen iş aynı capability'nin spec'ini değiştirdi
+                return self.store.transition(wi, "intent", "", "beklenen iş bitti, spec güncel hâle göre yazılıyor")
+            self.dispatch_gate(wi, wi.data["spec_pr"])
+            self.clear_wait(wi)
+            return self.store.transition(wi, "intent", "lint", "beklenen iş bitti")
         if wi.step == "waiting_answer":
             new = self.human_comments(wi, wi.data.get("asked_after", 0))
             if new:
@@ -768,7 +860,8 @@ class Orchestrator:
             if self.regate(wi, wi.data["spec_pr"]):
                 return
             st = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
-            if st is None:
+            since = wi.data.get("gate_dispatched")
+            if st is None or (since and st.get("created_at") and ts(st["created_at"]) < ts(since).replace(microsecond=0)):   # sıradan çıkan iş eski sonucu okumaz
                 if self.waited_too_long(wi, "lint"):
                     self.park(wi, "intent-lint sonucu beklenen sürede gelmedi (factory-checks workflow'una bakın)", resume_at="lint")
                 else:
@@ -784,6 +877,8 @@ class Orchestrator:
                 self.comment(wi.repo, wi.issue, f"📝 Spec hazır: #{wi.data['spec_pr']}. **Nokta 1 onayı bekleniyor.**\n\n"
                              f"- Onaylamak için PR'da {how}.\n"
                              f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn)
+                return
+            if self.queued(wi, "intent"):   # öteki iş, kontrol istendikten sonra main'e girmiş
                 return
             fb = self.gate_comment(wi.repo, wi.data["spec_pr"], sha) or st.get("description", "")
             self.lint_failed(wi, fb)
@@ -841,6 +936,8 @@ class Orchestrator:
             body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
             wi.data["spec_pr"] = self.open_pr(res.role, wi.repo, branch, f"spec: {issue['title']}", body)
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
+        if self.queued(wi, "intent"):
+            return
         self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
         self.clear_wait(wi)
         self.store.transition(wi, "intent", "lint", f"spec push edildi ({sha[:7]})")
@@ -871,6 +968,12 @@ class Orchestrator:
         if pr["state"] == "closed":
             return self.store.transition(wi, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
         cmd = self.policy.identity["approve_command"]
+        if wi.step == "queued":   # onay duruyor; spec bayatladıysa aşağıdaki intent-lint yolu yeniden yazdırır ve yeni onay ister
+            if self.queued(wi, "spec"):
+                return
+            self.dispatch_gate(wi, pr_no)
+            self.clear_wait(wi)
+            return self.store.transition(wi, "spec", "gate", "beklenen iş bitti")
         if wi.step == "gate":
             ok = self.gate_ok(wi, sha, pr_no)
             green = self.checks_green(wi.repo, sha)
@@ -889,6 +992,8 @@ class Orchestrator:
                     self.store.save(wi)
                 return
             lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
+            if lint and lint["state"] != "success" and self.queued(wi, "spec"):
+                return
             if lint and lint["state"] != "success":   # onaydan sonra main'deki spec değişmiş olabilir: change yeniden yazılır ve yeni onay ister
                 fb = self.gate_comment(wi.repo, pr_no, sha) or lint.get("description", "")
                 self.lint_failed(wi, fb)
@@ -922,6 +1027,8 @@ class Orchestrator:
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"] = when, ev["user"]["login"]
                 wi.data.pop("regate", None)
+                if self.queued(wi, "spec"):
+                    return
                 self.dispatch_gate(wi, pr_no)
                 self.clear_wait(wi)
                 return self.store.transition(wi, "spec", "gate", f"onay: {ev['user']['login']}")
