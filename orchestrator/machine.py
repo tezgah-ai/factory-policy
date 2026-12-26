@@ -74,6 +74,7 @@ class Orchestrator:
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
         self._runner_down = False
+        self._runner_retry = 0.0
         # İşler yan yana ilerler: veritabanı, git ve GitHub yalnızca sırayı tutan thread'indir; agent koşarken sıra bırakılır.
         self.turn = threading.Lock()
         self._mine = threading.local()
@@ -586,6 +587,8 @@ class Orchestrator:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
         lim = self.policy.limits["session"]
+        if time.time() < self._runner_retry:   # az önce container hazırlanamadı; kısa bir ara verilir
+            return None
         if lim["runner"] == "docker" and not container.available():
             if not self._runner_down:   # Docker kapalı: iş hata saymadan bekler, bir kez yazılır
                 self._runner_down = True
@@ -604,6 +607,10 @@ class Orchestrator:
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
                                                            "seconds": res.seconds, "error": res.error, "total_cost_usd": round(wi.cost_usd, 4)})
+        if res.infra:   # agent hiç çalışamadı ya da çıktısı alınamadı: iş hata saymadan bekler ve yeniden dener
+            self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
+            self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
+            return None
         if not res.ok and optional:
             return None
         if not res.ok:

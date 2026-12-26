@@ -8,6 +8,7 @@ session:
   max_turns: 80
   runner: docker                # docker: egress'i sınırlı container; local: doğrudan operator makinesi (izolasyon yok, komut çalıştırma kapalı)
   run_tests: [coder]            # `factory-test` komutunu alan roller; yalnızca docker'da ve projects.yaml'da agent_tests yazılı repolarda
+  runner_retry_seconds: 60      # container hazırlanamazsa (Docker sorunu) yeni session bu kadar bekler; iş başarısız sayılmaz
   total: 4                      # bütün işlerde aynı anda koşan en çok session; işler yan yana ilerler. 1: aynı anda tek session
   container:
     memory: 3g
