@@ -59,7 +59,7 @@ Sistem ... yapmalıdır (SHALL).
 ```
 
 - Yeni davranış `ADDED Requirements` ile yazılır. Mevcut davranış değişiyorsa aşağıdaki bölümler de kullanılır:
-  - `## MODIFIED Requirements`: `openspec/specs/<capability>/spec.md`'deki gereksinimin **bütün bloğunu** aynı adla kopyala ve yalnızca değişmesi gerekeni değiştir. Değişmeyen senaryolar kelimesi kelimesine aynı kalır; hiçbirini atlama. Değişen senaryo ID'sini korur. Aynı gereksinime yeni senaryo da eklenebilir (yeni ID ile).
+  - `## MODIFIED Requirements`: `openspec/specs/<capability>/spec.md`'deki gereksinimin **bütün bloğunu** aynı adla kopyala ve yalnızca değişmesi gerekeni değiştir. Değişmeyen senaryolar kelimesi kelimesine aynı kalır; hiçbirini atlama. Değişen senaryo ID'sini **ve başlık satırını** korur (OpenSpec başlığı farklı olan senaryoyu silinmiş sayar); başlık artık yanlışsa gereksinimi `REMOVED` yaz, yeni adlı bir gereksinim altında aynı ID ile `ADDED` yaz. Aynı gereksinime yeni senaryo da eklenebilir (yeni ID ile).
   - `## REMOVED Requirements`: gereksinimin tamamı kalkıyorsa `### Requirement: <ad>` ve altına `**Reason**: ...` ile `**Migration**: ...` satırları.
   - Bir gereksinimin **yalnızca bazı senaryoları** kalkıyorsa: gereksinimi `REMOVED` yaz, kalan senaryoları aynı ID ve aynı metinle, yeni adlı bir gereksinim altında `ADDED` yaz.
   - `## RENAMED Requirements`: ``- FROM: `### Requirement: <eski ad>` `` ve ``- TO: `### Requirement: <yeni ad>` ``.
