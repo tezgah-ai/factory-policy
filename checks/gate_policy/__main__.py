@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,8 +53,34 @@ def _basic(token: str) -> str:
     return base64.b64encode(f"x-access-token:{token}".encode()).decode()
 
 
-def commit_files(gh: GitHub, repo: str, c: dict) -> list[dict]:
-    """Commit'in dokunduğu dosyalar. Merge commit'te yalnızca iki parent'tan da farklı olan dosyalar."""
+def mechanical(tree: Path, sha: str, parents: list[str], names: list[str]) -> set[str]:
+    """Merge commit'te içeriği git'in kendi birleştirmesiyle aynı olan dosyalar: iki dal aynı dosyanın farklı yerlerine dokunmuş ya da
+    conflict işaretleriyle bırakılmıştır, içeriği kimse yazmamıştır. Birleştirme burada yeniden hesaplanır; hesaplanamazsa boş küme döner."""
+    def run(*a: str) -> str:
+        r = subprocess.run(["git", *a], cwd=tree, capture_output=True)
+        if r.returncode not in (0, 1):
+            raise OSError(r.stderr.decode("utf-8", "replace")[:300])
+        return r.stdout.decode("utf-8", "replace")
+
+    def text(rev: str, name: str) -> list[str]:   # işaretlerin yanındaki dal adı önemsizdir
+        return [re.sub(r"^(<{7}|>{7}|\|{7}) .*", r"\1", ln) for ln in run("show", f"{rev}:{name}").split("\n")]
+    try:
+        merged = run("merge-tree", "--write-tree", *parents).split("\n", 1)[0].strip()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", merged):
+            return set()
+    except OSError:
+        return set()
+    out = set()
+    for n in names:
+        try:
+            out |= {n} if text(merged, n) == text(sha, n) else set()
+        except OSError:   # dosya iki taraftan birinde yok
+            pass
+    return out
+
+
+def commit_files(gh: GitHub, repo: str, c: dict, tree: Path | None = None) -> list[dict]:
+    """Commit'in dokunduğu dosyalar. Merge commit'te yalnızca iki parent'tan da farklı olan ve git'in kendi birleştirmesinden ayrılan dosyalar."""
     parents = [p["sha"] for p in c["parents"]]
     sha = c["sha"]
     if len(parents) < 2:
@@ -64,6 +91,8 @@ def commit_files(gh: GitHub, repo: str, c: dict) -> list[dict]:
         cmp_ = gh.get(f"repos/{repo}/compare/{p}...{sha}")
         sets.append({f["filename"]: f for f in cmp_.get("files", [])})
     both = set(sets[0]) & set(sets[1])
+    if both and tree:
+        both -= mechanical(tree, sha, parents, sorted(both))
     return [{"filename": n, "status": sets[0][n]["status"]} for n in sorted(both)]
 
 
@@ -103,7 +132,6 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     shas = [c["sha"] for c in raw]
     same_repo = (pr["head"].get("repo") or {}).get("full_name") == repo
     who = pushers(gh, repo, pr["head"]["ref"], shas) if same_repo and shas else {}
-    commits = [Commit(c["sha"], c["commit"]["message"], [p["sha"] for p in c["parents"]], commit_files(gh, repo, c), who.get(c["sha"])) for c in raw]
     reviews = gh.paginate(f"repos/{repo}/pulls/{number}/reviews")
     statuses: dict[str, dict] = {}
     for s in gh.paginate(f"repos/{repo}/commits/{pr['head']['sha']}/statuses"):
@@ -111,6 +139,7 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     token = gh.token
     head_repo = (pr["head"].get("repo") or {}).get("full_name") or repo
     pr_dir = checkout(head_repo, pr["head"]["sha"], workdir / f"pr-{number}", token)
+    commits = [Commit(c["sha"], c["commit"]["message"], [p["sha"] for p in c["parents"]], commit_files(gh, repo, c, pr_dir), who.get(c["sha"])) for c in raw]
     base_sha = gh.get(f"repos/{repo}/branches/{pr['base']['ref']}")["commit"]["sha"]
     base_dir = checkout(repo, base_sha, workdir / f"base-{number}", token)
     data = PRData(repo, number, pr, files, commits, reviews, statuses, pr_dir, base_dir, kill_switch)
