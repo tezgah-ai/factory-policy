@@ -80,6 +80,33 @@ class Repo:
     def changed_files(self, base: str, head: str) -> list[str]:
         return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
 
+    def merge_base_into(self, branch: str, base_ref: str, message: str, author: tuple[str, str], may_conflict, token: str | None = None) -> tuple[str | None, list[str]]:
+        """base_ref'i branch'e merge edip push eder -> (sha, conflict'li dosyalar). Conflict'li dosyaların hepsi `may_conflict`'ten
+        geçerse işaretleriyle commit'lenir (coder çözer); geçmezse hiçbir şey push edilmez ve sha None döner."""
+        wt = self.dir.parent / (self.dir.name + "__wt")
+        if wt.exists():
+            self.git("worktree", "remove", "--force", str(wt), check=False)
+            shutil.rmtree(wt, ignore_errors=True)
+        self.git("worktree", "prune")
+        self.git("worktree", "add", "-q", "--detach", str(wt), f"origin/{branch}")
+        who = ("-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}")
+        try:
+            self.git(*who, "merge", "-q", "--no-ff", "--no-commit", base_ref, cwd=wt, check=False)
+            if not self.git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=wt, check=False).strip():
+                raise GitError(f"{base_ref} {branch} branch'ine merge edilemedi")
+            conflicts = [f for f in self.git("diff", "--name-only", "--diff-filter=U", "-z", cwd=wt).split("\0") if f]
+            if not all(may_conflict(f) for f in conflicts):
+                return None, conflicts
+            self.git("add", "-A", cwd=wt)
+            self.git(*who, "commit", "-q", "-m", message, cwd=wt)
+            sha = self.git("rev-parse", "HEAD", cwd=wt).strip()
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", cwd=wt, auth=True, token=token)
+            self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", auth=True)
+            return sha, conflicts
+        finally:
+            self.git("worktree", "remove", "--force", str(wt), check=False)
+            shutil.rmtree(wt, ignore_errors=True)
+
     def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None,
                         refresh: bool = False) -> str | None:
         """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,

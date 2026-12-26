@@ -691,7 +691,10 @@ class Orchestrator:
                 self.clear_wait(wi)
                 self.intervention(wi, "resume", ev.get("actor"), ev.get("created_at", ""))
                 state = wi.parked_from or "intent"
-                self.store.transition(wi, state, self.resume_step(wi, state), "resume")
+                step = self.resume_step(wi, state)
+                if not step:   # adım baştan koşuyor: önceki inceleme taşınmaz
+                    wi.data.pop("reviewed", None)
+                self.store.transition(wi, state, step, "resume")
             return
         if self.kill_switch():
             return  # hiçbir session başlamaz, hiçbir PR merge olmaz
@@ -783,6 +786,7 @@ class Orchestrator:
                              f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn)
                 return
             fb = self.gate_comment(wi.repo, wi.data["spec_pr"]) or st.get("description", "")
+            self.lint_failed(wi, fb)
             if self.bump(wi, "intent", "intent-lint başarısız. Rapor:\n\n" + fb):
                 self.store.transition(wi, "intent", "", "intent-lint başarısız")
             return
@@ -841,6 +845,11 @@ class Orchestrator:
         self.clear_wait(wi)
         self.store.transition(wi, "intent", "lint", f"spec push edildi ({sha[:7]})")
 
+    def lint_failed(self, wi: WorkItem, report: str) -> None:
+        """Spec'in hangi kurallardan döndüğü audit log'a yazılır; PR yorumu sonraki koşuda üzerine yazıldığı için orada kalmaz."""
+        rows = re.findall(r"^\| ❌ \| `([\w-]+)` \| (.*?) \|", report.partition("intent-lint: ")[2], re.M)
+        self.store.audit(wi.id, "orchestrator", "intent_lint.failed", {"sha": wi.data.get("spec_head", ""), "rules": [{"rule": r, "message": m[:300]} for r, m in rows]})
+
     def gate_comment(self, repo: str, pr: int) -> str:
         for c in self.gh.paginate(f"repos/{repo}/issues/{pr}/comments"):
             if "<!-- factory:gate-policy -->" in (c["body"] or ""):
@@ -877,7 +886,9 @@ class Orchestrator:
                 return
             lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
             if lint and lint["state"] != "success":   # onaydan sonra main'deki spec değişmiş olabilir: change yeniden yazılır ve yeni onay ister
-                if self.bump(wi, "intent", "Onaydan sonra intent-lint başarısız oldu. Rapor:\n\n" + self.gate_comment(wi.repo, pr_no)):
+                fb = self.gate_comment(wi.repo, pr_no)
+                self.lint_failed(wi, fb)
+                if self.bump(wi, "intent", "Onaydan sonra intent-lint başarısız oldu. Rapor:\n\n" + fb):
                     self.comment(wi.repo, wi.issue, f"↩️ Onaydan sonra `intent-lint` başarısız oldu ({lint.get('description', '')}); spec yeniden yazılıyor ve yeni onay isteyecek.")
                     self.label(wi.repo, wi.issue, remove=["needs:product"])
                     self.store.transition(wi, "intent", "", "onaydan sonra intent-lint başarısız")
@@ -1231,6 +1242,8 @@ class Orchestrator:
                     fb += f"\n\nPreview environment ayağa kalkmadı: {s['preview'].get('steps')}"
             except Exception:
                 fb += "\n\n(ci-summary.json okunamadı; CI job'ı raporlardan önce başarısız olmuş olabilir.)"
+            if wi.data.get("refreshed"):
+                fb = wi.data["refreshed"] + "\n\n" + fb
             # unit test'i kırmızı olan repolar düzeltilir; yalnızca acceptance kırmızıysa hangi repo olduğu bilinmez
             wi.data["todo"] = [r for r in red if r in self.code_repos(wi) and r != wi.repo] or list(self.code_repos(wi))
             if self.bump(wi, "build", fb):
@@ -1312,6 +1325,63 @@ class Orchestrator:
     def code_repos(self, wi: WorkItem) -> list[str]:
         return wi.data.get("code_repos") or [wi.repo]
 
+    # --- güncel main ----------------------------------------------------------------------------
+    def refresh(self, wi: WorkItem) -> bool:
+        """İş yazılırken main'e başka bir işin kodu ya da testi girdiyse main'i işin branch'ine merge eder; CI ve birleşik acceptance
+        ikisini birlikte sınar. True: iş başka adıma geçti. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
+        behind = {}
+        for full in self.pr_set(wi):
+            repo = self.repo(full)
+            repo.sync()
+            if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if table.classify(f) not in ("spec", "archive")]:
+                behind[full] = new
+        if not behind:
+            return False
+        if not self.bump(wi, "refresh", "main iş sürerken yeniden değişti: " + ", ".join(behind)):
+            return True
+        done, conflicts = {}, {}
+        for full, new in behind.items():
+            role = "coder" if full in self.code_repos(wi) else "test-writer"
+            own, previous = self.policy.role(role)["path_class"], self.pr_field(wi, full, "work_head")
+            sha, files = self.repo(full).merge_base_into(
+                branch, "origin/main", f"main ile birleştir\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
+                (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f, own=own: own == "code" and table.classify(f) == own, token=self.role_token(role, full))
+            if sha is None:
+                self.park(wi, f"{full} main'i ile conflict var ve dosyalar coder'ın yazabildiği yollar değil: {', '.join(files[:8])}. "
+                              f"`{branch}` branch'inde çözüp push edin, sonra `resume` verin.")
+                return True
+            self.set_pr_field(wi, full, "work_head", sha)
+            done[full] = {"sha": sha, "previous": previous, "from_main": new[:50], "conflicts": files}
+            if files:
+                conflicts[full] = files
+        self.store.audit(wi.id, "orchestrator", "branch.refreshed", {"repos": done})
+        wi.data["refreshed"] = "Bu branch az önce main ile birleştirildi; main'e başka bir iş girmişti. Oradan gelen dosyalar: " + "; ".join(
+            f"{f.split('/')[1]}: {', '.join(d['from_main'][:15])}" for f, d in done.items()) + ". Migration zinciri, ortak liste ve route gibi iki işin de dokunduğu yerlere bak."
+        self.clear_wait(wi)
+        if conflicts:
+            wi.data["todo"] = list(conflicts)
+            wi.data["feedback"] = wi.data["refreshed"] + "\n\nConflict işaretlerini (`<<<<<<<`, `=======`, `>>>>>>>`) çöz; iki işin davranışını da koru:\n" + "\n".join(
+                f"- {f.split('/')[1]}: {', '.join(files)}" for f, files in conflicts.items())
+            self.store.transition(wi, "build", "", "main ile birleştirildi, conflict coder'da")
+        else:
+            wi.data["feedback"] = ""
+            self.store.transition(wi, "build", "ci", "main ile birleştirildi")
+        return True
+
+    def fingerprint(self, wi: WorkItem) -> dict[str, str]:
+        """İşin main'e göre değişikliğinin özeti; satır numaraları sayılmaz. Aynı kaldıysa önceki inceleme geçerlidir."""
+        out = {}
+        for full in self.pr_set(wi):
+            text = self.repo(full).diff("origin/main", self.pr_field(wi, full, "work_head"), ["."])
+            out[full] = hashlib.sha256("\n".join(ln for ln in text.splitlines() if not ln.startswith(("index ", "@@ "))).encode()).hexdigest()
+        return out
+
+    def others_merging(self, wi: WorkItem) -> bool:
+        """Aynı projede PR set'inin yalnızca bir kısmı merge olmuş, ilerleyen başka bir iş var mı."""
+        return any(o.id != wi.id and o.project == wi.project and o.state == "verify" and 0 < sum(bool(self.pr_field(o, r, "merge_sha")) for r in self.pr_set(o)) < len(self.pr_set(o))
+                   for o in self.store.all(active_only=True))
+
     # --- verify ----------------------------------------------------------------------------
     def s_verify(self, wi: WorkItem, issue: dict) -> None:
         branch, sha, pr_no = f"wi/{wi.id}/work", wi.data["work_head"], wi.data["work_pr"]
@@ -1353,6 +1423,8 @@ class Orchestrator:
                 at = "" if wi.data.get("gate_resumed") == head else "gate"
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
                                  + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
+            if len(left) == len(order) and (self.others_merging(wi) or self.refresh(wi)):
+                return
             merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
             if merged:
                 self.set_pr_field(wi, full, "merge_sha", merged)
@@ -1396,6 +1468,15 @@ class Orchestrator:
         repo.sync()
         fy = self.factory_yaml(repo)
         table = self.policy.path_table(fy)
+        if self.refresh(wi):   # reviewer'lar eskimiş bir branch'i incelemez
+            return
+        mark = self.fingerprint(wi)
+        if wi.data.get("reviewed") == mark:   # main ile birleştirme işin değişikliğini değiştirmedi
+            for role in ("verifier", "code-reviewer"):
+                for r in order:
+                    self.set_status(r, self.pr_field(wi, r, "work_head"), ctx[role], True, "değişiklik aynı; önceki inceleme geçerli", role=role)
+            self.store.audit(wi.id, "orchestrator", "verdict.carried", {"heads": {r: self.pr_field(wi, r, "work_head") for r in order}})
+            return self.verified(wi, left[0], sha)
         results = self.results(wi, "verify")
         if results is None:
             return
@@ -1447,11 +1528,8 @@ class Orchestrator:
             if not passed:
                 failures.append((role, v))
         if not failures:
-            self.clear_wait(wi)
-            if (wi.data.get("holdout") or {}).get("run_sha") == sha:
-                return self.store.transition(wi, "verify", "holdout", "verifier ve code reviewer geçti; holdout raporu bekleniyor")
-            self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
-            return self.store.transition(wi, "verify", "gate", "verifier ve code reviewer geçti")
+            wi.data["reviewed"] = mark
+            return self.verified(wi, left[0], sha)
         fb = "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
             f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in v["findings"]) for role, v in failures)
         targets = {f.get("target", "code") for _, v in failures for f in v["findings"]}
@@ -1467,6 +1545,13 @@ class Orchestrator:
         wi.data["todo"] = [r for r in hit if r in self.code_repos(wi)] or list(self.code_repos(wi))
         if self.bump(wi, "build", fb):
             self.store.transition(wi, "build", "", "verify reddi")
+
+    def verified(self, wi: WorkItem, first: str, sha: str) -> None:
+        self.clear_wait(wi)
+        if (wi.data.get("holdout") or {}).get("run_sha") == sha:
+            return self.store.transition(wi, "verify", "holdout", "verifier ve code reviewer geçti; holdout raporu bekleniyor")
+        self.dispatch_gate(wi, self.pr_field(wi, first, "work_pr"), first)
+        self.store.transition(wi, "verify", "gate", "verifier ve code reviewer geçti")
 
     # --- merged_test → deployed_test → archive ---------------------------------------------------
     def s_merged_test(self, wi: WorkItem, issue: dict) -> None:

@@ -66,6 +66,7 @@ Sistem ... yapmalıdır (SHALL).
   - Bir capability'nin bütün gereksinimlerini kaldırma; bunu `blocked` ile bildir.
 - `intent.yaml`'daki `behavior_changes`, delta'nın metnini değiştirdiği (`modified`) ya da kaldırdığı (`removed`) senaryoların tam listesidir. Değişmeden taşınan senaryoyu yazma.
 - Her gereksinim metni `SHALL` ya da `MUST` içerir ve en az bir senaryo taşır.
+- Gereksinim metni (başlık ile ilk senaryo arası) **en çok 450 karakterdir**; uzununu OpenSpec reddeder. Metin tek davranışı söyler; örnekler, kenar durumlar ve hata cevapları senaryolara gider. Sığmıyorsa gereksinimi ikiye böl. `MODIFIED` ile kopyaladığın eski metin de bu sınıra uyar.
 - Senaryo ID'si `AC-<capability>-<NNN>` biçimindedir (üç haneli sayı). Capability parçası klasör adıyla aynıdır. Yeni bir senaryoya, repoda daha önce kullanılmış bir ID'yi (arşiv dahil) verme; mevcut capability'de numaralar kaldığı yerden devam eder.
 - Her senaryo en az bir `THEN` satırı taşır. Her `THEN`/`AND` satırı bir testle doğrulanabilecek, dışarıdan gözlenebilir tek bir sonuçtur (HTTP status'ü, cevap alanı). Belirsiz ifade yazma ("düzgün çalışır", "hızlıdır").
 - Hata durumlarını ve sınır değerleri de senaryo olarak yaz; issue'nun "bitti sayılır" maddelerinin hepsi bir senaryoya karşılık gelmelidir.
@@ -84,9 +85,29 @@ Sistem ... yapmalıdır (SHALL).
 
 **Yeni dependency.** Coder yalnızca onaylı change'de adı geçen paketi ekleyebilir. İş, elle yazılması riskli ya da büyük bir parça istiyorsa (Markdown, HTML temizleme, şifre hash'leme, tarih dilimi) ve repoda kurulu bir paket bunu karşılamıyorsa, bakımı süren yaygın bir kütüphane seç. Görevde adını kod biçiminde yaz, sürüm yazma: `` `marked` paketiyle Markdown'ı HTML'e çevir ``. `outbox/pr.md`'ye **"Yeni dependency: `<paket>` (`<repo>`), gerekçe: ..."** satırını ekle. Issue yeni dependency istemiyorsa önerme.
 
+## Uç durumlar
+
+Senaryoları yazdıktan sonra, işin aldığı her yeni girdi ve yaptığı her yeni eylem için şu listeyi geç:
+
+| Konu | Soru |
+| :-- | :-- |
+| Uzunluk | Metnin ya da sayının üst sınırı nedir, aşılınca cevap ne olur? |
+| Boşluk | Yalnızca boşluktan oluşan değer geçerli mi? Baştaki ve sondaki boşluk saklanır mı? |
+| Harf | Yalnızca büyük/küçük harfi farklı iki değer aynı mı sayılır? |
+| Bozuk gövde | Ayrıştırılamayan gövde ya da yanlış tipte alan hangi cevabı alır? |
+| Tekrar | Aynı istek ikinci kez gelince ne olur? |
+| Aynı anda | Kaynak o sırada siliniyor ya da değişiyorsa ne olur? |
+| Erişim | Başkasının kaynağıyla ya da oturumsuz denenince ne olur? |
+
+- Cevabı issue, ürün belgesi ya da mevcut spec veriyorsa ona uy.
+- Vermiyorsa kullanıcıyı en az şaşırtacak, sunucu hatası döndürmeyen cevabı seç ve kararı yaz. Test edilebiliyorsa senaryo ekle; `Aynı anda` gibi testi kararsız olacaksa senaryo yerine göreve yaz.
+- İşe değmeyen satırı atla; bu işin eklemediği bir girdinin davranışını değiştirme. Liste için en çok sekiz senaryo ekle: önce sunucu hatası, veri kaybı ve yetki.
+
 ## PR açıklaması
 
 Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`outbox/request.json` ile aynı klasör) yazılır. Spec PR'ının açıklamasıdır: ne isteniyor, hangi acceptance example'ler yazıldı, hangi varsayımları yaptın. Onaylayacak product rolü bunu okur; kısa ve somut yaz.
+
+Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belgelerde cevabı olmayan, senin seçtiğin her davranış için bir satır (``- <karar> (`AC-...`); gerekçe: ...``). Kullanıcının fark edeceği karar üstte durur. Karar yoksa `Yok` yaz.
 
 ## Ne zaman `blocked`
 

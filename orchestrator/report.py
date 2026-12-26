@@ -53,7 +53,7 @@ def collect(store: Store, since: str = "") -> list[dict]:
              "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [], "intervened_by": [],
              "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False, "tracked": None,
              "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None,
-             "intent_to_test_minutes": None, "approval_wait_minutes": None, "rework": Counter(), "merges": 0, "observed": Counter(), "unlinked": 0}
+             "intent_to_test_minutes": None, "approval_wait_minutes": None, "rework": Counter(), "merges": 0, "observed": Counter(), "unlinked": 0, "lint": Counter(), "refreshed": 0, "conflicts": 0}
         approved = deployed = done = asked = None
         own_prs = {w.data.get("spec_pr"), w.data.get("archive_pr")}   # hub'daki spec ve archive PR'ları
         for r in ev:
@@ -64,6 +64,11 @@ def collect(store: Store, since: str = "") -> list[dict]:
                 m["role_cost"][r["actor"]] += d.get("cost_usd") or 0
             elif e == "pr.merged":
                 m["merges"] += 0 if d.get("repo") == w.repo and d.get("pr") in own_prs else 1
+            elif e == "branch.refreshed":
+                m["refreshed"] += 1
+                m["conflicts"] += sum(len(x["conflicts"]) for x in d["repos"].values())
+            elif e == "intent_lint.failed":
+                m["lint"].update(r["rule"] for r in d.get("rules") or [])
             elif e == "rules.observed":
                 m["observed"].update(d.get("rules") or {})
                 m["unlinked"] += d.get("unlinked", 0)
@@ -185,6 +190,11 @@ def markdown(items: list[dict], states: dict[tuple, bool] | None = None) -> str:
                    + (f", durumu okunamayan: {len(tracked) - len(known)}" if len(known) < len(tracked) else "") + ")")
     hold = [m["holdout"] for m in real if m["holdout"]]
     tot.append(f"- Holdout raporu olan iş: {len(hold)}" + (f" ({', '.join(hold)})" if hold else ""))
+    if n := sum(m["refreshed"] for m in real):
+        tot.append(f"- Merge'den önce güncel main ile birleştirme: {n}; conflict'li dosya: {sum(m['conflicts'] for m in real)}")
+    lint = sum((m["lint"] for m in real), Counter())
+    if lint:
+        tot.append("- Spec'in `intent-lint`'ten dönme nedeni: " + ", ".join(f"`{k}` {v}" for k, v in lint.most_common()))
     seen = sum((m["observed"] for m in real), Counter())
     if seen:
         tot.append("- Observe kuralları (merge olan PR'larda): " + ", ".join(f"`{k}` {v}" for k, v in seen.most_common())

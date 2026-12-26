@@ -364,6 +364,67 @@ def test_partly_merged_set_resumes_with_next_pr(world):
     assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
 
 
+# --- aynı anda iki iş: merge'den önce güncel main -----------------------------------------------------
+def advance_main(o, tmp_path, full: str, files: dict[str, str]) -> None:
+    """Başka bir iş main'e girer (uzak repoda) ve orchestrator bunu fetch eder."""
+    src = write(tmp_path / "src" / full.split("/")[1], files)
+    git("add", "-A", cwd=src)
+    git("commit", "-q", "-m", "başka iş", cwd=src)
+    git("push", "-q", str(tmp_path / "remotes" / f"{full}.git"), "main", cwd=src)
+    o.repo(full).git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+
+
+def test_moved_main_is_merged_in_and_retested_without_new_review(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    while wi.step != "gate":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    sessions_before, old = len(seen), o.pr_field(wi, API, "work_head")
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    head = o.pr_field(wi, API, "work_head")
+    assert head != old and {"src/other.py", "src/new.py"} <= set(gh.tree(API, head))
+    assert len(seen) == sessions_before                                        # değişiklik aynı: reviewer'lar yeniden koşmaz
+    assert [x for x in gh.log if x[0] == "acceptance"][-1] == ("acceptance", True) and len(gh.runs) == 3   # kırmızı, yeşil, birleşik yeşil
+    events = [r["event"] for r in o.store.audit_rows(wi.id, 500)]
+    assert events.count("branch.refreshed") == events.count("verdict.carried") == 1
+
+
+def test_conflict_with_main_goes_to_coder_and_is_reviewed_again(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    advance_main(o, tmp_path, API, {"src/new.py": "başka\n"})
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step, wi.data["todo"]) == ("build", "", [API]) and "src/new.py" in wi.data["feedback"]
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert [n for r, n, _ in seen if r == "coder"] .count("conduit-api") == 2
+
+
+def test_test_conflict_parks_and_spec_only_change_is_ignored(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    advance_main(o, tmp_path, HUB, {"openspec/changes/baska/proposal.md": "x\n"})
+    assert o.refresh(wi) is False
+    advance_main(o, tmp_path, API, {"tests/test_v.py": "başka\n"})
+    head = o.pr_field(wi, API, "work_head")
+    assert o.refresh(wi) is True
+    assert wi.state == "parked" and "tests/test_v.py" in wi.parked_reason and gh.head(API, f"wi/{wi.id}/work") == head
+
+
+def test_only_one_pr_set_merges_at_a_time(world):
+    o, gh, wi, seen = world
+    other = o.store.create("conduit", HUB, 2, "sha")
+    other.data.update(pr_set=[API, WEB, HUB], prs={API: {"merge_sha": "m"}, WEB: {}})
+    o.store.transition(other, "verify", "gate")
+    assert o.others_merging(wi) is True
+    o.store.transition(other, "parked")
+    assert o.others_merging(wi) is False
+
+
 # --- E8 ----------------------------------------------------------------------------------------
 def test_project_budget_stops_new_work_only(world):
     o, gh, wi, seen = world
