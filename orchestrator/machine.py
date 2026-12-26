@@ -1414,8 +1414,14 @@ class Orchestrator:
             red = [r for r, (run, _) in res.items() if run["conclusion"] != "success"]
             if not red:
                 wi.data["feedback"] = ""
+                wi.data.pop("only_acceptance", None)
+                wi.data.pop("no_change", None)
                 self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
+            with self.exclusive():   # main ilerlediyse kırmızı bu işin olmayabilir: önce main alınır ve yeniden koşulur, coder uğraşmaz
+                if self.multi(wi) and self.refresh(wi):
+                    return
+            wi.data["only_acceptance"] = red == [wi.repo] and self.multi(wi)
             hub.sync()
             heads = ", ".join((f"{r.split('/')[1]} " if self.multi(wi) else "") + (self.pr_field(wi, r, "work_head") or "")[:7] for r in red)
             fb = f"CI başarısız (commit {heads}).\n\n" + self.digest(wi, res, self.factory_yaml(hub))
@@ -1444,11 +1450,11 @@ class Orchestrator:
             task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
                     f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full) + behavior
                     + ("Öteki servislerin kodu aynı anda yazılıyor olabilir; servisler arasındaki interface için onaylı change'i ve `docs/`'u esas al.\n" if len(batch) > 1 else "")
-                    + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder.\n" if self.multi(wi) and wi.data.get("feedback") else "")
+                    + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder ve `summary`'ye nedenini yaz.\n" if self.multi(wi) and wi.data.get("feedback") else "")
                     + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
                        "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
             jobs.append(dict(role="coder", task=task, inputs={}, branch=branch, **self.multi_args(wi, "coder", full)))
-        idle, trouble, asked = [], [], None
+        idle, notes, trouble, asked = [], [], [], None
         for full, res in zip(batch, self.parallel(wi, jobs)):   # biten reponun kodu, ötekinin sorununu beklemeden push edilir
             if res is None:
                 continue
@@ -1460,6 +1466,7 @@ class Orchestrator:
                 continue
             if not (res.changed or res.deleted):
                 idle.append(full)
+                notes.append(f"- {full.split('/')[1]}: {res.request.get('summary') or '(neden yazılmadı)'}")
                 continue
             problems = self.dependencies(wi, ch, full, res, branch)
             sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
@@ -1479,6 +1486,8 @@ class Orchestrator:
         # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
         if idle and self.multi(wi) and wi.data.get("feedback") and (wi.data.get("round_changed") or len(todo) > len(idle)):
             todo[:] = [r for r in todo if r not in idle]
+        elif idle and wi.data.get("only_acceptance") and not trouble:
+            return self.not_the_code(wi, notes)
         elif idle:
             trouble += [self.tag(wi, r) + "Hiçbir dosya değişmedi." for r in idle]
         if trouble:
@@ -1487,8 +1496,26 @@ class Orchestrator:
         if todo:
             return self.store.save(wi)
         wi.data["round_changed"] = False
+        wi.data.pop("no_change", None)
         self.clear_wait(wi)
         self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, batch[-1], 'work_head') or '')[:7]})")
+
+    def not_the_code(self, wi: WorkItem, notes: list[str]) -> None:
+        """Yalnızca acceptance kırmızı ve coder'ların hepsi "sorun kodda değil" dedi: önce koşu bir kez yinelenir (geçici hata olabilir),
+        yine kırmızıysa coder'ların notlarıyla test writer bakar; o da çözemezse iş nedeniyle park edilir."""
+        n = wi.data["no_change"] = wi.data.get("no_change", 0) + 1
+        self.store.audit(wi.id, "orchestrator", "code.unchanged", {"times": n, "notes": [x[:600] for x in notes]})
+        wi.data["round_changed"] = False
+        wi.data.pop("todo", None)
+        self.clear_wait(wi)
+        said = "### Kodu yazan agent'lar sorunun kodda olmadığını söylüyor\n\n" + "\n".join(notes)
+        if n == 1:
+            wi.data.pop("acceptance", None)
+            return self.store.transition(wi, "build", "ci", "kod değişmedi, acceptance koşusu yineleniyor")
+        if n == 2:
+            wi.data.update(todo=[wi.repo], feedback=said + "\n\n" + wi.data.get("feedback", ""))
+            return self.store.transition(wi, "verify", "test_fix", "acceptance yine kırmızı, kodda sorun görülmedi: test writer bakıyor")
+        self.park(wi, "acceptance kırmızı; ne coder ne test writer sorunu kendi tarafında buluyor.\n\n" + said + "\n\n" + wi.data.get("feedback", "")[:2500])
 
     def dependencies(self, wi: WorkItem, ch: Change, full: str, res: sessions.SessionResult, branch: str) -> list[str]:
         """Coder'ın manifest değişikliğini denetler, npm lockfile'ını üretir. Coder'a dönecek sorunları döndürür."""
@@ -1514,6 +1541,9 @@ class Orchestrator:
     def refresh(self, wi: WorkItem) -> bool:
         """İş yazılırken main'e başka bir işin kodu ya da testi girdiyse main'i işin branch'ine merge eder; CI ve birleşik acceptance
         ikisini birlikte sınar. True: iş başka adıma geçti. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        if self.others_merging(wi):   # başka işin PR set'i yarıda: kodu girmiş, testleri girmemiş bir main alınmaz
+            self.store.save(wi)
+            return True
         branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
         behind = {}
         for full in self.pr_set(wi):
@@ -1643,7 +1673,9 @@ class Orchestrator:
             full = todo[0]
             task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
                     "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). "
-                    + ("Testler main'e giren başka bir işin testleriyle çakıştı. " if "<<<<<<<" in wi.data.get("feedback", "") else "Verifier ya da code reviewer testleri aşağıdaki bulgularla reddetti. ") +
+                    + ("Testler main'e giren başka bir işin testleriyle çakıştı. " if "<<<<<<<" in wi.data.get("feedback", "") else
+                       "Aşağıdaki acceptance testleri kırmızı ve kodu yazan agent'lar nedenin kodda olmadığını söylüyor. Testi onaylı spec'e göre incele: test hatalı, kararsız ya da başka bir işin "
+                       "değiştirdiği davranışı bekliyorsa düzelt. Test doğruysa dosya değiştirme, `blocked` gönder ve nedenini yaz. " if wi.data.get("no_change") else "Verifier ya da code reviewer testleri aşağıdaki bulgularla reddetti. ") +
                     "Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) + self.behavior_note(wi) +
                     f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
             res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))

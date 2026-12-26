@@ -21,7 +21,7 @@ rounds:                           # döngü sınırları; aşılınca iş park e
   tests_fix: 3                    # invalid red sonrası test writer turu
   build: 5                        # CI kırmızı ya da verify reddi sonrası coder turu
   archive: 3
-  refresh: 4                      # merge'den önce güncel main ile birleştirme; aşılınca iş park edilir
+  refresh: 12                     # güncel main ile birleştirme (merge'den önce ve kırmızı koşuda); aynı anda çok iş varken main sık değişir
   verify_test_fix: 1              # verify'ın yalnızca testleri hedefleyen reddinden sonra test writer turu; 0: iş park edilir
 nondeterministic_repeat_min: 3
 holdout:
