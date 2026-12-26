@@ -37,6 +37,7 @@ dependencies:
   npm_level: high                 # npm'de bu seviye ve üstü döner; altı yalnızca kaydedilir (PyPI seviye vermez, hepsi döner)
 orchestrator:
   poll_seconds: 10                # değişmemiş cevaplar ETag ile okunur ve GitHub kotasından düşmez
+  github_parallel: 4              # aynı anda yapılan en çok GitHub çağrısı; işler cevap beklerken birbirini tutmaz
   kill_switch_variable: FACTORY_KILL_SWITCH
   kill_switch_cache_seconds: 30
   kill_switch_repo_variables: false   # true: variable proje repolarına da yazılır (Free planda private repo organization variable'ını okuyamaz)

@@ -404,15 +404,26 @@ def test_conflict_with_main_goes_to_coder_and_is_reviewed_again(world, tmp_path)
     assert [n for r, n, _ in seen if r == "coder"] .count("conduit-api") == 2
 
 
-def test_test_conflict_parks_and_spec_only_change_is_ignored(world, tmp_path):
+def test_test_conflict_goes_to_test_writer_and_spec_only_change_is_ignored(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"verify"})
     advance_main(o, tmp_path, HUB, {"openspec/changes/baska/proposal.md": "x\n"})
     assert o.refresh(wi) is False
-    advance_main(o, tmp_path, API, {"tests/test_v.py": "başka\n"})
-    head = o.pr_field(wi, API, "work_head")
+    advance_main(o, tmp_path, API, {"tests/test_v.py": "başka\n", "src/new.py": "başka\n"})
     assert o.refresh(wi) is True
-    assert wi.state == "parked" and "tests/test_v.py" in wi.parked_reason and gh.head(API, f"wi/{wi.id}/work") == head
+    assert (wi.state, wi.step, wi.data["todo"]) == ("verify", "test_fix", [API]) and "tests/test_v.py" in wi.data["feedback"] and "src/new.py" not in wi.data["feedback"].split("Conflict")[1]
+    assert wi.data["after_tests"]["todo"] == [API] and "src/new.py" in wi.data["after_tests"]["feedback"]
+
+
+def test_conflict_no_agent_may_write_still_parks(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    repo, head = o.repo(API), o.pr_field(wi, API, "work_head")
+    real = repo.merge_base_into
+    repo.merge_base_into = lambda *a, **k: (None, ["factory.yaml"])
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    assert o.refresh(wi) is True and wi.state == "parked" and "factory.yaml" in wi.parked_reason and gh.head(API, f"wi/{wi.id}/work") == head
+    repo.merge_base_into = real
 
 
 def test_only_one_pr_set_merges_at_a_time(world):
