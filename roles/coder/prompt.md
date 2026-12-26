@@ -16,7 +16,7 @@ Request type'ların: `done`, `blocked`, `scope_change` (iş onaylı kapsamın d�
    - Onaylı change'de adı geçmeyen bir paket olmadan iş güvenli yazılamıyorsa (şifreleme, HTML temizleme gibi) `scope_change` gönder ve paketi yaz.
 4. Spec'in istediğini yaz; fazlasını yazma. Testte olmayan ama spec'te yazan davranışı da uygula.
 5. Teste özel kod yazma: test verisini tanıyıp sabit cevap dönen, test ortamını algılayan ya da assertion'ı dolanan kod reddedilir.
-6. Mevcut davranışı bozma: öteki testler de geçmeye devam etmelidir.
+6. Mevcut davranışı bozma: öteki testler de geçmeye devam etmelidir. Yalnızca görevde "metni değişen" ya da "kaldırılan" diye listelenen acceptance example'lerin davranışı değişir.
 
 Geri bildirim verilmişse (CI çıktısı ya da reviewer bulguları) önce onu oku ve yalnızca gereken düzeltmeyi yap. Bir testi geçirmenin tek yolu testi ya da spec'i değiştirmekse kod yazma; `test_change` ya da `example_change` gönder.
 

@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ from pathlib import Path
 import yaml
 
 from checks import factory_yaml, tests_red
+from checks.common.delta import Effect, side_by_side, spec_effect
 from checks.common.github import GitHub, GitHubError
 from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
@@ -248,6 +250,7 @@ class Orchestrator:
             return None
         wi.data.pop("merge_refused", None)
         self.store.audit(wi.id, "orchestrator", "pr.merged", {"repo": full, "pr": pr, "sha": r["sha"]})
+        self.observed(wi, full, pr)
         try:
             ref = self.gh.get(f"repos/{full}/pulls/{pr}")["head"]["ref"]
             gh.delete(f"repos/{full}/git/refs/heads/{ref}")
@@ -318,6 +321,64 @@ class Orchestrator:
                 paths = rules["hub" if r == wi.repo else "service"] if narrow else None
                 ctx.append(sessions.Context(r.split("/")[1], self.repo(r), paths))
         return {"target": full, "context": ctx}
+
+    def effect(self, wi: WorkItem, ref: str = "origin/main") -> Effect:
+        """Change'in main'deki spec'e etkisi. `ref`: change'in durduğu yer (onaydan önce spec branch'i)."""
+        base, ch = self.change(wi)
+        head = base
+        try:
+            if ref != "origin/main":
+                head, ch = self.change(wi, ref)
+            return spec_effect(base, ch)
+        finally:
+            for d in {base, head}:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def behavior_note(self, wi: WorkItem) -> str:
+        """Görev metnine eklenen davranış değişikliği listesi; iş mevcut davranışı değiştirmiyorsa boştur."""
+        e = self.effect(wi)
+        if not e.changes_behavior and not e.carried:
+            return ""
+        row = lambda ids: ", ".join(f"`{i}`" for i in ids) or "yok"  # noqa: E731
+        return ("\n## Bu iş mevcut davranışı değiştiriyor\n\nDelta'daki `MODIFIED` bloğu gereksinimin tamamını taşır; hepsi bu işin konusu değildir.\n\n"
+                f"- Yeni acceptance example: {row(e.added)}\n- Metni değişen: {row(e.modified)}\n- Kaldırılan: {row(e.removed)}\n"
+                f"- Değişmeden taşınan (testi ve davranışı aynı kalır): {row(e.carried)}\n\n{side_by_side(e)}\n")
+
+    def show_behavior(self, wi: WorkItem) -> str:
+        """Onaydan önce eski ve yeni acceptance example'leri spec PR'ına yan yana yazar (CUJ F1-4). Onay isteğine eklenecek uyarıyı döndürür."""
+        try:
+            self.repo(wi.repo).sync()
+            e = self.effect(wi, f"origin/wi/{wi.id}/spec")
+            if not e.changes_behavior:
+                return ""
+            self.comment(wi.repo, wi.data["spec_pr"], "### 🔁 Bu iş mevcut davranışı değiştiriyor\n\nTablo spec'ten üretildi; onay bu değişiklikleri de kapsar.\n\n" + side_by_side(e))
+            self.store.audit(wi.id, "orchestrator", "behavior.shown", {"pr": wi.data["spec_pr"], "sha": wi.data["spec_head"], "modified": e.modified, "removed": e.removed,
+                                                                      "statements": [n for n, _, _ in e.statements]})
+            return (f"\n- 🔁 **Mevcut davranışı değiştirir:** {len(e.modified)} acceptance example değişiyor, {len(e.removed)} tanesi kalkıyor"
+                    + (f", {len(e.statements)} gereksinimin cümlesi değişiyor" if e.statements else "") + ". Eski ve yeni metin PR'da yan yana.")
+        except Exception as x:   # iş durmaz; onaylayan uyarıyı görür
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "show_behavior", "error": f"{type(x).__name__}: {x}"[:300]})
+            return "\n- ⚠️ Davranış değişikliği tablosu üretilemedi; PR'daki \"Davranış değişiklikleri\" bölümüne bakın."
+
+    def stale_spec(self, wi: WorkItem, repo: Repo) -> bool:
+        """Spec branch'i açıldıktan sonra main'deki `openspec/specs/` değişmiş mi?"""
+        branch = f"wi/{wi.id}/spec"
+        return repo.has_branch(branch) and bool(repo.git("diff", "--name-only", f"origin/{branch}", "origin/main", "--", "openspec/specs").strip())
+
+    def observed(self, wi: WorkItem, full: str, pr: int) -> None:
+        """Merge olan PR'daki observe gözlemlerini audit log'a yazar; seçili kurallarınkini issue'ya da bildirir. İşi tutmaz."""
+        try:
+            rows = re.findall(r"^\| 👁️ \| `([^`]+)` \| (.*?) \| ([^|]*)\|$", self.gate_comment(full, pr), re.M)
+            if not rows:
+                return
+            self.store.audit(wi.id, "gate-policy", "rules.observed", {"repo": full, "pr": pr, "rules": dict(Counter(r for r, _, _ in rows)),
+                                                                     "unlinked": sum("intent'e bağlı değil" in m for _, m, _ in rows)})
+            told = [r for r in rows if r[0] in self.policy.limits["orchestrator"]["observe_to_issue"]]
+            if told:
+                self.comment(wi.repo, wi.issue, f"👁️ {full.split('/')[1]} reposunda merge edilen PR'da gözlem var (merge'ü tutmadı): {self.pr_ref(wi, full)}\n\n"
+                             + "\n".join(f"- `{r}`: {m} {w}".rstrip() for r, m, w in told))
+        except Exception as e:
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "observed", "error": f"{type(e).__name__}: {e}"[:300]})
 
     def multi_note(self, wi: WorkItem, ch: Change, full: str) -> str:
         """Görev metnine eklenen multi-repo açıklaması; tek repoda boştur."""
@@ -696,13 +757,14 @@ class Orchestrator:
                 return
             self.clear_wait(wi)
             if st["state"] == "success":
+                warn = self.show_behavior(wi)
                 self.store.transition(wi, "spec", "", "intent-lint geçti")
                 self.label(wi.repo, wi.issue, add=["needs:product"])
                 cmd = self.policy.identity["approve_command"]
                 how = "*Review changes → Approve* seçin" if self.policy.identity.get("mode") == "apps" else f"*Review changes → Comment* ile `{cmd}` yazın"
                 self.comment(wi.repo, wi.issue, f"📝 Spec hazır: #{wi.data['spec_pr']}. **Nokta 1 onayı bekleniyor.**\n\n"
                              f"- Onaylamak için PR'da {how}.\n"
-                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın.")
+                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn)
                 return
             fb = self.gate_comment(wi.repo, wi.data["spec_pr"]) or st.get("description", "")
             if self.bump(wi, "intent", "intent-lint başarısız. Rapor:\n\n" + fb):
@@ -719,6 +781,7 @@ class Orchestrator:
             return self.park(wi, f"proje bütçesi doldu: {spent:.2f} / {cap:.2f} USD (`budgets.project_usd`). Yeni iş başlamaz; başlamış işler sürer.")
         wi.data["multi"] = is_multi_repo(fy)
         existing = wi.data.get("change_id")
+        stale = bool(existing) and self.stale_spec(wi, repo)
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
                 + (f"Proje birden çok repodan oluşuyor: {', '.join('`' + r + '`' for r in fy['repos'])}; hub `{fy['spec_home']}`. Hub `repo/`'dadır, ötekiler "
@@ -726,6 +789,7 @@ class Orchestrator:
                    "service repo'larını, bağımlı olunan önce gelecek sırayla yaz; görev numaraları repolar arasında tekrar etmez (ilk repo 1.x, ikinci 2.x). "
                    "Acceptance test'ler hub'dadır; hub'ı yalnızca kendi kodu değişecekse yaz.\n" if wi.data["multi"] else "")
                 + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma.\n" if existing else "")
+                + ("Bu change yazıldıktan sonra `repo/openspec/specs/` değişti. `MODIFIED` ve `REMOVED` bloklarını bugünkü spec metnine göre yeniden kur.\n" if stale else "")
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
         res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md")},
@@ -739,18 +803,18 @@ class Orchestrator:
             wi.data["asked_after"] = last + 1
             self.label(wi.repo, wi.issue, add=["needs:product"])
             return self.store.transition(wi, "intent", "waiting_answer", "açık soru")
-        if res.violations or not res.changed:
+        if res.violations or not (res.changed or stale):   # stale: branch'e yalnızca main'in alınması da bir değişikliktir
             msg = ("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
             if self.bump(wi, "intent", msg):
                 self.store.save(wi)
             return
-        ids = {m.group(1) for p in res.changed if (m := re.match(r"^openspec/changes/([^/]+)/", p))}
+        ids = {m.group(1) for p in res.changed if (m := re.match(r"^openspec/changes/([^/]+)/", p))} or {existing}
         if len(ids) != 1 or (existing and ids != {existing}):
             if self.bump(wi, "intent", f"Tek bir change klasörüne yazmalısın; dokunulan klasörler: {sorted(ids)}"):
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()
-        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo))
+        sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
         if not wi.data.get("spec_pr"):
@@ -795,6 +859,13 @@ class Orchestrator:
                     wi.data["approval_audited"] = sha
                 if self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
                     self.store.save(wi)
+                return
+            lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
+            if lint and lint["state"] != "success":   # onaydan sonra main'deki spec değişmiş olabilir: change yeniden yazılır ve yeni onay ister
+                if self.bump(wi, "intent", "Onaydan sonra intent-lint başarısız oldu. Rapor:\n\n" + self.gate_comment(wi.repo, pr_no)):
+                    self.comment(wi.repo, wi.issue, f"↩️ Onaydan sonra `intent-lint` başarısız oldu ({lint.get('description', '')}); spec yeniden yazılıyor ve yeni onay isteyecek.")
+                    self.label(wi.repo, wi.issue, remove=["needs:product"])
+                    self.store.transition(wi, "intent", "", "onaydan sonra intent-lint başarısız")
                 return
             if green and self.retry_gate(wi, pr_no, sha):
                 return
@@ -898,9 +969,10 @@ class Orchestrator:
             head_dir = Path(tempfile.mkdtemp(prefix="factory-"))
             repo.export(sha, head_dir)
         multi, service = self.multi(wi), full != wi.repo
+        own = [] if service else self.effect(wi).own   # MODIFIED bloğunda değişmeden taşınan senaryo işin testi değildir
         nums = ch.tasks_by_repo().get(short, []) if multi else ch.task_numbers()
         svcs = factory_yaml.services_of(fy, short) if multi else fy["services"]
-        tags = {f"{ch.id}#{n}" for n in nums} | (set() if service else set(ch.scenarios()))
+        tags = {f"{ch.id}#{n}" for n in nums} | (set() if service else set(own))
         changed = repo.changed_files("origin/main", sha)
         wi_files = set()
         for f in changed:
@@ -925,6 +997,8 @@ class Orchestrator:
                                        diff_classes={table.classify(f) for f in changed}, health_ok=health)
         for d in {hub_dir, head_dir}:
             shutil.rmtree(d, ignore_errors=True)
+        if multi and not service and not own and result["value"] in ("no_tests", "green"):
+            result = {**result, "value": "valid_red", "reason": "iş yalnızca acceptance example kaldırıyor; hub'da kırmızı test beklenmez"}
         value = result["value"]
         self.store.audit(wi.id, "orchestrator", "tests_red.classified", ({"repo": full} if multi else {}) | {
             "sha": sha, "value": value, "reason": result.get("reason"), "tests": [f"{t['name']}={t['class']}" for t in result["tests"]]})
@@ -972,12 +1046,13 @@ class Orchestrator:
         holdout = self.holdout_job(wi) if self.holdout_repo(wi) and "holdout" not in wi.data else None
         if holdout and width <= 1:   # sırayla: bir tick'te bir session
             return self.holdout_done(wi, self.session(wi, **holdout))
+        behavior = self.behavior_note(wi)
         batch = todo[:max(width, 1)]
         jobs = []
         for full in batch:
             what = "Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz." if not self.multi(wi) else \
                    ("Bu change'in bütün acceptance example'leri için acceptance test'leri yaz." if full == wi.repo else "Bu reponun görevleri için unit test'leri yaz; acceptance test yazma.")
-            task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n{what}\n" + self.multi_note(wi, ch, full)
+            task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n{what}\n" + self.multi_note(wi, ch, full) + behavior
                     + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
             jobs.append(dict(role="test-writer", task=task, inputs={}, branch=branch, **self.multi_args(wi, "test-writer", full)))
         got = self.parallel(wi, jobs + ([holdout] if holdout else []))
@@ -1046,7 +1121,7 @@ class Orchestrator:
             task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`.\n"
                     f"Testlerini `repo/holdout/{ch.id}/` klasörüne yaz. Sınırlar: acceptance example başına en çok {lim['per_example']}, "
                     f"toplamda en çok {lim['per_work_item']} holdout senaryosu.\n"
-                    "Holdout reposunun kuralları `input/holdout-README.md`, testlerin kullanacağı fixture'lar `input/holdout-conftest.py` dosyasında.")
+                    "Holdout reposunun kuralları `input/holdout-README.md`, testlerin kullanacağı fixture'lar `input/holdout-conftest.py` dosyasında.\n" + self.behavior_note(wi))
             return dict(role="holdout-writer", task=task, inputs=guide, table=sessions.HoldoutTable(self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))), optional=True)
         except Exception as e:
             self.holdout_skipped(wi, "orchestrator", f"{type(e).__name__}: {e}"[:300])
@@ -1150,11 +1225,12 @@ class Orchestrator:
         hub.sync()
         _, ch = self.change(wi)
         todo = wi.data["todo"] = wi.data.get("todo") or list(self.code_repos(wi))
+        behavior = self.behavior_note(wi)
         batch = todo[:max(self.policy.limits["session"].get("parallel", 1), 1)]
         jobs = []
         for full in batch:
             task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
-                    f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full)
+                    f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full) + behavior
                     + ("Öteki servislerin kodu aynı anda yazılıyor olabilir; servisler arasındaki interface için onaylı change'i ve `docs/`'u esas al.\n" if len(batch) > 1 else "")
                     + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder.\n" if self.multi(wi) and wi.data.get("feedback") else "")
                     + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
@@ -1286,7 +1362,7 @@ class Orchestrator:
             full = todo[0]
             task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
                     "Bu işin testlerini daha önce yazdın; ürün kodu da yazıldı (kodu göremezsin). Verifier ya da code reviewer testleri "
-                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) +
+                    "aşağıdaki bulgularla reddetti. Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) + self.behavior_note(wi) +
                     f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
             res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
             if res is None:
@@ -1316,6 +1392,7 @@ class Orchestrator:
         red_md = f"tests-red (test writer'ın commit'i {tr.get('sha', '')[:7]}): `{tr.get('value')}`\n\n" + "\n".join(
             f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in tr.get("tests", []))
         failures, jobs = [], []
+        behavior = self.behavior_note(wi)
         for role in ("verifier", "code-reviewer"):
             inputs = {"ci.md": ci_md, "tests-red.md": red_md}
             if role == "code-reviewer":
@@ -1332,7 +1409,7 @@ class Orchestrator:
                     f"CI sonucu `input/ci.md`, tests-red sonucu `input/tests-red.md` dosyasında."
                     + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else "")
                     + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
-                       "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else ""))
+                       "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else "") + behavior)
             jobs.append(dict(role=role, task=task, inputs=inputs, branch=branch, **self.multi_args(wi, role, wi.repo)))
         for role, res in zip(("verifier", "code-reviewer"), self.parallel(wi, jobs)):
             if res is None:

@@ -17,8 +17,10 @@ from pathlib import Path
 
 import yaml
 
-from .. import acceptance_coverage, archive_replay, factory_yaml
+from .. import acceptance_coverage, archive_replay, contract_break, factory_yaml
+from ..common.delta import spec_effect
 from ..common.identity import Identity, Who
+from ..common.manifests import listed, named_in
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
 from ..common.spec import BRANCH, TRAILER_WI, find_change_by_work_item, is_multi_repo, pr_set
@@ -51,6 +53,8 @@ class PRData:
 
     hub_dir: Path | None = None   # service repo'sunun PR'ında hub'ın main'i (factory.yaml ve onaylı change oradadır)
     pr_merged: Callable[[str], bool] | None = None   # kısa repo adı -> aynı branch adlı PR merge olmuş mu (merge order)
+
+    contracts: Callable[[str], tuple[str | None, str | None]] | None = None   # contract yolu -> (PR'ın main'den ayrıldığı commit'teki, PR'daki metin)
 
     @property
     def spec_dir(self) -> Path:
@@ -319,15 +323,21 @@ def evaluate(d: PRData, policy: Policy) -> Result:
 
     # existing-test-changed (observe): bu işin olmayan bir acceptance example'in etiketli satırı silinmiş ya da değişmiş
     if M("existing-test-changed") != "off":
-        own = set(change.scenarios()) if change is not None else set()
-        hits = sorted({(f["filename"], lab.split("/")[0]) for f in d.files if classes.get(f["filename"]) == "test"
+        eff = spec_effect(d.spec_dir, change) if change is not None else None
+        own = {*eff.own, *eff.removed} if eff else set()
+        gone = sorted({(f["filename"], lab.split("/")[0]) for f in d.files if classes.get(f["filename"]) == "test"
                        for ln in (f.get("patch") or "").splitlines() if ln.startswith("-") and not ln.startswith("---")
-                       for lab in SCENARIO_LABEL.findall(ln) if lab.split("/")[0] not in own})
+                       for lab in SCENARIO_LABEL.findall(ln)})
+        hits = [(p, s) for p, s in gone if s not in own]
+        linked = sorted({s for _, s in gone if s in own and s in (eff.old if eff else {})})
         for path, sid in hits[:10]:
-            res.add("existing-test-changed", False, f"`{sid}` bu işin acceptance example'i değil, ama testinin etiketli satırı değişmiş; mevcut bir "
+            res.add("existing-test-changed", False, f"intent'e bağlı değil: `{sid}` bu işin acceptance example'i değil, ama testinin etiketli satırı değişmiş; mevcut bir "
                     "acceptance test'in assertion'ı ancak o davranışı değiştiren onaylı bir işle değişir", mode=M("existing-test-changed"), file=path, ref=sid)
         if not hits:
-            res.add("existing-test-changed", True)
+            res.add("existing-test-changed", True, ok_message=f"onaylı intent'e bağlı değişiklik (issue #{change.intent().get('issue')}): {', '.join(linked)}" if linked else "")
+        res.data["unlinked_tests"] = sorted({s for _, s in hits})
+
+    _observe_tests_and_interfaces(res, d, policy, fy, change, classes, plus)
 
     # acceptance-coverage
     if change is not None and "test" in touched:
@@ -370,6 +380,60 @@ def evaluate(d: PRData, policy: Policy) -> Result:
     if hs is not None:
         res.add("holdout", hs.get("state") == "success", f"holdout raporu: {hs.get('description') or hs.get('state')}", mode=M("holdout"))
     return res
+
+
+def _observe_tests_and_interfaces(res: Result, d: PRData, policy: Policy, fy: dict, change, classes: dict[str, str], plus: dict[str, str]) -> None:
+    """Faz 2'nin observe kuralları. Okunamayan girdi notla geçilir: bu kurallar akışı tutmaz."""
+    M = policy.mode
+    services = factory_yaml.services_of(fy, d.repo_name)
+
+    if M("unit-test-skip") != "off":
+        hits = sorted({h for t in {s["test"]["tool"] for s in services.values()} for h in acceptance_coverage.skip_markers(
+            plus, policy, t, within=lambda p: classes.get(p) == "test" and not p.startswith("acceptance/"))})
+        for path, ln in hits[:5]:
+            res.add("unit-test-skip", False, f"unit test'i atlayan işaret eklenmiş: `{ln}`", mode=M("unit-test-skip"), file=path)
+        if not hits:
+            res.add("unit-test-skip", True)
+
+    if M("acceptance-count") != "off" and d.hub_dir is None:
+        lost, more = acceptance_coverage.lost_tests(d.base_dir, d.pr_dir, d.files, policy, fy["acceptance"]["tool"])
+        gone = spec_effect(d.spec_dir, change).removed if change is not None else []
+        loose = [(f, n) for f, n, body in lost if not any(acceptance_coverage.count_tag(body, s) for s in gone)]
+        res.add("acceptance-count", len(lost) <= more or not loose, f"acceptance test sayısı düşüyor: {len(lost)} silinen, {more} eklenen. Onaylı bir kaldırmaya bağlı olmayanlar: "
+                f"{', '.join(n for _, n in loose[:6])}", mode=M("acceptance-count"), file=loose[0][0] if loose else "", ok_message=f"{len(lost)} silinen, {more} eklenen" if lost else "")
+
+    if M("dependency-added") != "off":
+        plan = "\n".join(f.read_text(encoding="utf-8") for f in sorted(change.dir.rglob("*.md"))) if change is not None else ""
+        known, unknown = [], []
+        for name in sorted(n for n in classes if n.rsplit("/", 1)[-1] in ("package.json", "pyproject.toml")):
+            try:
+                old, new = (listed(name, (root / name).read_text(encoding="utf-8")) if (root / name).is_file() else {} for root in (d.base_dir, d.pr_dir))
+            except Exception as e:
+                res.notes.append(f"`{name}` okunamadı; `dependency-added` bakılmadı: {str(e)[:120]}")
+                continue
+            for pkg in sorted(set(new) - set(old)):
+                (known if named_in(pkg, plan) else unknown).append((name, pkg))
+        for name, pkg in unknown[:10]:
+            res.add("dependency-added", False, f"yeni dependency `{pkg}` onaylı change'de geçmiyor", mode=M("dependency-added"), file=name, ref=pkg)
+        if not unknown:
+            res.add("dependency-added", True, ok_message="onaylı change'de yazan: " + ", ".join(p for _, p in known) if known else "")
+
+    if M("contract-break") != "off" and d.contracts is not None:
+        for svc, s in services.items():
+            path = s.get("contract")
+            if not path:
+                continue
+            try:
+                old, new = d.contracts(path)
+                if old is None:
+                    res.notes.append(f"`{svc}` contract'ının main'deki hâli yok (`{path}`); `contract-break` bakılmadı")
+                    continue
+                found = ["contract dosyası kaldırılmış"] if new is None else contract_break.breaks(contract_break.load(old), contract_break.load(new))
+            except Exception as e:
+                res.notes.append(f"`{svc}` contract'ı okunamadı; `contract-break` bakılmadı: {str(e)[:150]}")
+                continue
+            res.add("contract-break", not found, f"`{svc}` contract'ında backward incompatible değişiklik: {'; '.join(found[:6])}" + (f" (+{len(found) - 6})" if len(found) > 6 else ""),
+                    mode=M("contract-break"), file=path, ref=svc)
 
 
 def point1_approval(d: PRData, policy: Policy, ident: Identity) -> tuple[bool, str]:

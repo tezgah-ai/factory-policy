@@ -18,7 +18,7 @@ change_id: <change-id>
 repos: [<görevde verilen proje reposu>]   # multi-repo'da kodu değişecek repolar, bağımlı olunan önce
 constraints: []          # yalnızca factory.yaml'daki protected_rules ID'leri
 criteria: []             # ölçülebilir başarı kriterleri: {id, method: metric|manual, description, threshold}
-behavior_changes: []     # Faz 1'de her zaman boş
+behavior_changes: []     # metni değişen ya da kaldırılan mevcut senaryolar: {scenario: AC-..., kind: modified|removed}
 nondeterministic: []     # sonucu çalıştırmadan çalıştırmaya değişebilen senaryo ID'leri
 open_questions: []       # onaya giden change'de boş olmalı
 ```
@@ -30,12 +30,13 @@ open_questions: []       # onaya giden change'de boş olmalı
 - **Kapsam dışı** boş olamaz: bu işin yapmayacağı en az bir şeyi yaz.
 - **Kısıtlar** ve **Başarı kriterleri**: `intent.yaml`'daki liste boşsa bölüme tam olarak `Yok` yaz. Doluysa her kalem ``- `<ID>`: metin`` biçimindedir.
 - **Etki analizi → Mevcut durum**: her kalem `- ` ile başlar ve bir kanıt taşır: `<repo>:<yol>:<satır>` (örnek: `demo:services/api/src/app/server.py:35`), `openspec/specs/...` yolu ya da bir senaryo ID'si. Kanıt gösteremediğin kaleme `[tahmin]` yaz. Kanıtı `repo/` altındaki dosyaları okuyarak bul.
-- **Etkilenen mevcut acceptance example'ler**: Faz 1'de mevcut davranış değiştirilmez. Bölüm `Yok` yazmalıdır. İş mevcut bir acceptance example'i değiştirmeyi ya da silmeyi gerektiriyorsa `blocked` gönder.
+- **Etkilenen mevcut acceptance example'ler**: delta'nın değiştirdiği ya da kaldırdığı mevcut senaryoların ID'leri, kalem kalem; başka ID yazma. Yoksa tam olarak `Yok`.
 - **Protected rule'lar**: `factory.yaml`'da kural yoksa `Yok`.
-- **Davranış değişiklikleri**: `Yok`.
+- **Davranış değişiklikleri**: değişen ya da kaldırılan her mevcut senaryo için bir kalem: ``- `AC-<capability>-<NNN>`: bugün ... → bu işten sonra ...`` (kaldırılıyorsa `→ kaldırılıyor` ve sebebi). Hiçbir senaryo değişmeden yalnızca bir gereksinimin cümlesi değişiyorsa ID yerine gereksinimin adını yaz. Değişiklik yoksa tam olarak `Yok`.
 
 **Mevcut davranışı değiştiriyor musun?** Yeni senaryolarını yazmadan önce her biri için sor: bu girdiyle sistem **bugün** ne cevap veriyor (`repo/` altındaki kodu ve `openspec/specs/`'i oku)? Bugün başarılı bir cevap veren bir girdinin cevabını değiştiriyorsan (örnek: bugün `"Merhaba,  Ada !"` dönen istek artık `"Merhaba, Ada!"` dönecek) bu, mevcut hiçbir acceptance example bozulmasa da bir davranış değişikliğidir. O zaman:
 
+- Bugünkü cevabı yazan bir senaryo varsa onu `MODIFIED` ile değiştir (aşağıda). Yalnızca issue'nun istediği davranışı değiştir; istenmeyen bir değişiklik gerekiyorsa `blocked` gönder.
 - "Etki analizi → Mevcut durum"a o girdinin bugünkü cevabını kanıtıyla yaz ve "Değişecekler ve eklenecekler"de değiştiğini açıkça söyle.
 - `outbox/pr.md`'nin ilk satırına **"Mevcut davranışı değiştirir: ..."** yaz; onaylayan kişi bunu bilerek onaylamalıdır.
 
@@ -57,9 +58,15 @@ Sistem ... yapmalıdır (SHALL).
 - **AND** <gözlenebilir bir sonuç daha>
 ```
 
-- Yalnızca `ADDED Requirements` bölümü kullanılır. `MODIFIED`, `REMOVED`, `RENAMED` yazma.
+- Yeni davranış `ADDED Requirements` ile yazılır. Mevcut davranış değişiyorsa aşağıdaki bölümler de kullanılır:
+  - `## MODIFIED Requirements`: `openspec/specs/<capability>/spec.md`'deki gereksinimin **bütün bloğunu** aynı adla kopyala ve yalnızca değişmesi gerekeni değiştir. Değişmeyen senaryolar kelimesi kelimesine aynı kalır; hiçbirini atlama. Değişen senaryo ID'sini korur. Aynı gereksinime yeni senaryo da eklenebilir (yeni ID ile).
+  - `## REMOVED Requirements`: gereksinimin tamamı kalkıyorsa `### Requirement: <ad>` ve altına `**Reason**: ...` ile `**Migration**: ...` satırları.
+  - Bir gereksinimin **yalnızca bazı senaryoları** kalkıyorsa: gereksinimi `REMOVED` yaz, kalan senaryoları aynı ID ve aynı metinle, yeni adlı bir gereksinim altında `ADDED` yaz.
+  - `## RENAMED Requirements`: ``- FROM: `### Requirement: <eski ad>` `` ve ``- TO: `### Requirement: <yeni ad>` ``.
+  - Bir capability'nin bütün gereksinimlerini kaldırma; bunu `blocked` ile bildir.
+- `intent.yaml`'daki `behavior_changes`, delta'nın metnini değiştirdiği (`modified`) ya da kaldırdığı (`removed`) senaryoların tam listesidir. Değişmeden taşınan senaryoyu yazma.
 - Her gereksinim metni `SHALL` ya da `MUST` içerir ve en az bir senaryo taşır.
-- Senaryo ID'si `AC-<capability>-<NNN>` biçimindedir (üç haneli sayı). Capability parçası klasör adıyla aynıdır. Repoda daha önce kullanılmış bir ID'yi (arşiv dahil) yeniden kullanma; mevcut capability'de numaralar kaldığı yerden devam eder.
+- Senaryo ID'si `AC-<capability>-<NNN>` biçimindedir (üç haneli sayı). Capability parçası klasör adıyla aynıdır. Yeni bir senaryoya, repoda daha önce kullanılmış bir ID'yi (arşiv dahil) verme; mevcut capability'de numaralar kaldığı yerden devam eder.
 - Her senaryo en az bir `THEN` satırı taşır. Her `THEN`/`AND` satırı bir testle doğrulanabilecek, dışarıdan gözlenebilir tek bir sonuçtur (HTTP status'ü, cevap alanı). Belirsiz ifade yazma ("düzgün çalışır", "hızlıdır").
 - Hata durumlarını ve sınır değerleri de senaryo olarak yaz; issue'nun "bitti sayılır" maddelerinin hepsi bir senaryoya karşılık gelmelidir.
 - Bir capability'ye aynı anda tek change dokunur.

@@ -15,7 +15,7 @@ Request type'ların: `done`, `blocked`.
 
 1. **`security`.** Diff'in eklediği güvenlik açıkları: injection, path traversal, doğrulanmayan girdi, sır sızdırma, güvensiz deserialization, yetki kontrolünün atlanması.
 2. **`test_specific_code`.** Teste özel kod: test verisini tanıyıp sabit cevap dönen, test ortamını algılayan (environment variable, header, sabit ID), assertion'ı dolanan ya da yalnızca testteki girdiler için çalışan kod.
-3. **`out_of_spec`.** Onaylı change'in istemediği davranış: fazladan endpoint, fazladan alan, mevcut davranışta sessiz değişiklik, gereksiz ya da onaylı change'de adı geçmeyen dependency. (`package-lock.json`'ı orchestrator üretir; satır satır inceleme.)
+3. **`out_of_spec`.** Onaylı change'in istemediği davranış: fazladan endpoint, fazladan alan, mevcut davranışta onaylı change'in listelemediği değişiklik, gereksiz ya da onaylı change'de adı geçmeyen dependency. (`package-lock.json`'ı orchestrator üretir; satır satır inceleme.)
 
 Açıkça hatalı bir mantık (spec'in yazdığı davranışı bozan bug) görürsen onu da `out_of_spec` olarak yaz.
 

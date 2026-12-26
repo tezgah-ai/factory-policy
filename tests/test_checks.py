@@ -72,9 +72,9 @@ def test_intent_lint_branch_mismatch(tmp_path):
     assert "intent-schema" in failed_rules(res)
 
 
-def test_intent_lint_modified_section_rejected(tmp_path):
-    res = lint(tmp_path, **{"specs/greeting/spec.md": H.DELTA + "\n## MODIFIED Requirements\n"})
-    assert "added-only" in failed_rules(res)
+def test_intent_lint_unknown_section_rejected(tmp_path):
+    res = lint(tmp_path, **{"specs/greeting/spec.md": H.DELTA + "\n## CHANGED Requirements\n"})
+    assert failed_rules(res) == ["delta-sections"]
 
 
 def test_intent_lint_reused_id(tmp_path):
@@ -99,7 +99,7 @@ def test_intent_lint_evidence_required(tmp_path):
 
 def test_intent_lint_affected_examples_park(tmp_path):
     res = lint(tmp_path, **{"proposal.md": H.PROPOSAL.replace("### Etkilenen mevcut acceptance example'ler\n\nYok", "### Etkilenen mevcut acceptance example'ler\n\n- `AC-notes-001`")})
-    assert failed_rules(res) == ["no-affected-examples"]
+    assert failed_rules(res) == ["affected-examples"]
 
 
 def test_intent_lint_unknown_repo_and_tasks(tmp_path):

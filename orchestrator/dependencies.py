@@ -11,28 +11,14 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-NPM_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+from checks.common.manifests import listed, named_in
+
 NPM_EXACT = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")
 PY_EXACT = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*==\s*([0-9][0-9A-Za-z.!+-]*)\s*(;.*)?$")
-PY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
-
-
-def listed(name: str, text: str) -> dict[str, str]:
-    """Manifest'teki dependency'ler: ad → sürüm (package.json) ya da tam satır (pyproject.toml)."""
-    if name.endswith("package.json"):
-        d = json.loads(text)
-        return {k: str(v) for key in NPM_KEYS for k, v in (d.get(key) or {}).items()}
-    d = tomllib.loads(text)
-    project = d.get("project", {})
-    lines = list(project.get("dependencies", []))
-    for group in [*project.get("optional-dependencies", {}).values(), *d.get("dependency-groups", {}).values()]:
-        lines += [x for x in group if isinstance(x, str)]
-    return {(m.group(0).lower() if (m := PY_NAME.match(x.strip())) else x): x.strip() for x in lines}
 
 
 def on_pypi(name: str, version: str) -> bool:
@@ -150,7 +136,7 @@ def process(ws_repo: Path, changed: list[str], base_text, plan: str, env: dict[s
                 bad = True
             elif m and not on_pypi(m.group(1), m.group(3)):
                 problems.append(f"`{name}`: `{pkg}` paketinin `{m.group(3)}` sürümü PyPI'da yok.")
-            planned = re.search(rf"(?<![\w@/.-]){re.escape(pkg)}(?![\w/-])", plan, re.I) is not None
+            planned = named_in(pkg, plan)
             packages.append({"file": name, "package": pkg, "version": m.group(3) if m else ver, "new": pkg not in before, "planned": planned})
             if look and m and (found := pypi_advisories(m.group(1), m.group(3))):
                 packages[-1]["advisories"] = found

@@ -3,6 +3,11 @@
   python -m orchestrator report [--since 2026-12-23] [--json]
 
 Kaynak yalnızca audit log'dur (FACTORY_HOME/factory.db). Çıktı Markdown'dır; `faz-N.md`'ye yapıştırılır.
+Süreç metrikleri (V8, Faz 2):
+  intent'ten teste      iş kaydının açılması → test environment'a deploy; park süresi dahildir
+  yeniden çalışma turu  reddedilen ya da kırmızı kalan bir çıktı yüzünden aynı adıma dönüş (intent, test, kod, test düzeltme, gate tekrarı)
+  onay bekleme          spec'in onaya hazır olması → `/revise` ya da onay; birden çok onay turu toplanır
+  merge başına maliyet  bütün işlerin model maliyeti (iptaller ve drill'ler hariç işler) / merge olan ürün PR'ı (spec ve archive PR'ları sayılmaz)
 İnsan müdahalesi: nokta 1 onayı dışındaki her insan adımı (`resume`, `/revise`, agent'ın sorusuna cevap).
 """
 from __future__ import annotations
@@ -17,6 +22,16 @@ from checks.common.github import GitHub
 from .store import Store
 
 INTERVENTIONS = {"resume": "resume", "düzeltme istendi": "/revise", "cevap geldi": "soruya cevap"}
+
+
+# (önceki adım, sonraki adım) -> yeniden çalışılan iş
+REWORK = {("intent/lint", "intent/"): "spec", ("spec/gate", "intent/"): "spec", ("tests_red/ci", "tests_red/"): "test", ("build/ci", "build/"): "kod",
+          ("verify/", "build/"): "kod", ("verify/", "verify/test_fix"): "test"}
+PROCESS_NOTE = "| Süreç metriği | Medyan | En az – en çok | Ölçülen iş |\n| :-- | --: | :-- | --: |"
+
+
+def _minutes(a: str, b: str) -> float:
+    return round((_t(b) - _t(a)).total_seconds() / 60, 1)
 
 
 def _t(s: str) -> datetime:
@@ -37,15 +52,29 @@ def collect(store: Store, since: str = "") -> list[dict]:
         m = {"id": w.id, "issue": f"{w.repo.split('/')[1]}#{w.issue}", "change": w.data.get("change_id", ""), "state": w.state + (f"/{w.step}" if w.step else ""),
              "cost": round(w.cost_usd, 2), "role_cost": Counter(), "sessions": 0, "invalid_sessions": 0, "parks": [], "interventions": [], "intervened_by": [],
              "verdict_fails": Counter(), "findings": Counter(), "ci_runs": 0, "flaky_runs": 0, "holdout": None, "drill": False, "tracked": None,
-             "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None}
-        approved = deployed = done = None
+             "tests_changed_after_red": 0, "minutes": None, "approval_to_deploy_minutes": None,
+             "intent_to_test_minutes": None, "approval_wait_minutes": None, "rework": Counter(), "merges": 0, "observed": Counter(), "unlinked": 0}
+        approved = deployed = done = asked = None
+        own_prs = {w.data.get("spec_pr"), w.data.get("archive_pr")}   # hub'daki spec ve archive PR'ları
         for r in ev:
             d, e = r["detail"], r["event"]
             if e == "session.finished":
                 m["sessions"] += 1
                 m["invalid_sessions"] += 0 if d.get("ok") else 1
                 m["role_cost"][r["actor"]] += d.get("cost_usd") or 0
+            elif e == "pr.merged":
+                m["merges"] += 0 if d.get("repo") == w.repo and d.get("pr") in own_prs else 1
+            elif e == "rules.observed":
+                m["observed"].update(d.get("rules") or {})
+                m["unlinked"] += d.get("unlinked", 0)
             elif e == "transition":
+                if kind := REWORK.get((d["from"], d["to"])):
+                    m["rework"][kind] += 1
+                if d["to"] == "spec/" and d["from"] == "intent/lint":
+                    asked = r["ts"]
+                elif asked and d["from"] == "spec/":   # onay ya da düzeltme isteği
+                    m["approval_wait_minutes"] = round((m["approval_wait_minutes"] or 0) + _minutes(asked, r["ts"]), 1)
+                    asked = None
                 if d["to"].startswith("parked"):
                     m["parks"].append(d.get("reason", "")[:120].replace("\n", " "))
                 if d.get("reason") in INTERVENTIONS:
@@ -74,9 +103,11 @@ def collect(store: Store, since: str = "") -> list[dict]:
             elif e == "drill.injected":
                 m["drill"] = True
         if done:
-            m["minutes"] = round((_t(done) - _t(ev[0]["ts"])).total_seconds() / 60, 1)
+            m["minutes"] = _minutes(ev[0]["ts"], done)
         if approved and deployed:
-            m["approval_to_deploy_minutes"] = round((_t(deployed) - _t(approved)).total_seconds() / 60, 1)
+            m["approval_to_deploy_minutes"] = _minutes(approved, deployed)
+        if deployed:
+            m["intent_to_test_minutes"] = _minutes(ev[0]["ts"], deployed)
         m["done"] = bool(done)
         out.append(m)
     return out
@@ -91,6 +122,23 @@ def open_issues(items: list[dict], gh) -> dict[tuple, bool]:
         except Exception:
             pass
     return out
+
+
+def process(items: list[dict]) -> str:
+    """Brief'in dört süreç metriği (V8). `items`: drill'ler hariç işler."""
+    rows = []
+
+    def row(name: str, values: list[float], unit: str, n: int = 1) -> None:
+        rows.append(f"| {name} | {median(values):.{n}f}{unit} | {min(values):.{n}f} – {max(values):.{n}f} | {len(values)} |" if values else f"| {name} | — | — | 0 |")
+    shipped = [m for m in items if m["intent_to_test_minutes"] is not None]
+    row("Intent'ten test environment'a", [m["intent_to_test_minutes"] for m in shipped], " dk")
+    row("Yeniden çalışma turu (iş başına)", [sum(m["rework"].values()) for m in shipped], "")
+    row("Onay bekleme süresi", [m["approval_wait_minutes"] for m in items if m["approval_wait_minutes"] is not None], " dk")
+    row("Merge başına maliyet (biten iş)", [m["cost"] / m["merges"] for m in shipped if m["merges"]], " USD", 2)
+    cost, merges = sum(m["cost"] for m in items), sum(m["merges"] for m in items)
+    kinds = sum((m["rework"] for m in items), Counter())
+    return "\n".join([PROCESS_NOTE, *rows]) + (f"\n\n- Merge başına maliyet, bitmeyen ve iptal edilen işler dahil: {cost / merges:.2f} USD ({cost:.2f} USD, {merges} ürün PR'ı)" if merges else "") \
+        + (f"\n- Yeniden çalışma: {', '.join(f'{k} {v}' for k, v in kinds.most_common())}" if kinds else "")
 
 
 def markdown(items: list[dict], states: dict[tuple, bool] | None = None) -> str:
@@ -137,10 +185,14 @@ def markdown(items: list[dict], states: dict[tuple, bool] | None = None) -> str:
                    + (f", durumu okunamayan: {len(tracked) - len(known)}" if len(known) < len(tracked) else "") + ")")
     hold = [m["holdout"] for m in real if m["holdout"]]
     tot.append(f"- Holdout raporu olan iş: {len(hold)}" + (f" ({', '.join(hold)})" if hold else ""))
+    seen = sum((m["observed"] for m in real), Counter())
+    if seen:
+        tot.append("- Observe kuralları (merge olan PR'larda): " + ", ".join(f"`{k}` {v}" for k, v in seen.most_common())
+                   + f"; intent'e bağlı olmayan assertion değişikliği: {sum(m['unlinked'] for m in real)}")
     parks = Counter(p for m in real for p in m["parks"])
     if parks:
         tot.append("- Park sebepleri: " + "; ".join(f"{k} ({v})" for k, v in parks.most_common(8)))
-    return "\n".join(lines) + "\n\n" + "\n".join(tot) + "\n"
+    return "\n".join(lines) + "\n\n" + process(real) + "\n\n" + "\n".join(tot) + "\n"
 
 
 def main(store: Store, since: str = "", as_json: bool = False) -> int:

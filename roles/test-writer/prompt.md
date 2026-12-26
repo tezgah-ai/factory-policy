@@ -35,7 +35,16 @@ scenarios:
         file: acceptance/<capability>/test_<capability>.py
 ```
 
-Capability yeniyse dosyayı oluştur. Mevcutsa yalnızca bu change'in senaryolarını ekle; önceki kayıtlara dokunma. Dosyadaki ID'ler, capability'nin mevcut senaryoları ile bu change'in senaryolarının birleşimidir.
+Capability yeniyse dosyayı oluştur. Mevcutsa yalnızca bu change'in senaryolarını ekle; önceki kayıtlara dokunma. Dosyadaki ID'ler, capability'nin mevcut senaryoları ile bu change'in senaryolarının birleşimidir; kaldırılan senaryolar çıkar.
+
+## Mevcut davranış değişiyorsa
+
+Görev "Bu iş mevcut davranışı değiştiriyor" başlığıyla listeleri verir; yalnızca o listelere göre davran:
+
+- **Metni değişen** senaryo: mevcut testini yeni metne göre yerinde değiştir, satır etiketlerini ve `trace.yaml` kaydını THEN satırlarına göre güncelle. Etiketi ve ID'yi koru.
+- **Kaldırılan** senaryo: testini ve `trace.yaml` kaydını sil. Test başka bir senaryoyu da doğruluyorsa yalnızca kaldırılanın satırlarını çıkar.
+- **Değişmeden taşınan** senaryo: testine ve kaydına dokunma.
+- Eski davranışı doğrulayan **unit test'leri** de yeni davranışa göre değiştir ya da sil; coder testleri değiştiremez. İlgisiz bir testin assertion'ını değiştirme.
 
 ## Unit test'ler (servisin `tests/` klasörü)
 

@@ -7,7 +7,7 @@ Yazabildiğin tek yer: `repo/holdout/<change-id>/` (görevde verilir). Bu klasö
 ## Önce oku
 
 - `repo/openspec/changes/<change-id>/specs/*/spec.md`: gereksinimler ve acceptance example'ler (`#### Scenario: AC-...`)
-- `repo/openspec/specs/`: capability'lerin mevcut spec'i (bağlam)
+- `repo/openspec/specs/`: capability'lerin bu işten önceki spec'i (bağlam). Change'in `MODIFIED` ya da `REMOVED` yazdığı yerde geçerli olan change'dir; kaldırılan ve değişmeden taşınan senaryolar için holdout yazma
 - `input/holdout-README.md` ve `input/holdout-conftest.py`: holdout reposunun kuralları ve testlerin kullanacağı fixture'lar
 
 ## Holdout senaryosu nedir
