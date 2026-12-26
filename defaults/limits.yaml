@@ -13,6 +13,7 @@ session:
     cpus: 3
     egress_hosts: [api.anthropic.com]   # agent'ın erişebildiği tek adresler
   lost_session_restarts: 3
+  parallel: 3                   # bir işin aynı anda koşan en çok session sayısı (reponun testleri, servislerin kodu, iki reviewer); 1: sırayla
 rounds:                           # döngü sınırları; aşılınca iş park edilir
   intent: 6                       # olgunlaştırma turu
   tests_fix: 3                    # invalid red sonrası test writer turu
@@ -32,14 +33,14 @@ dependencies:
   advisories: enforce             # yeni ya da sürümü değişen paketin güvenlik uyarısı: off | observe | enforce (düzeltilmiş sürüm varsa coder'a döner)
   npm_level: high                 # npm'de bu seviye ve üstü döner; altı yalnızca kaydedilir (PyPI seviye vermez, hepsi döner)
 orchestrator:
-  poll_seconds: 30
+  poll_seconds: 10                # değişmemiş cevaplar ETag ile okunur ve GitHub kotasından düşmez
   kill_switch_variable: FACTORY_KILL_SWITCH
   kill_switch_cache_seconds: 30
   kill_switch_repo_variables: false   # true: variable proje repolarına da yazılır (Free planda private repo organization variable'ını okuyamaz)
   human_pr_gate: members          # insan PR'larında gate-policy'yi kim için ister: off | members (humans.yaml) | all
   ci_wait_minutes: 20             # bir CI sonucunun beklenme süresi; aşılınca iş park edilir
   gate_retries: 1                 # başarısız gate-policy aynı commit'te kaç kez kendiliğinden yeniden istenir; sonra iş park edilir
-  merge_refusals: 5               # GitHub merge'ü art arda bu kadar reddederse iş park edilir
+  merge_refusals: 15              # GitHub merge'ü art arda bu kadar reddederse iş park edilir
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)
   records_repo: factory-records   # biten işlerin audit log'u, CI raporları ve kayıt yedeği bu private repoya yazılır; "" kapatır

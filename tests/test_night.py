@@ -91,7 +91,7 @@ def test_holdout_failure_never_blocks(tmp_path, monkeypatch):
         def sync(self): raise RuntimeError("holdout reposu yok")
     monkeypatch.setattr(o, "holdout_repo", lambda wi: "tezgah-ai/h")
     monkeypatch.setattr(o, "repo", lambda full: R())
-    o.write_holdout(wi)
+    assert o.holdout_job(wi) is None
     assert "holdout reposu yok" in wi.data["holdout"]["skipped"] and wi.state == "intent"
     o.dispatch_holdout(wi, "a" * 40)                              # branch yok: koşu istenmez
     assert not [p for p, _ in o.gh.posts if "holdout.yml" in p]

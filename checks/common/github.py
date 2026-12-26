@@ -30,6 +30,8 @@ def default_token() -> str:
 class GitHub:
     def __init__(self, token: str | None = None, api: str | None = None):
         self._token = token or default_token()   # str ya da çağrılınca güncel token'ı veren işlev (App token'ı bir saatte dolar)
+        self._etags: dict[tuple[str, str], tuple[str, bytes]] = {}   # (url, accept) -> (ETag, gövde): 304 kotadan düşmez
+        self.calls = {"sent": 0, "unchanged": 0}
         self.api = (api or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
 
     @property
@@ -41,19 +43,32 @@ class GitHub:
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         data = json.dumps(body).encode() if body is not None else None
+        key = (url, accept)
+        known = self._etags.get(key) if method == "GET" else None
         for attempt in range(4):
+            self.calls["sent"] += 1
             req = urllib.request.Request(url, data=data, method=method, headers={
                 "Authorization": f"Bearer {self.token}", "Accept": accept,
                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "factory-policy",
+                **({"If-None-Match": known[0]} if known else {}),
                 **({"Content-Type": "application/json"} if data else {})})
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     content = resp.read()
                     self.last_headers = dict(resp.headers)
+                    if method == "GET" and resp.headers.get("ETag") and len(content) < 2_000_000:
+                        self._etags.pop(key, None)
+                        self._etags[key] = (resp.headers["ETag"], content)
+                        if len(self._etags) > 300:
+                            self._etags.pop(next(iter(self._etags)))
                     if raw:
                         return content
                     return json.loads(content) if content else None
             except urllib.error.HTTPError as e:
+                if e.code == 304 and known:
+                    self.calls["unchanged"] += 1
+                    self.last_headers = dict(e.headers)
+                    return known[1] if raw else (json.loads(known[1]) if known[1] else None)
                 text = e.read().decode("utf-8", "replace")
                 if e.code in (502, 503, 504) or (e.code == 403 and "rate limit" in text.lower()):
                     time.sleep(2 ** attempt * 2)

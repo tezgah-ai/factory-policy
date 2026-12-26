@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -340,7 +341,7 @@ class Orchestrator:
         wait = f"{key}:acceptance"
         if a.get("digest") != digest:
             n = wi.data["acceptance_n"] = wi.data.get("acceptance_n", 0) + 1
-            run_key = f"{digest}-{n}"
+            run_key = f"{'red-' if wi.state == 'tests_red' else ''}{digest}-{n}"   # `red-`: hub'ın workflow'u ikinci koşuyu atlar
             refs = {r.split("/")[1]: s for r, s in heads.items() if r != wi.repo}
             self.gh.post(f"repos/{wi.repo}/actions/workflows/acceptance.yml/dispatches",   # işin branch'inde koşar: agent kodu main'in cache'ine yazamaz
                          {"ref": f"wi/{wi.id}/work", "inputs": {"work_item": wi.id, "run_key": run_key, "sha": heads[wi.repo], "refs": json.dumps(refs)}})
@@ -448,10 +449,37 @@ class Orchestrator:
     def factory_yaml(self, repo: Repo) -> dict:
         return yaml.safe_load(repo.git("show", "origin/main:factory.yaml"))
 
-    def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *,
-                table=None, optional: bool = False, target: str | None = None, context: list | None = None) -> sessions.SessionResult | None:
+    def session(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *, optional: bool = False, **kw) -> sessions.SessionResult | None:
         """Bir agent session'ı çalıştırır. Budget cap ve kill switch burada uygulanır.
         optional: session başarısız olursa iş park edilmez ve yeniden denenmez (observe adımları: holdout)."""
+        args = self.session_start(wi, role, task, inputs, branch, optional=optional, **kw)
+        return None if args is None else self.session_end(wi, sessions.run_session(**args), optional)
+
+    def parallel(self, wi: WorkItem, jobs: list[dict]) -> list[sessions.SessionResult | None]:
+        """Bir işin birbirinden bağımsız session'larını aynı anda çalıştırır; sonuçlar `jobs` sırasındadır.
+        Yalnızca agent'ın kendisi thread'de koşar: git fetch, audit log, maliyet ve GitHub yazımı ana thread'de kalır."""
+        width = self.policy.limits["session"].get("parallel", 1)
+        if width <= 1 or len(jobs) == 1:
+            return [self.session(wi, **j) for j in jobs]
+        out: list[sessions.SessionResult | None] = [None] * len(jobs)
+        ready = {i: args for i, j in enumerate(jobs) if (args := self.session_start(wi, **j)) is not None}
+
+        def work(args: dict) -> sessions.SessionResult:
+            try:
+                return sessions.run_session(**args)
+            except Exception as e:   # bir session'ın hatası ötekilerin sonucunu düşürmez
+                return sessions.SessionResult(args["role_name"], False, error=f"{type(e).__name__}: {e}"[:500])
+        with ThreadPoolExecutor(max_workers=width) as pool:
+            running = {pool.submit(work, args): i for i, args in ready.items()}
+            for f in as_completed(running):
+                out[running[f]] = self.session_end(wi, f.result(), jobs[running[f]].get("optional", False))
+        return out
+
+    def session_start(self, wi: WorkItem, role: str, task: str, inputs: dict[str, str], branch: str | None = None, *,
+                      table=None, optional: bool = False, target: str | None = None, context: list | None = None) -> dict | None:
+        """Session'ın `run_session` argümanları; bütçe dolmuşsa ya da runner kapalıysa None."""
+        if wi.state == "parked":
+            return None
         hub = self.repo(wi.repo)
         hub.sync()
         fy = self.factory_yaml(hub)
@@ -463,16 +491,20 @@ class Orchestrator:
             if not optional:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
-        if self.policy.limits["session"]["runner"] == "docker" and not container.available():
+        lim = self.policy.limits["session"]
+        if lim["runner"] == "docker" and not container.available():
             if not self._runner_down:   # Docker kapalı: iş hata saymadan bekler, bir kez yazılır
                 self._runner_down = True
                 self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker"})
             return None
         self._runner_down = False
-        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"),
-                                                          "runner": self.policy.limits["session"]["runner"], "auth": self.auth_kind()})
-        res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role,
-                                   work_item=wi.id, task=task, inputs=inputs, branch=branch, context=context or [], tests=self.agent_tests(wi, fy, repo.full_name))
+        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {
+            "branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"), "runner": lim["runner"], "auth": self.auth_kind()})
+        return dict(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role, work_item=wi.id, task=task,
+                    inputs=inputs, branch=branch, context=context or [], tests=self.agent_tests(wi, fy, repo.full_name))
+
+    def session_end(self, wi: WorkItem, res: sessions.SessionResult, optional: bool) -> sessions.SessionResult | None:
+        role = res.role
         wi.cost_usd += res.cost_usd
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
@@ -482,7 +514,7 @@ class Orchestrator:
             return None
         if not res.ok:
             fails = wi.data["session_failures"] = wi.data.get("session_failures", 0) + 1
-            if fails >= self.policy.limits["session"]["lost_session_restarts"]:
+            if wi.state != "parked" and fails >= self.policy.limits["session"]["lost_session_restarts"]:
                 self.park(wi, f"`{role}` session'ı {fails} kez başarısız oldu: {res.error}")
             else:
                 self.store.save(wi)  # geri bildirim korunur; aynı görev yeniden denenir
@@ -933,40 +965,59 @@ class Orchestrator:
                 self.store.transition(wi, "tests_red", "", value)
             return
         hub.sync()
-        if self.holdout_repo(wi) and "holdout" not in wi.data:
-            return self.write_holdout(wi)   # bir tick'te bir session: test writer sonraki tick'te başlar
         _, ch = self.change(wi)
         self.start_pr_set(wi, ch, self.factory_yaml(hub))
         todo = wi.data["todo"] = wi.data.get("todo") or list(self.pr_set(wi))
-        full = todo[0]
-        what = "Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz." if not self.multi(wi) else \
-               ("Bu change'in bütün acceptance example'leri için acceptance test'leri yaz." if full == wi.repo else "Bu reponun görevleri için unit test'leri yaz; acceptance test yazma.")
-        task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n{what}\n" + self.multi_note(wi, ch, full)
-                + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
-        res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
-        if res is None:
-            return
-        if res.request["type"] != "done" or res.violations or not (res.changed or res.deleted):
-            why = ("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else \
-                  (f"Request: {json.dumps(res.request, ensure_ascii=False)}" if res.request["type"] != "done" else "Hiçbir dosya değişmedi.")
+        width = self.policy.limits["session"].get("parallel", 1)
+        holdout = self.holdout_job(wi) if self.holdout_repo(wi) and "holdout" not in wi.data else None
+        if holdout and width <= 1:   # sırayla: bir tick'te bir session
+            return self.holdout_done(wi, self.session(wi, **holdout))
+        batch = todo[:max(width, 1)]
+        jobs = []
+        for full in batch:
+            what = "Bu change'in bütün acceptance example'leri için acceptance test'leri ve `tasks.md`'deki görevler için unit test'leri yaz." if not self.multi(wi) else \
+                   ("Bu change'in bütün acceptance example'leri için acceptance test'leri yaz." if full == wi.repo else "Bu reponun görevleri için unit test'leri yaz; acceptance test yazma.")
+            task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n{what}\n" + self.multi_note(wi, ch, full)
+                    + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
+            jobs.append(dict(role="test-writer", task=task, inputs={}, branch=branch, **self.multi_args(wi, "test-writer", full)))
+        got = self.parallel(wi, jobs + ([holdout] if holdout else []))
+        if holdout:
+            self.holdout_done(wi, got.pop())
+        sha, trouble, asked = "", [], None
+        for full, res in zip(batch, got):   # biten reponun testi, ötekinin sorununu beklemeden push edilir
+            if res is None:
+                continue
             if res.request["type"] != "done":
-                return self.park(wi, f"test writer `{res.request['type']}` talebi gönderdi: {json.dumps(res.request, ensure_ascii=False)[:800]}", need="product")
-            if self.bump(wi, "tests_fix", why):
-                self.store.save(wi)
+                asked = asked or res
+                continue
+            if res.violations or not (res.changed or res.deleted):
+                trouble.append(self.tag(wi, full) + (("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."))
+                continue
+            sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
+            self.set_pr_field(wi, full, "work_head", sha)
+            if not self.pr_field(wi, full, "work_pr"):
+                at = "" if full == wi.repo else wi.repo
+                body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: {at}#{wi.issue}\nSpec: {at}#{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
+                pr = self.role_gh(res.role, full).post(f"repos/{full}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})
+                self.set_pr_field(wi, full, "work_pr", pr["number"])
+            todo.remove(full)
+            self.store.save(wi)
+        if wi.state == "parked":   # bütçe ya da tekrar eden session hatası
             return
-        sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
-        self.set_pr_field(wi, full, "work_head", sha)
-        if not self.pr_field(wi, full, "work_pr"):
-            at = "" if full == wi.repo else wi.repo
-            body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: {at}#{wi.issue}\nSpec: {at}#{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
-            pr = self.role_gh(res.role, full).post(f"repos/{full}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})
-            self.set_pr_field(wi, full, "work_pr", pr["number"])
-        todo.pop(0)
-        if todo:   # sıradaki repo sonraki tick'te; geri bildirim o session'a da verilir
+        if asked:
+            return self.park(wi, f"test writer `{asked.request['type']}` talebi gönderdi: {json.dumps(asked.request, ensure_ascii=False)[:800]}", need="product")
+        if trouble:
+            self.bump(wi, "tests_fix", "\n\n".join(trouble))
+            return
+        if todo:   # kalan repolar sonraki tick'te; geri bildirim o session'a da verilir
             return self.store.save(wi)
         wi.data["feedback"] = ""
         self.clear_wait(wi)
         self.store.transition(wi, "tests_red", "ci", f"testler push edildi ({sha[:7]})")
+
+    def tag(self, wi: WorkItem, full: str) -> str:
+        """Birden çok reponun geri bildirimi tek metinde birleşir; multi-repo'da hangi repo olduğu yazılır."""
+        return f"`{full.split('/')[1]}`: " if self.multi(wi) else ""
 
     @staticmethod
     def change_path(wi: WorkItem, ch: Change, full: str) -> str:
@@ -982,13 +1033,13 @@ class Orchestrator:
         name = self.factory_yaml(self.repo(wi.repo)).get("holdout_repo")
         return f"{self.org}/{name}" if name else None
 
-    def write_holdout(self, wi: WorkItem) -> None:
+    def holdout_job(self, wi: WorkItem) -> dict | None:
+        """Holdout writer'ın session'ı; hazırlanamazsa sebebi yazılır ve iş onsuz devam eder."""
         full = self.holdout_repo(wi)
-        hrepo = self.repo(full)
-        branch = f"wi/{wi.id}/holdout"
         lim = self.policy.limits["holdout"]
         wi.data["holdout"] = {"repo": full}
         try:
+            hrepo = self.repo(full)
             hrepo.sync()
             _, ch = self.change(wi)
             guide = {"holdout-" + n: hrepo.git("show", f"origin/main:{n}", check=False) for n in ("README.md", "conftest.py")}
@@ -996,20 +1047,31 @@ class Orchestrator:
                     f"Testlerini `repo/holdout/{ch.id}/` klasörüne yaz. Sınırlar: acceptance example başına en çok {lim['per_example']}, "
                     f"toplamda en çok {lim['per_work_item']} holdout senaryosu.\n"
                     "Holdout reposunun kuralları `input/holdout-README.md`, testlerin kullanacağı fixture'lar `input/holdout-conftest.py` dosyasında.")
-            res = self.session(wi, "holdout-writer", task, guide, table=sessions.HoldoutTable(self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))), optional=True)
-            if res is None or res.request.get("type") != "done" or res.violations or not res.changed:
-                why = "session başarısız" if res is None else (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:300] or "değişiklik yok")
-                wi.data["holdout"]["skipped"] = why
-                self.store.audit(wi.id, "holdout-writer", "holdout.skipped", {"reason": why})
+            return dict(role="holdout-writer", task=task, inputs=guide, table=sessions.HoldoutTable(self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))), optional=True)
+        except Exception as e:
+            self.holdout_skipped(wi, "orchestrator", f"{type(e).__name__}: {e}"[:300])
+            return None
+
+    def holdout_skipped(self, wi: WorkItem, actor: str, why: str) -> None:
+        wi.data["holdout"]["skipped"] = why
+        self.store.audit(wi.id, actor, "holdout.skipped", {"reason": why})
+
+    def holdout_done(self, wi: WorkItem, res: sessions.SessionResult | None) -> None:
+        full, lim, branch = wi.data["holdout"]["repo"], self.policy.limits["holdout"], f"wi/{wi.id}/holdout"
+        try:
+            if res is None and self._runner_down:   # session hiç başlamadı; Docker açılınca yeniden denenir
+                wi.data.pop("holdout")
+            elif res is None or res.request.get("type") != "done" or res.violations or not res.changed:
+                self.holdout_skipped(wi, "holdout-writer", "session başarısız" if res is None else (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:300] or "değişiklik yok"))
             else:
+                hrepo, change = self.repo(full), wi.data["change_id"]
                 count = sum(len(re.findall(r"^def test_", (res.workspace / "repo" / f).read_text(encoding="utf-8"), re.M)) for f in res.changed if f.endswith(".py"))
-                sha = sessions.push(res, hrepo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"holdout: {ch.id}", policy=self.policy, token=self.role_token(res.role, hrepo.full_name))
-                wi.data["holdout"].update(branch=branch, sha=sha, tests_dir=f"holdout/{ch.id}", scenarios=count)
+                sha = sessions.push(res, hrepo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"holdout: {change}", policy=self.policy, token=self.role_token(res.role, hrepo.full_name))
+                wi.data["holdout"].update(branch=branch, sha=sha, tests_dir=f"holdout/{change}", scenarios=count)
                 self.store.audit(wi.id, "holdout-writer", "holdout.written", {"repo": full, "branch": branch, "sha": sha, "scenarios": count,
                                                                              "over_limit": count > lim["per_work_item"]})
         except Exception as e:
-            wi.data["holdout"]["skipped"] = f"{type(e).__name__}: {e}"[:300]
-            self.store.audit(wi.id, "orchestrator", "holdout.skipped", {"reason": wi.data["holdout"]["skipped"]})
+            self.holdout_skipped(wi, "orchestrator", f"{type(e).__name__}: {e}"[:300])
         self.store.save(wi)
 
     def dispatch_holdout(self, wi: WorkItem, sha: str) -> None:
@@ -1088,42 +1150,57 @@ class Orchestrator:
         hub.sync()
         _, ch = self.change(wi)
         todo = wi.data["todo"] = wi.data.get("todo") or list(self.code_repos(wi))
-        full = todo[0]
-        task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
-                f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full)
-                + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder.\n" if self.multi(wi) and wi.data.get("feedback") else "")
-                + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
-                   "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
-        res = self.session(wi, "coder", task, {}, branch=branch, **self.multi_args(wi, "coder", full))
-        if res is None:
-            return
-        if res.request["type"] != "done":
-            return self.park(wi, f"coder `{res.request['type']}` talebi gönderdi: {json.dumps(res.request, ensure_ascii=False)[:800]}",
-                             need="product" if res.request["type"] in ("scope_change", "example_change") else "technical")
-        nothing = not (res.changed or res.deleted)
-        # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
-        skip = nothing and not res.violations and self.multi(wi) and bool(wi.data.get("feedback")) and (len(todo) > 1 or wi.data.get("round_changed"))
-        if (res.violations or nothing) and not skip:
-            why = ("Yazma iznin olmayan yollara dokundun (hiçbir şey push edilmedi): " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
-            if self.bump(wi, "build", why + ("\n\n" + wi.data.get("feedback", ""))):
-                self.store.save(wi)
-            return
-        if not skip:
+        batch = todo[:max(self.policy.limits["session"].get("parallel", 1), 1)]
+        jobs = []
+        for full in batch:
+            task = (f"Work item: `{wi.id}`. Change: `{self.change_path(wi, ch, full)}`.\n"
+                    f"Testleri geçirecek ürün kodunu yaz. Başarısız testler ve nedenleri aşağıda.\n" + self.multi_note(wi, ch, full)
+                    + ("Öteki servislerin kodu aynı anda yazılıyor olabilir; servisler arasındaki interface için onaylı change'i ve `docs/`'u esas al.\n" if len(batch) > 1 else "")
+                    + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder.\n" if self.multi(wi) and wi.data.get("feedback") else "")
+                    + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
+                       "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
+            jobs.append(dict(role="coder", task=task, inputs={}, branch=branch, **self.multi_args(wi, "coder", full)))
+        idle, trouble, asked = [], [], None
+        for full, res in zip(batch, self.parallel(wi, jobs)):   # biten reponun kodu, ötekinin sorununu beklemeden push edilir
+            if res is None:
+                continue
+            if res.request["type"] != "done":
+                asked = asked or res
+                continue
+            if res.violations:
+                trouble.append(self.tag(wi, full) + "Yazma iznin olmayan yollara dokundun (hiçbir şey push edilmedi): " + ", ".join(res.violations))
+                continue
+            if not (res.changed or res.deleted):
+                idle.append(full)
+                continue
             problems = self.dependencies(wi, ch, full, res, branch)
             sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
             if sha:
                 self.set_pr_field(wi, full, "work_head", sha)
             wi.data["round_changed"] = True
             if problems:   # kod push edildi; CI beklenmeden aynı repo coder'a döner
-                self.bump(wi, "build", "Dependency sorunu (kodun push edildi, yalnızca manifest'i düzelt):\n\n" + "\n".join(f"- {p}" for p in problems)
-                          + ("\n\n" + wi.data["feedback"] if wi.data.get("feedback") else ""))
-                return
-        todo.pop(0)
+                trouble.append(self.tag(wi, full) + "Dependency sorunu (kodun push edildi, yalnızca manifest'i düzelt):\n\n" + "\n".join(f"- {p}" for p in problems))
+            else:
+                todo.remove(full)
+            self.store.save(wi)
+        if wi.state == "parked":   # bütçe ya da tekrar eden session hatası
+            return
+        if asked:
+            return self.park(wi, f"coder `{asked.request['type']}` talebi gönderdi: {json.dumps(asked.request, ensure_ascii=False)[:800]}",
+                             need="product" if asked.request["type"] in ("scope_change", "example_change") else "technical")
+        # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
+        if idle and self.multi(wi) and wi.data.get("feedback") and (wi.data.get("round_changed") or len(todo) > len(idle)):
+            todo[:] = [r for r in todo if r not in idle]
+        elif idle:
+            trouble += [self.tag(wi, r) + "Hiçbir dosya değişmedi." for r in idle]
+        if trouble:
+            self.bump(wi, "build", "\n\n".join(trouble + ([wi.data["feedback"]] if wi.data.get("feedback") else [])))
+            return
         if todo:
             return self.store.save(wi)
         wi.data["round_changed"] = False
         self.clear_wait(wi)
-        self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, full, 'work_head') or '')[:7]})")
+        self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, batch[-1], 'work_head') or '')[:7]})")
 
     def dependencies(self, wi: WorkItem, ch: Change, full: str, res: sessions.SessionResult, branch: str) -> list[str]:
         """Coder'ın manifest değişikliğini denetler, npm lockfile'ını üretir. Coder'a dönecek sorunları döndürür."""
@@ -1238,7 +1315,7 @@ class Orchestrator:
         tr = wi.data.get("tests_red", {})
         red_md = f"tests-red (test writer'ın commit'i {tr.get('sha', '')[:7]}): `{tr.get('value')}`\n\n" + "\n".join(
             f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in tr.get("tests", []))
-        failures = []
+        failures, jobs = [], []
         for role in ("verifier", "code-reviewer"):
             inputs = {"ci.md": ci_md, "tests-red.md": red_md}
             if role == "code-reviewer":
@@ -1256,7 +1333,8 @@ class Orchestrator:
                     + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else "")
                     + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
                        "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else ""))
-            res = self.session(wi, role, task, inputs, branch=branch, **self.multi_args(wi, role, wi.repo))
+            jobs.append(dict(role=role, task=task, inputs=inputs, branch=branch, **self.multi_args(wi, role, wi.repo)))
+        for role, res in zip(("verifier", "code-reviewer"), self.parallel(wi, jobs)):
             if res is None:
                 return
             if res.request["type"] != "done" or res.verdict is None:

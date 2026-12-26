@@ -12,6 +12,10 @@ inputs:
     description: Test edilen commit; boşsa event'in head SHA'sı
     required: false
     default: ""
+  rerun:
+    description: Başarısız acceptance koşusu flaky kontrolü için yeniden çalıştırılsın mı; "false" ise çalıştırılmaz
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -28,7 +32,8 @@ runs:
         HEAD_SHA: ${{ inputs.commit || github.event.pull_request.head.sha || github.sha }}
         HEAD_BRANCH: ${{ github.head_ref }}
         WORK_ITEM: ${{ inputs.work_item }}
-      run: PYTHONPATH="$FACTORY_POLICY_DIR" python -m checks.ci_runner ci --commit "$HEAD_SHA" --branch "$HEAD_BRANCH" --work-item "$WORK_ITEM"
+        NO_RERUN: ${{ inputs.rerun == 'false' && '--no-rerun' || '' }}
+      run: PYTHONPATH="$FACTORY_POLICY_DIR" python -m checks.ci_runner ci --commit "$HEAD_SHA" --branch "$HEAD_BRANCH" --work-item "$WORK_ITEM" $NO_RERUN
     - uses: actions/upload-artifact@v4
       if: always()
       with:
