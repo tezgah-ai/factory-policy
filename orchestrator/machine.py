@@ -785,7 +785,7 @@ class Orchestrator:
                              f"- Onaylamak için PR'da {how}.\n"
                              f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn)
                 return
-            fb = self.gate_comment(wi.repo, wi.data["spec_pr"]) or st.get("description", "")
+            fb = self.gate_comment(wi.repo, wi.data["spec_pr"], sha) or st.get("description", "")
             self.lint_failed(wi, fb)
             if self.bump(wi, "intent", "intent-lint başarısız. Rapor:\n\n" + fb):
                 self.store.transition(wi, "intent", "", "intent-lint başarısız")
@@ -850,10 +850,14 @@ class Orchestrator:
         rows = re.findall(r"^\| ❌ \| `([\w-]+)` \| (.*?) \|", report.partition("intent-lint: ")[2], re.M)
         self.store.audit(wi.id, "orchestrator", "intent_lint.failed", {"sha": wi.data.get("spec_head", ""), "rules": [{"rule": r, "message": m[:300]} for r, m in rows]})
 
-    def gate_comment(self, repo: str, pr: int) -> str:
-        for c in self.gh.paginate(f"repos/{repo}/issues/{pr}/comments"):
-            if "<!-- factory:gate-policy -->" in (c["body"] or ""):
-                return c["body"]
+    def gate_comment(self, repo: str, pr: int, sha: str = "") -> str:
+        """gate-policy'nin PR yorumu. Yorum status'ten sonra yazılır; `sha` verilirse o commit'in raporu kısa süre beklenir."""
+        for attempt in range(6 if sha else 1):
+            if attempt:
+                time.sleep(3)
+            for c in self.gh.paginate(f"repos/{repo}/issues/{pr}/comments"):
+                if "<!-- factory:gate-policy -->" in (c["body"] or "") and (not sha or f"head `{sha[:7]}`" in c["body"]):
+                    return c["body"]
         return ""
 
     # --- spec: nokta 1 onayı ------------------------------------------------------------------
@@ -886,7 +890,7 @@ class Orchestrator:
                 return
             lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
             if lint and lint["state"] != "success":   # onaydan sonra main'deki spec değişmiş olabilir: change yeniden yazılır ve yeni onay ister
-                fb = self.gate_comment(wi.repo, pr_no)
+                fb = self.gate_comment(wi.repo, pr_no, sha) or lint.get("description", "")
                 self.lint_failed(wi, fb)
                 if self.bump(wi, "intent", "Onaydan sonra intent-lint başarısız oldu. Rapor:\n\n" + fb):
                     self.comment(wi.repo, wi.issue, f"↩️ Onaydan sonra `intent-lint` başarısız oldu ({lint.get('description', '')}); spec yeniden yazılıyor ve yeni onay isteyecek.")
