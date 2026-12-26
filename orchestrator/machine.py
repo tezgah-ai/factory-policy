@@ -36,6 +36,7 @@ from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_mult
 from checks.gate_policy import kill_switch_on
 
 from . import dependencies, sessions
+from .board import Board
 from .gitops import Repo
 from .records import Records
 from .store import Store, WorkItem
@@ -61,6 +62,7 @@ class Orchestrator:
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
         self.records = Records(self)
+        self.board = Board(self)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
@@ -546,6 +548,7 @@ class Orchestrator:
             self._discover_error = err
             return
         self._discover_error = ""
+        self.board.sync()   # yeni işin kartı, ilk session bitmeden görünür; kendi hatasını yakalar
         try:
             self.watch_untracked_prs()
         except Exception as e:
@@ -555,6 +558,7 @@ class Orchestrator:
                 self.advance(wi)
             except Exception as e:  # tek işin hatası döngüyü durdurmaz; görünür olur
                 self.store.audit(wi.id, "orchestrator", "error", {"state": f"{wi.state}/{wi.step}", "error": f"{type(e).__name__}: {e}"[:500]})
+        self.board.sync()
         self.records.publish()   # kendi hatasını yakalar
 
     def advance(self, wi: WorkItem) -> None:

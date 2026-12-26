@@ -9,4 +9,5 @@ projects:
   conduit:                   # Faz 2: RealWorld (Conduit); üç repo
     hub: conduit-hub
     repos: [conduit-api, conduit-web]
+    board: 2                 # GitHub Projects numarası; orchestrator işlerin kartlarını günceller (yazılmazsa kapalı)
     ops_issue: null
