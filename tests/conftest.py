@@ -24,3 +24,14 @@ def _projects(self):
 _pp = cached_property(_projects)
 _pp.__set_name__(Policy, "projects")
 Policy.projects = _pp
+"""Testler Docker'a ve ağa dokunmaz; bunları sınayan test kendi sahtesini kurar."""
+import pytest
+
+from orchestrator import container, dependencies
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(container, "available", lambda: True)
+    monkeypatch.setattr(dependencies, "npm_advisories", lambda *a: {})
+    monkeypatch.setattr(dependencies, "pypi_advisories", lambda *a: [])

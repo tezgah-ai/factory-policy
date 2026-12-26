@@ -6,7 +6,12 @@ budget:
 session:
   timeout_minutes: 30
   max_turns: 80
-  allow_bash: false             # yerel profilde container yok: agent komut çalıştıramaz, geri bildirimi CI'dan alır
+  runner: docker                # docker: egress'i sınırlı container; local: doğrudan operator makinesi (izolasyon yok, komut çalıştırma kapalı)
+  run_tests: [coder]            # `factory-test` komutunu alan roller; yalnızca docker'da ve projects.yaml'da agent_tests yazılı repolarda
+  container:
+    memory: 3g
+    cpus: 3
+    egress_hosts: [api.anthropic.com]   # agent'ın erişebildiği tek adresler
   lost_session_restarts: 3
 rounds:                           # döngü sınırları; aşılınca iş park edilir
   intent: 6                       # olgunlaştırma turu
@@ -23,6 +28,9 @@ code_reviewer:
   fail_severity: high             # bu seviye ve üstü check'i başarısız yapar
 intent_lint:
   stale_days: 14                  # etki analizi bu süreden eskiyse yeniden yazılır (F2-S6)
+dependencies:
+  advisories: enforce             # yeni ya da sürümü değişen paketin güvenlik uyarısı: off | observe | enforce (düzeltilmiş sürüm varsa coder'a döner)
+  npm_level: high                 # npm'de bu seviye ve üstü döner; altı yalnızca kaydedilir (PyPI seviye vermez, hepsi döner)
 orchestrator:
   poll_seconds: 30
   kill_switch_variable: FACTORY_KILL_SWITCH

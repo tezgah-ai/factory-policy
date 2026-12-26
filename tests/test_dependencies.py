@@ -98,3 +98,25 @@ def test_wrong_version_returns_to_coder_without_waiting_for_ci(world, monkeypatc
 def test_lockfile_commit_passes_manifest_scope():
     assert manifest_scope_ok("package.json", PKG, add("marked", "16.4.1"), policy())[0]
     assert policy().path_table().classify("package-lock.json") == "code"
+
+
+VULN = {"severity": "high", "title": "yavaş", "affected": "<14.3.3", "fixed": True}
+
+
+@pytest.mark.parametrize("mode,adv,back", [("enforce", VULN, True), ("observe", VULN, False), ("off", VULN, False),
+                                           ("enforce", VULN | {"severity": "low"}, False), ("enforce", VULN | {"fixed": False}, False)])
+def test_vulnerable_version_returns_to_coder(tmp_path, monkeypatch, mode, adv, back):
+    monkeypatch.setattr(dependencies, "npm_lock", lambda *a: ("yeni\n", ""))
+    monkeypatch.setattr(dependencies, "npm_advisories", lambda pkg, lock, names, env: {n: [adv] for n in names})
+    ws = write(tmp_path / "ws", {"package.json": add("markdown-it", "14.2.0")})
+    pk, problems, _ = dependencies.process(ws, ["package.json"], {"package.json": PKG, "package-lock.json": "e"}.get, "", {}, {"advisories": mode, "npm_level": "high"})
+    assert bool(problems) is back and (not back or "14.3.3" in problems[0])
+    assert ("advisories" in pk[0]) is (mode != "off")
+
+
+def test_vulnerable_python_version_returns_to_coder(tmp_path, monkeypatch):
+    monkeypatch.setattr(dependencies, "on_pypi", lambda n, v: True)
+    monkeypatch.setattr(dependencies, "pypi_advisories", lambda n, v: [{"severity": None, "title": "t", "affected": "düzeltilen sürüm: 2.15.1", "fixed": True}] if v == "2.12.1" else [])
+    for ver, back in (("2.12.1", True), ("2.15.1", False)):
+        ws = write(tmp_path / ver, {"pyproject.toml": TOML.replace("\n]\n", f'\n  "pyjwt=={ver}",\n]\n')})
+        assert bool(dependencies.process(ws, ["pyproject.toml"], {"pyproject.toml": TOML}.get, "", {}, {"advisories": "enforce"})[1]) is back

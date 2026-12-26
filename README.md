@@ -77,7 +77,8 @@ Projenin `factory.yaml`'ında `holdout_repo` yazıyorsa ve `holdout` kuralı `of
 
 ## Bilinen sınırlar (yerel profil)
 
-*   Container ve egress izolasyonu yoktur; agent'ın araçları workspace klasörüyle sınırlanır ve agent komut çalıştıramaz (`limits.yaml`, `session.allow_bash`).
+*   Agent'lar yerel Docker container'ında çalışır (`limits.yaml`, `session.runner`; imaj `agent/`). Container yalnızca `egress_hosts` listesindeki adreslere çıkar ve operator makinesinden yalnızca workspace'i görür. Kimliği `secrets.env`'deki `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`) ya da `ANTHROPIC_API_KEY`'dir; `runner: local` eski, izolasyonsuz düzene döner.
+*   Coder tek bir komut çalıştırabilir: `factory-test`, projenin unit test'lerini workspace'in kopyasında koşar (`projects.yaml`, `agent_tests`).
 *   Deploy adapter'ı ephemeral'dır: preview ve test environment'ı CI job'ının içinde yaşar.
 *   Work item kayıtları SQLite'tadır; orchestrator GitHub'ı poll eder.
 *   Tek repolu işler desteklenir. Exploratory check henüz yoktur. Güvenlik taramaları GitHub'ın public repodaki ücretsiz taramalarıdır (`setup_repo.py --security`) ve `gate-policy`'nin `secret-scan` kuralıdır; ikisi de observe'dur.

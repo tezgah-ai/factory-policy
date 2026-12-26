@@ -20,4 +20,4 @@ Request type'ların: `done`, `blocked`, `scope_change` (iş onaylı kapsamın d�
 
 Geri bildirim verilmişse (CI çıktısı ya da reviewer bulguları) önce onu oku ve yalnızca gereken düzeltmeyi yap. Bir testi geçirmenin tek yolu testi ya da spec'i değiştirmekse kod yazma; `test_change` ya da `example_change` gönder.
 
-Komut çalıştıramazsın; kodunu CI çalıştırır. Yazdığın kodu testlere karşı zihninde adım adım izle.
+Görevin `factory-test` komutunu veriyorsa kodunu onunla dene. Vermiyorsa komut çalıştıramazsın; yazdığın kodu testlere karşı zihninde adım adım izle.
