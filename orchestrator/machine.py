@@ -250,6 +250,21 @@ class Orchestrator:
             return None
         return run["conclusion"] == "success"
 
+    def rerun_ci(self, wi: WorkItem, full: str, sha: str) -> bool:
+        """Beklenmedik biçimde kırmızı olan `ci`'ı aynı commit'te bir kez yeniden koşar: spec ve arşiv PR'ı ürünü değiştirmez, hata çoğunlukla
+        dış servistendir (Docker Hub 502, conduit-hub#127). True: istendi, sonuç beklenir."""
+        run = self.ci_run(full, sha)
+        attempt, done = f"{run['id']}/{run.get('run_attempt', 1)}" if run else "", wi.data.setdefault("ci_reruns", [])
+        if attempt in done:   # istendi, GitHub koşuyu henüz yeniden başlatmadı
+            return True
+        if not run or run["conclusion"] in (None, "success") or len(done) >= self.policy.limits["orchestrator"]["ci_reruns"]:
+            return False
+        done.append(attempt)
+        self.gh.post(f"repos/{full}/actions/runs/{run['id']}/rerun-failed-jobs")
+        self.store.audit(wi.id, "orchestrator", "ci.rerun", {"repo": full, "sha": sha, "run": run["id"], "attempt": run.get("run_attempt", 1)})
+        self.store.save(wi)
+        return True
+
     def merge(self, wi: WorkItem, pr: int, title: str, role: str, full: str | None = None) -> str | None:
         """PR'ı açan rolün kimliğiyle merge eder (apps modu; F3): orchestrator'ın App'i `contents:write` taşımaz."""
         if self.kill_switch():
@@ -442,6 +457,12 @@ class Orchestrator:
             return None
         dest = Path(tempfile.mkdtemp(prefix="factory-acceptance-"))
         self.reports(wi.repo, run["id"], dest)
+        if run["conclusion"] != "success" and not self.preview_ran(dest) and wi.data.get("acceptance_env", {}).get("digest") != digest:
+            wi.data["acceptance_env"] = {"digest": digest}   # testler hiç koşmadı: aynı head'lerle bir kez daha istenir
+            wi.data.pop("acceptance")
+            self.store.audit(wi.id, "orchestrator", "acceptance.rerun", {"run": run["id"], "reason": "preview ayağa kalkmadı ya da rapor yok"})
+            self.store.save(wi)
+            return None
         if not a.get("reported"):
             ok, flaky = run["conclusion"] == "success", []
             try:
@@ -455,6 +476,14 @@ class Orchestrator:
             self.store.audit(wi.id, "orchestrator", "acceptance.result", {"heads": heads, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
             self.store.save(wi)
         return run, dest
+
+    @staticmethod
+    def preview_ran(reports: Path) -> bool:
+        """Preview ayağa kalktı ve acceptance test'ler bir rapor yazdı mı."""
+        try:
+            return bool(json.loads((reports / "ci-summary.json").read_text(encoding="utf-8")).get("preview", {}).get("health")) and any(reports.glob("*.xml"))
+        except (OSError, ValueError):
+            return False
 
     def results(self, wi: WorkItem, key: str) -> dict[str, tuple[dict, Path]] | None:
         """PR set'in sonuçları: repo -> (koşu, raporlar). Multi-repo'da hub'ın sonucu birleşik acceptance koşusudur. Eksik varsa None."""
@@ -803,7 +832,8 @@ class Orchestrator:
                 self.label(wi.repo, wi.issue, remove=["resume", "needs:product", "needs:technical"])
                 wi.data["rounds"], wi.data["session_failures"] = {}, 0
                 wi.data.pop("acceptance", None)   # birleşik koşu yeniden istenir
-                wi.data.pop("merge_refused", None)
+                for k in ("merge_refused", "ci_reruns", "acceptance_env"):
+                    wi.data.pop(k, None)
                 self.clear_wait(wi)
                 self.intervention(wi, "resume", ev.get("actor"), ev.get("created_at", ""))
                 state = wi.parked_from or "intent"
@@ -1096,7 +1126,7 @@ class Orchestrator:
                     self.label(wi.repo, wi.issue, remove=["needs:product"])
                     self.store.transition(wi, "intent", "", "onaydan sonra intent-lint başarısız")
                 return
-            if green and self.retry_gate(wi, pr_no, sha):
+            if (green and self.retry_gate(wi, pr_no, sha)) or (not green and self.rerun_ci(wi, wi.repo, sha)):
                 return
             return self.park(wi, f"onaydan sonra spec PR'ı merge edilemedi: gate-policy={'geçti' if ok else 'başarısız'}, ci={'geçti' if green else 'başarısız'} (#{pr_no})", resume_at="gate")
         # onay ya da düzeltme isteği
@@ -1928,7 +1958,7 @@ class Orchestrator:
                 return
             self.clear_wait(wi)
             if not (ok and green):
-                if green and self.retry_gate(wi, pr_no, sha):
+                if (green and self.retry_gate(wi, pr_no, sha)) or (not green and self.rerun_ci(wi, wi.repo, sha)):
                     return
                 return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.", resume_at="archive_ci")
             if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", "archive"):
