@@ -243,3 +243,32 @@ def test_queue_message_names_a_cancelled_or_parked_blocker(tmp_path, monkeypatch
         o.store.transition(other, state)
     assert o.queued(wi, "intent") and wi.step == "queued"
     assert "`openspec/changes/olu/`" in said[0] and "#51" in said[0].split("park edilmiş")[1] and labels == ["needs:technical"]
+
+
+def test_specs_written_at_the_same_time_get_different_scenario_numbers(world, tmp_path):   # noqa: F811
+    """factory-drill-fixture#212 ve #226: öteki iş merge olunca onay yalnızca numara çakışması yüzünden düştü."""
+    o, gh, wi, _ = world
+    other = o.store.create("conduit", HUB, 2, "sha")
+    other.data["change_id"] = "add-other"
+    o.store.save(other)
+    src = tmp_path / "src" / "conduit-hub"
+    git("checkout", "-q", "-b", f"wi/{other.id}/spec", cwd=src)
+    write(src, {"openspec/changes/add-other/specs/version/spec.md": "## ADDED Requirements\n\n#### Scenario: AC-version-002 a\n#### Scenario: AC-version-003 b\n"})
+    git("add", "-A", cwd=src)
+    git("commit", "-q", "-m", "öteki", cwd=src)
+    git("push", "-q", str(gh.remotes / f"{HUB}.git"), f"wi/{other.id}/spec", cwd=src)
+    repo = o.repo(HUB)
+    repo.sync()
+    repo.git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+    wi.data["change_id"] = "add-mine"
+    d = "openspec/changes/add-mine"
+    ws = write(tmp_path / "ws", {f"repo/{d}/specs/version/spec.md": "#### Scenario: AC-version-001 eski\n#### Scenario: AC-version-002 x\n#### Scenario: AC-version-003 y\n#### Scenario: AC-version-004 z\n",
+                                 f"repo/{d}/tasks.md": "- [ ] 1.1 (AC-version-002, 004)\n"})
+    res = sessions.SessionResult("intent-agent", True, changed=[f"{d}/specs/version/spec.md"], workspace=ws, pr_body="`AC-version-002`–`004` yeni, `AC-version-001` aynı; 200 karakter")
+    o.free_numbers(wi, repo, res)
+    text = (ws / "repo" / d / "specs/version/spec.md").read_text(encoding="utf-8")
+    assert [ln[-2:] and ln.split()[2] for ln in text.splitlines()] == ["AC-version-001", "AC-version-004", "AC-version-005", "AC-version-006"]
+    assert res.pr_body == "`AC-version-004`–`006` yeni, `AC-version-001` aynı; 200 karakter" and "(AC-version-004, 006)" in (ws / "repo" / d / "tasks.md").read_text(encoding="utf-8")
+    assert f"{d}/tasks.md" in res.changed
+    o.free_numbers(wi, repo, res)   # çakışma kalmadı: ikinci kez değişmez
+    assert len([r for r in o.store.audit_rows(wi.id) if r["event"] == "scenarios.renumbered"]) == 1
