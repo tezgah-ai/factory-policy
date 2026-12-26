@@ -39,6 +39,8 @@ State'ler: `intent → spec → tests_red → build → verify → merged_test �
 
 Gerekenler: Python 3.12, Node 22, git, `gh auth login` ile oturum açılmış GitHub CLI, oturum açılmış `claude` CLI.
 
+Projenin `projects.yaml`'da `board`'u varsa GitHub CLI token'ında `project` scope'u da gerekir: `gh auth refresh -s project`. Board'da beklenen alan ve sütun adları `orchestrator/board.py`'dedir.
+
 ```bash
 python -m venv .venv && .venv/Scripts/python -m pip install -e .[dev]     # Linux/macOS: .venv/bin/python
 python -m pytest tests -q                 # kontrollerin unit test'leri

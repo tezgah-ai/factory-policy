@@ -151,6 +151,13 @@ def cmd_doctor(o: Orchestrator, a) -> int:
             check(f"repo {full}", True)
         except Exception as e:
             check(f"repo {full}", False, str(e)[:100])
+    for name, p in o.policy.projects["projects"].items():
+        if p.get("board"):
+            try:
+                o.board.meta(p["board"])
+                check(f"board {name}", True, f"(Projects {p['board']})")
+            except Exception as e:
+                check(f"board {name}", False, str(e)[:200])
     files = sorted(o.store.backup_dir().glob("factory-*.db"))
     print(f"yedekler: {o.store.backup_dir()} ({len(files)} dosya; son: {files[-1].name if files else 'yok'})")
     print(f"kimlik modu: {o.policy.identity['mode']}; kayıtlar: {o.home}")
