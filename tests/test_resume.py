@@ -246,3 +246,28 @@ def test_backup_is_complete_and_old_ones_are_pruned(tmp_path, monkeypatch):
     (d / "baska.db").write_text("dokunulmaz")
     last = [o.store.backup(2) for _ in range(3)][-1]
     assert sorted(p.name for p in d.iterdir())[0] == "baska.db" and len(list(d.glob("factory-*.db"))) == 2 and last.is_file()
+
+
+class RedCi(FlowGH):
+    """`ci` ilk `red` koşuda dış servis hatasıyla kırmızı; yeniden koşulunca sıradaki sonuç gelir."""
+    red, attempt = 1, 1
+
+    def get(self, path, **kw):
+        if path.endswith("/actions/runs"):
+            return {"workflow_runs": [{"id": 5, "name": "ci", "run_number": 1, "run_attempt": self.attempt, "status": "completed", "conclusion": "failure" if self.attempt <= self.red else "success"}]}
+        return super().get(path, **kw)
+
+    def post(self, path, body=None, **kw):
+        if path.endswith("/runs/5/rerun-failed-jobs"):
+            self.attempt += 1
+        return super().post(path, body, **kw)
+
+
+@pytest.mark.parametrize("red,ends", [(1, "deployed_test"), (9, "parked")])
+def test_archive_ci_is_rerun_once_before_parking(tmp_path, red, ends):
+    """conduit-hub#127: Docker Hub 502 verdi, iş park edildi."""
+    gh = RedCi(["success"] * 9)
+    gh.red = red
+    o = start(tmp_path, gh, "deployed_test", "archive_ci", archive_pr=6, archive_head=SHA, regate=True)
+    wi = ticks(o, 5)
+    assert wi.state == ends and gh.attempt == 2 and len(events(o, "ci.rerun")) == 1

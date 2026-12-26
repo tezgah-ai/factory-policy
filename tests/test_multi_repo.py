@@ -534,6 +534,22 @@ def test_endless_spec_fixes_park(world, monkeypatch):
     assert "sayfa boyutu 10" in wi.parked_reason and "rounds.spec_fix" in wi.parked_reason
 
 
+def test_preview_that_never_started_is_rerun_without_a_coder(world, monkeypatch):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    real, down = o.reports, [1]
+
+    def reports(repo, run_id, dest, name="factory-reports"):
+        if run_id.startswith("acc") and gh.log[-1] == ("acceptance", False) and down:
+            down.pop()
+            return False   # koşu raporlardan önce düştü
+        return real(repo, run_id, dest, name)
+    monkeypatch.setattr(o, "reports", reports)
+    gh.fail_acceptance = 1
+    wi = drive(o, wi, {"verify"})
+    assert [n for n, *_ in seen].count("coder") == 2 and len(events_of(o, wi, "acceptance.rerun")) == 1
+
+
 def test_half_merged_set_is_not_pulled_in(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"verify"})
