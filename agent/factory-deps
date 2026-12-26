@@ -1,0 +1,21 @@
+#!/usr/local/bin/python
+"""Bir reponun test dependency'lerini /deps altına kurar. Ağı açık, ama token'sız ve reponun kodu olmadan koşar:
+/manifests yalnızca manifest dosyalarını taşır, npm script'leri kapalıdır, Python paketlerinde yalnızca wheel kurulur."""
+import json
+import pathlib
+import shutil
+import subprocess
+import tomllib
+
+M, D = pathlib.Path("/manifests"), pathlib.Path("/deps")
+if (M / "package-lock.json").is_file():
+    for n in ("package.json", "package-lock.json"):
+        shutil.copy(M / n, D / n)
+    subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], cwd=D, check=True)
+if (M / "pyproject.toml").is_file():
+    p = tomllib.loads((M / "pyproject.toml").read_text("utf-8"))
+    project = p.get("project", {})
+    reqs = [*project.get("dependencies", []), *(x for g in project.get("optional-dependencies", {}).values() for x in g), *p.get("build-system", {}).get("requires", [])]
+    subprocess.run(["python", "-m", "venv", str(D / "venv")], check=True)
+    subprocess.run([str(D / "venv/bin/pip"), "install", "-q", "--only-binary=:all:", *reqs], check=True)
+(D / "ok").write_text(json.dumps(sorted(x.name for x in D.iterdir())))

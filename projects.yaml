@@ -9,5 +9,13 @@ projects:
   conduit:                   # Faz 2: RealWorld (Conduit); üç repo
     hub: conduit-hub
     repos: [conduit-api, conduit-web]
+    agent_tests:             # agent'ın container'da `factory-test` ile koştukları; test komutu factory.yaml'dan gelir
+      conduit-api:
+        services: [postgres]
+        env: {DATABASE_URL: "postgresql+psycopg://postgres@localhost:5432/test"}
+        setup: ["python -m alembic upgrade head"]
+        single: "python -m pytest"   # argüman verilince `command` yerine koşar
+      conduit-web:
+        after: ["npm run typecheck"]
     board: 2                 # GitHub Projects numarası; orchestrator işlerin kartlarını günceller (yazılmazsa kapalı)
     ops_issue: null

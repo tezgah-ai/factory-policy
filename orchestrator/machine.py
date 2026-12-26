@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,7 +36,7 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import dependencies, sessions
+from . import container, dependencies, sessions
 from .board import Board
 from .gitops import Repo
 from .records import Records
@@ -66,6 +67,7 @@ class Orchestrator:
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
+        self._runner_down = False
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
 
     # --- yardımcılar ---------------------------------------------------------------------
@@ -461,9 +463,16 @@ class Orchestrator:
             if not optional:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
-        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort")})
+        if self.policy.limits["session"]["runner"] == "docker" and not container.available():
+            if not self._runner_down:   # Docker kapalı: iş hata saymadan bekler, bir kez yazılır
+                self._runner_down = True
+                self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker"})
+            return None
+        self._runner_down = False
+        self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {"branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"),
+                                                          "runner": self.policy.limits["session"]["runner"], "auth": self.auth_kind()})
         res = sessions.run_session(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role,
-                                   work_item=wi.id, task=task, inputs=inputs, branch=branch, context=context or [])
+                                   work_item=wi.id, task=task, inputs=inputs, branch=branch, context=context or [], tests=self.agent_tests(wi, fy, repo.full_name))
         wi.cost_usd += res.cost_usd
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
@@ -480,6 +489,17 @@ class Orchestrator:
             return None
         wi.data["session_failures"] = 0
         return res
+
+    def auth_kind(self) -> str:
+        """Agent hangi kimlikle çalışır: API key (ödenen) ya da abonelik (plan sınırından düşer)."""
+        return "api_key" if os.environ.get("ANTHROPIC_API_KEY") else "subscription"
+
+    def agent_tests(self, wi: WorkItem, fy: dict, full: str) -> dict | None:
+        """Agent'ın bu repoda koşabileceği testler: komut factory.yaml'dan, ortam projects.yaml'dan (agent_tests)."""
+        short = full.split("/")[1]
+        cfg = (self.policy.projects["projects"].get(wi.project, {}).get("agent_tests") or {}).get(short)
+        svcs = list(factory_yaml.services_of(fy, short).values()) if cfg is not None and fy else []
+        return {**cfg, "command": svcs[0]["test"]["command"]} if svcs else None
 
     # --- keşif -------------------------------------------------------------------------
     def project_repos(self) -> list[tuple[str, str]]:
@@ -1116,7 +1136,7 @@ class Orchestrator:
         if not files:
             return []
         plan = "\n".join(f.read_text(encoding="utf-8") for f in sorted(ch.dir.rglob("*.md")))
-        packages, problems, extra = dependencies.process(res.workspace / "repo", res.changed, base_text, plan, sessions.clean_env(self.home))
+        packages, problems, extra = dependencies.process(res.workspace / "repo", res.changed, base_text, plan, sessions.clean_env(self.home), self.policy.limits["dependencies"])
         res.changed = sorted(set(res.changed) | set(extra))
         if packages or problems:
             self.store.audit(wi.id, "orchestrator", "dependencies.changed", {"repo": full, "packages": packages, "problems": problems})

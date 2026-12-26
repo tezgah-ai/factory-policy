@@ -1,0 +1,65 @@
+#!/usr/local/bin/python
+"""Agent'ın tek komutu: repo/ klasörünün bir kopyasında projenin test komutlarını koşar. Kopyada koştuğu için
+testin ürettiği dosyalar workspace'e karışmaz. Ayar input/tests.json'dadır (projects.yaml, agent_tests).
+
+  factory-test              # bütün komutlar
+  factory-test <argüman>    # yalnızca test komutu, argüman eklenerek (örnek: factory-test tests/test_x.py)
+"""
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+
+RUN, DEPS, PG = pathlib.Path("/tmp/run"), pathlib.Path("/deps"), pathlib.Path("/tmp/pg")
+PGBIN = "/usr/lib/postgresql/17/bin/"
+cfg = json.loads(pathlib.Path("/ws/input/tests.json").read_text("utf-8"))
+shutil.rmtree(RUN, ignore_errors=True)
+shutil.copytree("/ws/repo", RUN, ignore=shutil.ignore_patterns("node_modules", ".venv", "__pycache__"))
+# token ve proxy ayarı testlere geçmez
+env = {"HOME": "/tmp", "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1", "PATH": f"{DEPS}/venv/bin:/usr/local/bin:/usr/bin:/bin", **cfg.get("env", {})}
+
+
+def sh(cmd, quiet=False, timeout=240):
+    argv = shlex.split(cmd) if isinstance(cmd, str) else cmd
+    try:
+        p = subprocess.run(argv, cwd=RUN, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+        rc, out = p.returncode, p.stdout
+    except subprocess.TimeoutExpired as e:
+        rc, out = 124, (e.stdout or b"").decode("utf-8", "replace") + f"\n{timeout} saniyede bitmedi"
+    if rc or not quiet:
+        print(f"$ {shlex.join(argv)}  (çıkış {rc})\n{out[-12000:]}", flush=True)
+    return rc
+
+
+def need(cmd):
+    if sh(cmd, quiet=True):
+        sys.exit("Hazırlık başarısız; test koşmadı.")
+
+
+if "postgres" in cfg.get("services", []):
+    if not PG.exists():
+        need([PGBIN + "initdb", "-D", str(PG), "-U", "postgres", "-A", "trust", "--no-sync"])
+        need([PGBIN + "pg_ctl", "-D", str(PG), "-w", "-l", "/tmp/pg.log", "-o", "-c fsync=off -k /tmp", "start"])
+    need([PGBIN + "psql", "-h", "localhost", "-U", "postgres", "-q", "-c", "DROP DATABASE IF EXISTS test WITH (FORCE)", "-c", "CREATE DATABASE test"])
+if (DEPS / "node_modules").is_dir():
+    (RUN / "node_modules").mkdir()
+    for x in (DEPS / "node_modules").iterdir():   # araçların cache klasörü yazılabilir kalsın diye tek tek bağlanır
+        (RUN / "node_modules" / x.name).symlink_to(x)
+if (DEPS / "venv").is_dir() and (RUN / "pyproject.toml").is_file():
+    if not pathlib.Path("/tmp/venv").exists():
+        shutil.copytree(DEPS / "venv", "/tmp/venv", symlinks=True)
+    env["PATH"] = env["PATH"].replace(f"{DEPS}/venv", "/tmp/venv")
+    need(["/tmp/venv/bin/python", "-m", "pip", "install", "-q", "--no-deps", "--no-index", "--no-build-isolation", "-e", "."])
+for c in cfg.get("setup", []):
+    need(c)
+args = sys.argv[1:]
+rc = 0
+for i, c in enumerate([cfg.get("single", cfg["command"]) if args else cfg["command"], *([] if args else cfg.get("after", []))]):
+    argv = shlex.split(c)
+    if args and i == 0:
+        argv += (["--"] if argv[0] == "npm" else []) + args
+    rc = sh(argv) or rc
+sys.exit(rc)

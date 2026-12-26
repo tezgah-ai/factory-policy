@@ -22,6 +22,7 @@ from checks.common.github import GitHub
 
 from checks.common.policy import Policy
 
+from . import container
 from .machine import Orchestrator
 
 
@@ -31,7 +32,7 @@ def home() -> Path:
 
 def load_secrets() -> None:
     """FACTORY_HOME/secrets.env dosyasındaki ANAHTAR=değer satırlarını ortama alır; ortamda zaten varsa dokunmaz.
-    Dosya repoda durmaz. Agent session'ına yalnızca ANTHROPIC_API_KEY geçer (sessions.clean_env)."""
+    Dosya repoda durmaz. Agent session'ına yalnızca kendi kimliği geçer (container.auth_env, sessions.clean_env)."""
     f = home() / "secrets.env"
     if not f.is_file():
         return
@@ -43,6 +44,8 @@ def load_secrets() -> None:
 
 def cmd_run(o: Orchestrator, a) -> int:
     poll = o.policy.limits["orchestrator"]["poll_seconds"]
+    if o.policy.limits["session"]["runner"] == "docker" and (n := container.cleanup()):
+        print(f"önceki süreçten kalan {n} agent container'ı durduruldu")
     while True:
         o.tick()
         active = o.store.all(active_only=True)
@@ -123,8 +126,13 @@ def cmd_doctor(o: Orchestrator, a) -> int:
         nonlocal ok
         ok &= bool(good)
         print(f"{'✅' if good else '❌'} {name} {detail}")
-    check("claude CLI", shutil.which("claude"))
-    check("Claude erişimi", True, "(Console API anahtarı)" if os.environ.get("ANTHROPIC_API_KEY") else "(bu makinedeki claude oturumu; API anahtarı yok)")
+    runner = o.policy.limits["session"]["runner"]
+    if runner == "docker":
+        check("docker", container.available(), f"(agent runner: {runner}; Claude Code {o.policy.versions['claude_code']})")
+        check("Claude erişimi", container.auth_env(), "(" + (", ".join(container.auth_env()) or "secrets.env'e CLAUDE_CODE_OAUTH_TOKEN yazın: claude setup-token") + ")")
+    else:
+        check("claude CLI", shutil.which("claude"), f"(agent runner: {runner})")
+        check("Claude erişimi", True, "(Console API anahtarı)" if os.environ.get("ANTHROPIC_API_KEY") else "(bu makinedeki claude oturumu; API anahtarı yok)")
     check("git", shutil.which("git"))
     check("npx (OpenSpec CLI için)", shutil.which("npx"))
     check("agents.yaml", not o.policy.validate_agents(), str(o.policy.validate_agents()))

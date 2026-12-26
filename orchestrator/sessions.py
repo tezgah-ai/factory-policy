@@ -4,7 +4,8 @@ Session runner: role göre süzülmüş bir workspace kurar ve agent runtime'ın
 Session gateway: agent'ın bıraktığı değişikliği path ownership'e göre ön kontrolden geçirir ve rol adına push eder.
 
 Agent'ın elinde GitHub token'ı yoktur; GitHub'a yalnızca gateway yazar (F3, K2). Workspace'te `.git` bulunmaz.
-Yerel profilde container ve egress izolasyonu YOKTUR (bilinen açık); araç izinleri workspace klasörüyle sınırlanır.
+`session.runner: docker` iken agent egress'i sınırlı bir container'da çalışır (container.py); `local` iken doğrudan operator
+makinesinde çalışır ve izolasyon yoktur. İki durumda da araç izinleri workspace klasörüyle sınırlanır.
 """
 from __future__ import annotations
 
@@ -21,9 +22,19 @@ from pathlib import Path
 from checks.common.paths import any_match
 from checks.common.policy import Policy, schema_errors
 
+from . import container
 from .gitops import Repo
 
 IGNORE = re.compile(r"(^|/)(__pycache__|\.pytest_cache|node_modules|\.venv)(/|$)|\.pyc$")
+TESTS_NOTE = """
+## Testleri koşma
+
+Bu session'da tek bir komut çalıştırabilirsin: `factory-test`. `repo/` klasörünün kopyasında bu reponun unit test'lerini ve kontrollerini koşar.
+
+- `factory-test`: hepsi. `factory-test <argüman>`: yalnızca test komutu, argüman eklenerek (örnek: `factory-test tests/test_x.py`).
+- `done` göndermeden önce `factory-test`'i koş ve senin düzeltebileceğin hataları gider. Acceptance test'ler burada koşmaz; onları CI koşar.
+- Ağ kapalıdır: bu turda eklediğin yeni bir paket kurulu değildir ve onu import eden testler burada geçmez. Bunu düzeltmeye çalışma; CI kurar.
+"""
 SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|^GH_|^GITHUB_|^AZURE_|^ARM_|^AWS_|^CLAUDE|^ANTHROPIC_|^FACTORY_", re.I)
 
 
@@ -118,30 +129,44 @@ def clean_env(home: Path) -> dict[str, str]:
     return env
 
 
+def leaked(text: str) -> bool:
+    """Agent'ın kimliği bir çıktıya yazılmış mı? Container'da agent kendi token'ını okuyabilir; gateway onu dışarı geçirmez."""
+    return any(v in text for v in container.auth_env().values())
+
+
 def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> dict:
     """Headless Claude Code. Araçlar workspace klasörüyle sınırlıdır; ayar dosyaları yüklenmez."""
     lim = policy.limits["session"]
+    boxed, tests = lim["runner"] == "docker", (ws / "input" / "tests.json").is_file()
     exe = shutil.which("claude")
-    if not exe:
+    if not exe and not boxed:
         return {"is_error": True, "result": "claude CLI bulunamadı"}
     # Dosya araçları klasörle sınırlanır: herkes workspace'i okur ve outbox/'a yazar; yalnızca push
     # işlevi olan roller repo/'ya yazar. (CLI'de Write ve Edit'in izni `Edit(...)` kuralıyla verilir.)
     tools = ["Read(./**)", "Edit(./outbox/**)"]
     if "push" in role.get("gateway", []):
         tools.append("Edit(./repo/**)")
-    for t in role.get("tools", []):
-        if t.startswith("Bash") and lim.get("allow_bash", False):
-            tools.append(t)
-    cmd = [exe, "-p", "--model", role["models"][0], *(["--effort", role["effort"]] if role.get("effort") else []), "--output-format", "json", "--max-turns", str(lim["max_turns"]),
+    if boxed and tests:   # tek komut: projenin testlerini workspace'in kopyasında koşar
+        tools += ["Bash(factory-test)", "Bash(factory-test *)"]
+    cmd = ["-p", "--model", role["models"][0], *(["--effort", role["effort"]] if role.get("effort") else []), "--output-format", "json", "--max-turns", str(lim["max_turns"]),
            "--setting-sources", "", "--allowedTools", *tools]
-    denied = ["WebFetch", "WebSearch", "Agent", "Task", "NotebookEdit"] + ([] if lim.get("allow_bash", False) else ["Bash", "PowerShell"])
+    denied = ["WebFetch", "WebSearch", "Agent", "Task", "NotebookEdit"] + (["PowerShell"] if boxed and tests else ["Bash", "PowerShell"])
     cmd += ["--disallowedTools", *denied]
     t0 = time.time()
-    try:
-        p = subprocess.run(cmd, input=prompt, cwd=ws, env=clean_env(home), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=lim["timeout_minutes"] * 60)
-    except subprocess.TimeoutExpired:
-        return {"is_error": True, "result": "session timeout", "seconds": time.time() - t0}
+    if boxed:
+        try:
+            p, seconds = container.run(ws, prompt, cmd, policy, tests=tests)
+        except container.RunnerError as e:
+            return {"is_error": True, "result": f"container: {e}", "seconds": time.time() - t0}
+        if p is None:
+            return {"is_error": True, "result": "session timeout", "seconds": seconds}
+        t0 = time.time() - seconds   # imaj ve dependency hazırlığı session süresine girmez
+    else:
+        try:
+            p = subprocess.run([exe, *cmd], input=prompt, cwd=ws, env=clean_env(home), capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=lim["timeout_minutes"] * 60)
+        except subprocess.TimeoutExpired:
+            return {"is_error": True, "result": "session timeout", "seconds": time.time() - t0}
     (ws / "session.stdout.json").write_text(p.stdout or "", encoding="utf-8")
     try:
         out = json.loads(p.stdout)
@@ -153,19 +178,37 @@ def run_agent(ws: Path, prompt: str, role: dict, policy: Policy, home: Path) -> 
 
 def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str, work_item: str, task: str,
                 inputs: dict[str, str], main_ref: str = "origin/main", branch: str | None = None,
-                context: list[Context] = ()) -> SessionResult:
+                context: list[Context] = (), tests: dict | None = None) -> SessionResult:
+    """`tests`: agent'ın `factory-test` ile koşabildiği test ayarı (projects.yaml, agent_tests); yalnızca docker runner'da."""
     role = policy.role(role_name)
+    if policy.limits["session"]["runner"] != "docker" or role_name not in policy.limits["session"]["run_tests"]:
+        tests = None
+    if tests:
+        task += TESTS_NOTE
     ws = home / "sessions" / (f"{work_item}-{role_name}-" + (f"{repo.full_name.split('/')[1]}-" if context else "") + str(int(time.time())))
+    base, n = ws, 1
+    while True:   # aynı saniyede başlayan iki session aynı klasörü paylaşmaz
+        try:
+            ws.mkdir(parents=True)
+            break
+        except FileExistsError:
+            n += 1
+            ws = base.with_name(f"{base.name}-{n}")
     branch_ref = f"origin/{branch}" if branch and repo.has_branch(branch) else None
     protocol = (policy.root / "roles" / "_protocol.md").read_text(encoding="utf-8")
     prompt_md = (policy.root / "roles" / role_name / "prompt.md").read_text(encoding="utf-8")
     full = f"{prompt_md}\n\n{protocol}\n\n# Bu session'ın görevi\n\n{task}\n"
     before = build_workspace(ws, repo, role, table, main_ref=main_ref, branch_ref=branch_ref, inputs={**inputs, "task.md": full}, context=context, branch=branch)
+    if tests:
+        container.write_tests(ws, tests)
     out = run_agent(ws, full, role, policy, home)
     res = SessionResult(role_name, ok=not out.get("is_error", False), workspace=ws, cost_usd=float(out.get("total_cost_usd") or 0),
                         turns=int(out.get("num_turns") or 0), seconds=round(out.get("seconds", 0), 1))
     if not res.ok:
         res.error = str(out.get("result") or out.get("subtype") or "session başarısız")[:500]
+        return res
+    if any(leaked(f.read_text(encoding="utf-8", errors="replace")) for f in (ws / "outbox").rglob("*") if f.is_file()):
+        res.ok, res.error = False, "session çıktısında agent'ın kimlik bilgisi var; çıktı kullanılmadı"
         return res
     # outbox
     req_file = ws / "outbox" / "request.json"
@@ -205,6 +248,8 @@ def run_session(*, policy: Policy, home: Path, repo: Repo, table, role_name: str
         cls = table.classify(p)
         if "push" not in role.get("gateway", []) or cls != own:
             res.violations.append(f"{p} ({cls})")
+        elif p in after and leaked((ws / "repo" / p).read_text(encoding="utf-8", errors="replace")):
+            res.violations.append(f"{p} (kimlik bilgisi içeriyor)")
     return res
 
 

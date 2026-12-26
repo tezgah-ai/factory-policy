@@ -11,7 +11,7 @@
 
 Kurallar:
 
-1. Git, GitHub ve ağ erişimin yoktur; komut çalıştıramazsın (shell aracı yoktur). Değişikliğini `repo/` altındaki dosyaları dosya yazma ve düzenleme araçlarıyla yaparsın; yeni klasör için ayrı bir adım gerekmez, dosyayı yazınca klasör oluşur. Commit'i ve push'u gateway senin adına yapar.
+1. Git, GitHub ve ağ erişimin yoktur. Görevinde açıkça izin verilen komut dışında komut çalıştıramazsın. Değişikliğini `repo/` altındaki dosyaları dosya yazma ve düzenleme araçlarıyla yaparsın; yeni klasör için ayrı bir adım gerekmez, dosyayı yazınca klasör oluşur. Commit'i ve push'u gateway senin adına yapar.
    Dosya silemezsin: silinmesi gereken dosyaları `outbox/request.json`'da `"delete": ["repo/<yol>", ...]` alanıyla bildir; gateway siler.
 2. Yalnızca kendi path class'ına yazabilirsin. Başka bir yola dokunursan hiçbir değişikliğin kabul edilmez.
 3. Dosyaları bulmak için `input/tree.txt` dosyasını oku; klasör taraması yapamazsın.

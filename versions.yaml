@@ -2,3 +2,4 @@
 openspec: "2.4.1"
 python: "3.12"
 node: "22"
+claude_code: "2.1.358"         # agent container'ındaki sürüm (agent/Dockerfile)
