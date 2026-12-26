@@ -821,6 +821,8 @@ class Orchestrator:
         step = wi.data.pop("resume_at", "")
         if state == "deployed_test" and not step:   # bu state'in boş adımı yoktur
             step = "archive_ci" if wi.data.get("archive_pr") else "archive"
+        if state == "build" and not step and "only_acceptance" in wi.data:   # kod yazılmıştı: önce güncel main ile yeniden koşulur, eski geri bildirimle coder çalışmaz
+            step = "ci"
         if step in ("lint", "gate", "archive_ci"):
             wi.data["regate"] = True
         # spec'te önce park sırasında yazılmış `/revise` okunur; yoksa s_spec kontrolü yeniden ister
@@ -1414,7 +1416,7 @@ class Orchestrator:
             red = [r for r, (run, _) in res.items() if run["conclusion"] != "success"]
             if not red:
                 wi.data["feedback"] = ""
-                wi.data.pop("only_acceptance", None)
+                wi.data["only_acceptance"] = False   # bundan sonraki geri bildirim reviewer'ındır
                 wi.data.pop("no_change", None)
                 self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
@@ -1486,7 +1488,7 @@ class Orchestrator:
         # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
         if idle and self.multi(wi) and wi.data.get("feedback") and (wi.data.get("round_changed") or len(todo) > len(idle)):
             todo[:] = [r for r in todo if r not in idle]
-        elif idle and wi.data.get("only_acceptance") and not trouble:
+        elif idle and self.multi(wi) and wi.data.get("feedback") and wi.data.get("only_acceptance", True) and not trouble:
             return self.not_the_code(wi, notes)
         elif idle:
             trouble += [self.tag(wi, r) + "Hiçbir dosya değişmedi." for r in idle]
