@@ -374,6 +374,15 @@ def advance_main(o, tmp_path, full: str, files: dict[str, str]) -> None:
     o.repo(full).git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
 
 
+def test_policy_pin_or_document_on_main_does_not_restart_the_job(world, tmp_path):
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    advance_main(o, tmp_path, API, {".github/workflows/factory-checks.yml": "pin\n", "docs/x.md": "x\n"})
+    assert o.refresh(wi) is False
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    assert o.refresh(wi) is True
+
+
 def test_moved_main_is_merged_in_and_retested_without_new_review(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"verify"})
