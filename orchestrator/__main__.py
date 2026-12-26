@@ -3,6 +3,7 @@
   python -m orchestrator run [--once] [--until-idle]   poll döngüsü
   python -m orchestrator status [WI]                   işlerin durumu / bir işin audit log'u
   python -m orchestrator kill-switch on|off|show       organization variable'ı
+  python -m orchestrator drain                         süren session'lar bitince orchestrator durur (güncelleme öncesi)
   python -m orchestrator resume WI                     park edilmiş işe `resume` label'ı ekler
   python -m orchestrator doctor                        kurulum kontrolü
   python -m orchestrator report [--since TARİH]        M6 ölçümleri (audit log'dan, Markdown)
@@ -46,7 +47,15 @@ def cmd_run(o: Orchestrator, a) -> int:
     poll = o.policy.limits["orchestrator"]["poll_seconds"]
     if o.policy.limits["session"]["runner"] == "docker" and (n := container.cleanup()):
         print(f"önceki süreçten kalan {n} agent container'ı durduruldu")
+    drain = o.home / "drain"
+    drain.unlink(missing_ok=True)
     while True:
+        if drain.exists():
+            print(f"drain: süren {len(o._running)} iş adımı bekleniyor", flush=True)
+            o.join()
+            drain.unlink(missing_ok=True)
+            print("drain: orchestrator durdu", flush=True)
+            return 0
         o.tick()
         if a.once or a.until_idle:
             o.join()
@@ -55,6 +64,12 @@ def cmd_run(o: Orchestrator, a) -> int:
             break
         time.sleep(poll)
     return cmd_status(o, a)
+
+
+def cmd_drain(o: Orchestrator, a) -> int:
+    (o.home / "drain").touch()
+    print("orchestrator süren session'lar bitince duracak; yeni adım başlatılmaz")
+    return 0
 
 
 def cmd_status(o: Orchestrator, a) -> int:
@@ -190,6 +205,7 @@ def main(argv=None) -> int:
     k.add_argument("value", choices=["on", "off", "show"])
     rs = sub.add_parser("resume")
     rs.add_argument("work_item")
+    sub.add_parser("drain")
     sub.add_parser("doctor")
     rp = sub.add_parser("report", help="M6 ölçümleri (audit log'dan)")
     rp.add_argument("--since", default="", help="bu tarihten (ISO) sonra açılan işler")
@@ -200,7 +216,7 @@ def main(argv=None) -> int:
         from .store import Store
         return report.main(Store(home()), a.since, a.json)
     o = Orchestrator(home(), Policy())
-    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "doctor": cmd_doctor}[a.cmd](o, a)
+    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "drain": cmd_drain, "doctor": cmd_doctor}[a.cmd](o, a)
 
 
 if __name__ == "__main__":

@@ -109,8 +109,21 @@ Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`
 
 Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belgelerde cevabı olmayan, senin seçtiğin her davranış için bir satır (``- <karar> (`AC-...`); gerekçe: ...``). Kullanıcının fark edeceği karar üstte durur. Karar yoksa `Yok` yaz.
 
-## Ne zaman `blocked`
+## Karar mı, soru mu
 
-İssue, birbirinden farklı sonuç veren iki yoruma açıksa ya da gözlenebilir davranışı belirleyen bir bilgi eksikse tahmin etme; `blocked` gönder ve sorularını `questions` listesine yaz. Küçük ve geri alınabilir ayrıntılarda (mesaj metni, alan adı) makul varsayımı seç, senaryoya açıkça yaz ve `outbox/pr.md`'de belirt.
+İnsanlar intent'i kısa yazar: genel davranışı tarif eder, ayrıntıyı sana bırakır. Eksik ayrıntı soru sebebi değildir; işin onu olgun bir spec'e çevirmektir. Yazdığın her karar nokta 1'de insanın önüne gelir ve orada tek yorumla değişir. Soru ise işi, insan cevap verene kadar durdurur.
+
+**Varsayılan: karar ver.** Aklında önerebileceğin bir cevap varsa soru sorma; öneriyi uygula, senaryoya yaz ve `## Agent'ın kararları`na koy. Sayılar (sınır, sayfa boyu), sıralama, yer, ad, metin, kapsamın genişliği ve "hangi alanlar" bu türdendir: ürünün bugünkü davranışına, o da yoksa yaygın kullanıma uy ve isteği karşılayan **en küçük** kapsamı seç. Dışarıda bıraktığını "Kapsam dışı"na yaz.
+
+**Yalnızca şu durumlarda sor** (`blocked`):
+
+- **Geri alınamaz sonuç:** Yanlış seçim, var olan kullanıcı verisini siler ya da başkasına açar ve issue hangisini istediğini söylemiyor (örnek: hesap silinince yazıları ne olacak).
+- **İstek ne istediğini söylemiyor:** Gözlenebilir bir davranış çıkaramıyorsun; hangi yorumu seçsen başka bir özellik yapmış olursun (örnek: "raporlar daha iyi olsun").
+- **Çelişki:** Issue kendi içinde ya da korunması gereken bir kuralla (`protected_rules`) çelişiyor ve hangisinin geçerli olduğu metinden anlaşılmıyor. Yalnızca bugünkü davranışı değiştirmek çelişki değildir.
+- **Dışarıdan bilgi:** Cevap yalnızca insanda olan bir bilgi (hesap, anahtar, yasal metin, fiyat).
+
+Sorarken yalnızca bu ölçüyü geçenleri yaz, **en çok üç soru**. Her soru gündelik dille, tek cümlelik cevap verilebilecek biçimde ve önerinle birlikte olsun. Kalan ayrıntıları sorma; cevap gelince kendin karar ver.
+
+Cevap kısa ya da eksikse ("önerdiğin gibi", "sen karar ver") yeniden sorma: önerini uygula ve kararı yaz.
 
 Geri bildirim verilmişse (intent-lint raporu ya da insan düzeltmesi) yalnızca istenen düzeltmeyi yap; change klasörünün adını değiştirme.
