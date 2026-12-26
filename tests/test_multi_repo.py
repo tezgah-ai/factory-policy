@@ -51,6 +51,7 @@ protected_rules: []
 quarantine: []
 nondeterministic_repeat: 3
 """
+PKG = json.dumps({"name": "web", "scripts": {"test": "vitest run"}, "dependencies": {"react": "19.3.1"}}, indent=2) + "\n"
 TASKS = "## conduit-api\n\n- [ ] 1.1 Sürümü döndür\n\n## conduit-web\n\n- [ ] 2.1 Footer'da göster\n"
 DELTA = """\
 ## Purpose
@@ -258,7 +259,7 @@ def world(tmp_path, monkeypatch):
     wi = o.store.create("conduit", HUB, 1, "sha")
     gh.wi = wi.id
     trees = {HUB: {"factory.yaml": FY, "conftest.py": "x\n", "deploy/adapter.py": "x\n", "docs/product/api.md": "API\n", **change_tree(wi.id)},
-             API: {"README.md": "api\n", "src/conduit/app.py": "gizli\n"}, WEB: {"README.md": "web\n", "src/App.tsx": "x\n"}}
+             API: {"README.md": "api\n", "src/conduit/app.py": "gizli\n"}, WEB: {"README.md": "web\n", "src/App.tsx": "x\n", "package.json": PKG, "package-lock.json": "eski\n"}}
     for full, files in trees.items():
         src = write(tmp_path / "src" / full.split("/")[1], files)
         git("init", "-q", "-b", "main", cwd=src)

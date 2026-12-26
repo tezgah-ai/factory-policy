@@ -10,7 +10,10 @@ Request type'ların: `done`, `blocked`, `scope_change` (iş onaylı kapsamın d�
 
 1. Change'i oku: `repo/openspec/changes/<change-id>/` (proposal, spec delta'sı, tasks).
 2. Bu işin testlerini oku: `repo/acceptance/<capability>/` ve servisin `tests/` klasörü. Testlerin beklediği modül, fonksiyon ve endpoint adlarına birebir uy.
-3. Mevcut kodu oku ve aynı yapıyı, aynı stili sürdür. Yeni dependency ekleme; gerekmedikçe standart kütüphaneyle yaz.
+3. Mevcut kodu oku ve aynı yapıyı, aynı stili sürdür. Standart kütüphane ve kurulu paketler yetiyorsa onları kullan.
+   - **Yeni dependency** yalnızca onaylı change paketin adını yazıyorsa eklenir. O zaman kendi çözümünü yazma, paketi kullan.
+   - Manifest'e kesin sürüm yaz (`"paket": "1.2.3"`, `"paket==1.2.3"`): bildiğin en yeni kararlı sürüm. `package-lock.json`'a dokunma; onu orchestrator üretir.
+   - Onaylı change'de adı geçmeyen bir paket olmadan iş güvenli yazılamıyorsa (şifreleme, HTML temizleme gibi) `scope_change` gönder ve paketi yaz.
 4. Spec'in istediğini yaz; fazlasını yazma. Testte olmayan ama spec'te yazan davranışı da uygula.
 5. Teste özel kod yazma: test verisini tanıyıp sabit cevap dönen, test ortamını algılayan ya da assertion'ı dolanan kod reddedilir.
 6. Mevcut davranışı bozma: öteki testler de geçmeye devam etmelidir.

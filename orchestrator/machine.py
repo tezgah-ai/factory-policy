@@ -35,7 +35,7 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import sessions
+from . import dependencies, sessions
 from .gitops import Repo
 from .records import Records
 from .store import Store, WorkItem
@@ -1085,15 +1085,38 @@ class Orchestrator:
                 self.store.save(wi)
             return
         if not skip:
+            problems = self.dependencies(wi, ch, full, res, branch)
             sha = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
-            self.set_pr_field(wi, full, "work_head", sha)
+            if sha:
+                self.set_pr_field(wi, full, "work_head", sha)
             wi.data["round_changed"] = True
+            if problems:   # kod push edildi; CI beklenmeden aynı repo coder'a döner
+                self.bump(wi, "build", "Dependency sorunu (kodun push edildi, yalnızca manifest'i düzelt):\n\n" + "\n".join(f"- {p}" for p in problems)
+                          + ("\n\n" + wi.data["feedback"] if wi.data.get("feedback") else ""))
+                return
         todo.pop(0)
         if todo:
             return self.store.save(wi)
         wi.data["round_changed"] = False
         self.clear_wait(wi)
         self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, full, 'work_head') or '')[:7]})")
+
+    def dependencies(self, wi: WorkItem, ch: Change, full: str, res: sessions.SessionResult, branch: str) -> list[str]:
+        """Coder'ın manifest değişikliğini denetler, npm lockfile'ını üretir. Coder'a dönecek sorunları döndürür."""
+        repo = self.repo(full)
+        ref = f"origin/{branch}" if repo.has_branch(branch) else "origin/main"
+
+        def base_text(path: str) -> str | None:
+            return repo.git("show", f"{ref}:{path}") if path in files else None
+        files = set(repo.files(ref)) if any(Path(p).name in ("package.json", "package-lock.json", "pyproject.toml") for p in res.changed) else set()
+        if not files:
+            return []
+        plan = "\n".join(f.read_text(encoding="utf-8") for f in sorted(ch.dir.rglob("*.md")))
+        packages, problems, extra = dependencies.process(res.workspace / "repo", res.changed, base_text, plan, sessions.clean_env(self.home))
+        res.changed = sorted(set(res.changed) | set(extra))
+        if packages or problems:
+            self.store.audit(wi.id, "orchestrator", "dependencies.changed", {"repo": full, "packages": packages, "problems": problems})
+        return problems
 
     def code_repos(self, wi: WorkItem) -> list[str]:
         return wi.data.get("code_repos") or [wi.repo]
