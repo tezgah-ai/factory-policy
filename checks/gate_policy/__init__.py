@@ -52,6 +52,7 @@ class PRData:
     archive_replay: Callable[[str], dict[str, bytes]] | None = None   # change_id -> pin'li CLI'ın main'de ürettiği openspec/ ağacı
 
     hub_dir: Path | None = None   # service repo'sunun PR'ında hub'ın main'i (factory.yaml ve onaylı change oradadır)
+    issue_closed: Callable[[int], bool] | None = None   # hub'daki intent issue'su kapalı mı (iptal edilen change'in kaldırılması)
     pr_merged: Callable[[str], bool] | None = None   # kısa repo adı -> aynı branch adlı PR merge olmuş mu (merge order)
 
     contracts: Callable[[str], tuple[str | None, str | None]] | None = None   # contract yolu -> (PR'ın main'den ayrıldığı commit'teki, PR'daki metin)
@@ -292,7 +293,13 @@ def evaluate(d: PRData, policy: Policy) -> Result:
 
     # spec-integrity: onaylı change'e ve arşive yalnızca kendi yolundan dokunulur
     touched_changes = sorted(f for f in changed if re.match(r"^openspec/changes/(?!archive/)", f))
-    if is_archive and change is not None:
+    withdrawn = is_archive and change is not None and bool(changed) and all(
+        f["filename"].startswith(f"openspec/changes/{change.id}/") and f.get("status") == "removed" for f in d.files)
+    if withdrawn:   # iptal edilen işin yapılmamış change'i kaldırılıyor
+        n = change.intent()["issue"]
+        res.add("spec-integrity", bool(d.issue_closed and d.issue_closed(n)), f"`{change.id}` kaldırılamaz: intent issue'su (#{n}) kapalı değil",
+                mode=M("spec-integrity"), ok_message=f"iptal edilen `{change.id}` kaldırılıyor (#{n} kapalı)")
+    elif is_archive and change is not None:
         foreign = [f for f in touched_changes if not f.startswith(f"openspec/changes/{change.id}/")]
         not_removed = [f["filename"] for f in d.files if f["filename"] in touched_changes and f.get("status") != "removed" and not f.get("previous_filename")]
         arch = [f for f in changed if f.startswith("openspec/changes/archive/")]

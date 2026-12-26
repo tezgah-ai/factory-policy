@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import yaml
 
 from checks import factory_yaml, intent_lint, tests_red
@@ -396,6 +397,16 @@ def test_archive_bytes_difference_is_observed(tmp_path):
     res = evaluate(data, P)
     item = next(i for i in res.items if i.rule == "archive-bytes")
     assert item.status == "observe" and "openspec/specs/greeting/spec.md" in item.message and res.ok
+
+
+@pytest.mark.parametrize("closed,extra,ok", [(True, None, True), (False, None, False), (True, "openspec/changes/baska/intent.yaml", False)], ids=["iptal", "acik-issue", "yabanci-change"])
+def test_cancelled_change_is_withdrawn_only_when_its_issue_is_closed(tmp_path, closed, extra, ok):
+    data = archive_data(tmp_path)
+    files = [f for f in data.files if f["status"] == "removed"] + ([{"filename": extra, "status": "removed"}] if extra else [])
+    data.files, data.commits[0].files = files, files
+    data.issue_closed = lambda n: closed
+    got = {i.status for i in evaluate(data, P).items if i.rule == "spec-integrity"}
+    assert (got == {"pass"}) is ok
 
 
 def test_archive_bytes_cli_error_is_reported(tmp_path):
