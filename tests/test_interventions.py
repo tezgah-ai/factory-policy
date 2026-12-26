@@ -109,3 +109,12 @@ def test_lint_failure_is_recorded_with_its_rules(tmp_path):
     d = [r["detail"] for r in o.store.audit_rows(wi.id, 10) if r["event"] == "intent_lint.failed"]
     assert d[0]["rules"] == [{"rule": "openspec-validate", "message": "Requirement text is very long"}]
     assert "`openspec-validate` 1" in report.markdown(report.collect(o.store))
+
+
+def test_lint_report_of_this_commit_is_awaited(tmp_path, monkeypatch):
+    bodies = ["<!-- factory:gate-policy -->\neski\n<sub>head `aaaaaaa` · x</sub>", "<!-- factory:gate-policy -->\nyeni\n<sub>head `bbbbbbb` · x</sub>"]
+    o = orch(tmp_path, IssueGH())
+    monkeypatch.setattr(o.gh, "paginate", lambda *a, **kw: [{"body": bodies.pop(0) if len(bodies) > 1 else bodies[0]}], raising=False)
+    monkeypatch.setattr("orchestrator.machine.time.sleep", lambda s: None)
+    assert "yeni" in o.gate_comment(REPO, 1, "b" * 40)
+    assert o.gate_comment(REPO, 1, "c" * 40) == "" and "yeni" in o.gate_comment(REPO, 1)
