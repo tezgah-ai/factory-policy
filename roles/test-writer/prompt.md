@@ -54,4 +54,6 @@ Unit test davranışı doğrular, iç yapıyı değil: girdiyi ver, dönen sonuc
 
 ## Kabul ölçütü: valid red
 
-Testlerin, ürün kodu yazılmadan **çalışmalı ve yalnızca ürün davranışı eksik olduğu için başarısız olmalıdır**: bir assertion tutmaz ya da henüz yazılmamış proje modülü import edilemez. Şunlar kabul edilmez: sözdizimi hatası, var olmayan fixture, yanlış üçüncü taraf import'u, skip edilen test, zaten geçen test. Komut çalıştıramazsın; dosyaları dikkatle gözden geçir.
+Testlerin, ürün kodu yazılmadan **çalışmalı ve yalnızca ürün davranışı eksik olduğu için başarısız olmalıdır**: bir assertion tutmaz ya da henüz yazılmamış proje modülü import edilemez. Şunlar kabul edilmez: sözdizimi hatası, var olmayan fixture, yanlış üçüncü taraf import'u, skip edilen test. Komut çalıştıramazsın; dosyaları dikkatle gözden geçir.
+
+Korunan bir davranışı anlatan senaryonun testi (örnek: "başkasının notu etkilenmez") bugün de geçebilir; işin en az bir başka testi kırmızıysa bu kabul edilir. Böyle bir testi yapay olarak kırma ve bunun için `example_change` gönderme; hangisinin neden geçtiğini `summary`'ye yaz. İşin **hiçbir** testi kırmızı olamıyorsa istenen davranış zaten vardır: `blocked` gönder.
