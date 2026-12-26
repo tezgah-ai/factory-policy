@@ -344,3 +344,14 @@ def test_process_metrics(tmp_path, monkeypatch):
     assert m["approval_wait_minutes"] > 0 and m["intent_to_test_minutes"] > m["approval_wait_minutes"]
     md = report.markdown([m])
     assert "| Merge başına maliyet (biten iş) | 1.50 USD |" in md and "`dependency-added` 2" in md
+
+
+def test_archive_step_continues_from_a_pushed_branch(world):  # noqa: F811
+    o, gh, wi, _ = world
+    repo = o.repo(HUB)
+    repo.sync()
+    branch = f"wi/{wi.id}/archive"
+    sha = repo.commit_and_push(branch, "origin/main", lambda wt: shutil.rmtree(wt / "openspec/changes" / wi.data["change_id"]), "archive", ("t", "t@example.com"))
+    o.store.transition(wi, "deployed_test", "archive")
+    o.s_deployed_test(wi, {"title": "t"})
+    assert (wi.state, wi.step, wi.data["archive_head"]) == ("deployed_test", "archive_ci", sha) and wi.data["archive_pr"]

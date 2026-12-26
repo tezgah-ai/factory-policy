@@ -140,3 +140,20 @@ def test_tick_survives_unreachable_github(tmp_path, monkeypatch):
     monkeypatch.setattr(o, "discover", down)
     o.tick()   # arada düzeldiyse yeniden yazılır
     assert [r["event"] for r in o.store.audit_rows()].count("error") == 2
+
+
+def test_pr_opened_before_a_lost_answer_is_found_not_reopened(tmp_path, monkeypatch):
+    """GitHub PR'ı açtı ama cevap zaman aşımına uğradı (conduit-hub#48, 2026-12-26)."""
+    monkeypatch.setattr(machine.time, "sleep", lambda s: None)
+    gh = FakeGH()
+    o = orch(tmp_path, gh)
+
+    class App(FakeGH):
+        def post(self, path, body=None, **kw):
+            self.posts.append(body)
+            gh.prs = [pr(51, body["head"], "a" * 40)]
+            raise TimeoutError("The read operation timed out")
+    app = App()
+    monkeypatch.setattr(o, "role_gh", lambda role, full: app)
+    assert o.open_pr("archive", REPO, "wi/x/archive", "t", "b") == 51
+    assert o.open_pr("archive", REPO, "wi/x/archive", "t", "b") == 51 and len(app.posts) == 1

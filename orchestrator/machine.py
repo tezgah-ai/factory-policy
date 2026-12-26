@@ -707,6 +707,22 @@ class Orchestrator:
         # spec'te önce park sırasında yazılmış `/revise` okunur; yoksa s_spec kontrolü yeniden ister
         return "" if state == "spec" else step
 
+    def open_pr(self, role: str, full: str, branch: str, title: str, body: str) -> int:
+        """Branch'in açık PR'ı; yoksa rolün kimliğiyle açılır. GitHub PR'ı açıp cevabı zamanında vermeyebilir (conduit-hub#48),
+        bu yüzden her denemeden önce var olan PR aranır."""
+        head = f"{full.split('/')[0]}:{branch}"
+        for attempt in range(3):
+            found = [p for p in self.gh.paginate(f"repos/{full}/pulls", params={"state": "open", "head": head}) if p["head"]["ref"] == branch]
+            if found:
+                return found[0]["number"]
+            try:
+                return self.role_gh(role, full).post(f"repos/{full}/pulls", {"title": title, "head": branch, "base": "main", "body": body})["number"]
+            except OSError:   # TimeoutError ve URLError; istek ulaşmış olabilir
+                if attempt == 2:
+                    raise
+                time.sleep(3)
+        raise AssertionError("ulaşılmaz")
+
     def regate(self, wi: WorkItem, pr: int, full: str | None = None) -> bool:
         """`resume` sonrası gate-policy'yi bir kez yeniden ister. True: istendi, sonuç sonraki tick'lerde okunur."""
         if not wi.data.pop("regate", None):
@@ -819,8 +835,7 @@ class Orchestrator:
             sha = repo.sha(f"origin/{branch}")
         if not wi.data.get("spec_pr"):
             body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
-            pr = self.role_gh(res.role, wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"spec: {issue['title']}", "head": branch, "base": "main", "body": body})
-            wi.data["spec_pr"] = pr["number"]
+            wi.data["spec_pr"] = self.open_pr(res.role, wi.repo, branch, f"spec: {issue['title']}", body)
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
         self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
         self.clear_wait(wi)
@@ -1073,8 +1088,7 @@ class Orchestrator:
             if not self.pr_field(wi, full, "work_pr"):
                 at = "" if full == wi.repo else wi.repo
                 body = f"`{ch.id}` change'inin testleri ve kodu.\n\nIntent: {at}#{wi.issue}\nSpec: {at}#{wi.data['spec_pr']}\nWork item: `{wi.id}`\n"
-                pr = self.role_gh(res.role, full).post(f"repos/{full}/pulls", {"title": f"{ch.id}: {issue['title']}", "head": branch, "base": "main", "body": body})
-                self.set_pr_field(wi, full, "work_pr", pr["number"])
+                self.set_pr_field(wi, full, "work_pr", self.open_pr(res.role, full, branch, f"{ch.id}: {issue['title']}", body))
             todo.remove(full)
             self.store.save(wi)
         if wi.state == "parked":   # bütçe ya da tekrar eden session hatası
@@ -1481,22 +1495,24 @@ class Orchestrator:
             npx = shutil.which("npx")
 
             def apply(wt: Path) -> None:
+                if not (wt / "openspec" / "changes" / change_id).exists():
+                    return   # önceki denemede push edilmiş; PR'ı ya açılmıştır ya açılacaktır
                 p = subprocess.run([npx, "-y", f"@fission-ai/openspec@{cli}", "archive", change_id, "-y"], cwd=wt, capture_output=True, text=True, encoding="utf-8", errors="replace")
                 if p.returncode != 0 or (wt / "openspec" / "changes" / change_id).exists():
                     raise RuntimeError(f"openspec archive başarısız: {(p.stdout + p.stderr)[-600:]}")
             try:
                 sha = repo.commit_and_push(branch, "origin/main", apply, f"archive: {change_id}\n\nFactory-Work-Item: {wi.id}\nFactory-Role: archive\n",
-                                           ("factory archive", self.policy.identity["bootstrap_commit_email"]), token=self.role_token("archive", wi.repo))
+                                           ("factory archive", self.policy.identity["bootstrap_commit_email"]), token=self.role_token("archive", wi.repo)) or repo.sha(f"origin/{branch}")
             except Exception as e:
                 if self.bump(wi, "archive", str(e)):
                     self.store.save(wi)
                 return
-            pr = self.role_gh("archive", wi.repo).post(f"repos/{wi.repo}/pulls", {"title": f"archive: {change_id}", "head": branch, "base": "main",
-                                                         "body": f"`{change_id}` change'i arşive taşınır ve spec'i `openspec/specs/` altına işlenir.\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"})
-            wi.data.update(archive_pr=pr["number"], archive_head=sha)
-            self.dispatch_gate(wi, pr["number"])
+            pr = self.open_pr("archive", wi.repo, branch, f"archive: {change_id}",
+                              f"`{change_id}` change'i arşive taşınır ve spec'i `openspec/specs/` altına işlenir.\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n")
+            wi.data.update(archive_pr=pr, archive_head=sha)
+            self.dispatch_gate(wi, pr)
             self.clear_wait(wi)
-            return self.store.transition(wi, "deployed_test", "archive_ci", f"archive PR'ı açıldı (#{pr['number']})")
+            return self.store.transition(wi, "deployed_test", "archive_ci", f"archive PR'ı açıldı (#{pr})")
         if wi.step == "archive_ci":
             sha, pr_no = wi.data["archive_head"], wi.data["archive_pr"]
             if self.gh.get(f"repos/{wi.repo}/pulls/{pr_no}")["merged"]:
