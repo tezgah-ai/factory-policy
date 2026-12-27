@@ -1746,13 +1746,13 @@ class Orchestrator:
                     self.set_pr_field(wi, full, "work_head", sha)
                 wi.data["round_changed"] = True
                 todo.remove(full)
-            named = re.search(r"acceptance/\S+\.py", str(res.request.get("reason") or ""))
+            named = re.search(r"acceptance/\S+\.py", f"{res.request.get('path') or ''} {res.request.get('reason') or ''}")
             if res.request["type"] == "blocked" and named and wi.data.get("feedback") and wi.data.get("only_acceptance") and not res.violations:
                 # kırmızı acceptance testini adıyla gösterip "sorun kodda değil" diyor: bu bir `test_change` isteğidir, iş park edilmez
                 res.request.update(type="test_change", path=named[0])
             if res.request["type"] == "test_change":
                 path, why = str(res.request.get("path") or ""), res.request.get("reason") or json.dumps(res.request, ensure_ascii=False)
-                hub_test = path.startswith("acceptance/")
+                hub_test = "acceptance/" in path   # agent yolu `context/conduit-hub/acceptance/...` diye de yazabilir
                 # tek istek iki reponun testini birden anlatabilir (conduit-hub#97): gerekçede adı geçen acceptance testi hub'ın test writer'ına da gider
                 for where in dict.fromkeys(([] if hub_test else [full]) + ([wi.repo] if hub_test or named else [])):
                     tests.setdefault(where, []).append(f"- `{path or '(dosya yazılmadı)'}` (isteyen: {full.split('/')[1]} coder'ı): {why}")
