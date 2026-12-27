@@ -1122,6 +1122,9 @@ class Orchestrator:
     def s_intent(self, wi: WorkItem, issue: dict) -> None:
         branch = f"wi/{wi.id}/spec"
         if wi.step == "queued":
+            for when, ev in self.product_events(wi):   # sıra beklerken gelen düzeltme isteği sıranın gelmesini beklemez (conduit-hub#299)
+                if (ev.get("body") or "").strip().startswith("/revise"):
+                    return self.revise(wi, when, ev)
             if self.queued(wi, "intent"):
                 return
             if self.stale_spec(wi, self.repo(wi.repo)):   # beklenen iş aynı capability'nin spec'ini değiştirdi
@@ -1423,23 +1426,10 @@ class Orchestrator:
                 return
             return self.park(wi, f"onaydan sonra spec PR'ı merge edilemedi: gate-policy={'geçti' if ok else 'başarısız'}, ci={'geçti' if green else 'başarısız'} (#{pr_no})", resume_at="gate")
         # onay ya da düzeltme isteği
-        events = [(r["submitted_at"], r) for r in self.gh.paginate(f"repos/{wi.repo}/pulls/{pr_no}/reviews") if r.get("submitted_at")]
-        events += [(c["created_at"], c) for c in self.gh.paginate(f"repos/{wi.repo}/issues/{pr_no}/comments")]
-        events += [(c["created_at"], c) for c in self.human_comments(wi)]
-        seen = wi.data.get("spec_seen", "")
-        for when, ev in sorted(events, key=lambda e: e[0]):
+        for when, ev in self.product_events(wi):
             body = (ev.get("body") or "").strip()
-            if when <= seen or MARK in body or "product" not in self.policy.human_roles(user_id=ev["user"]["id"], decides_only=True):
-                continue
             if body.startswith("/revise"):
-                wi.data["spec_seen"] = when
-                wi.data["rounds"] = {}
-                wi.data.pop("regate", None)
-                wi.data["revise"] = (wi.data.get("revise", "") + f"\n- ({ev['user']['login']}) {body[len('/revise'):].strip()}").strip()
-                wi.data["feedback"] = ""
-                self.label(wi.repo, wi.issue, remove=["needs:product"])
-                self.intervention(wi, "/revise", ev["user"], when)
-                return self.store.transition(wi, "intent", "", "düzeltme istendi")
+                return self.revise(wi, when, ev)
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"], wi.data["approved_sha"] = when, ev["user"]["login"], sha
@@ -1452,6 +1442,25 @@ class Orchestrator:
                 return self.store.transition(wi, "spec", "gate", f"onay: {ev['user']['login']}")
         if self.regate(wi, pr_no):   # park edilmiş onaylı spec: onay daha önce okundu, yalnızca kontrol yenilenir
             self.store.transition(wi, "spec", "gate", f"onay daha önce verildi: {wi.data.get('approved_by')}")
+
+    def product_events(self, wi: WorkItem) -> list[tuple[str, dict]]:
+        """Product rolünün spec PR'ına ve issue'ya yazdığı, henüz işlenmemiş review ve yorumlar, eskiden yeniye."""
+        pr_no, seen = wi.data["spec_pr"], wi.data.get("spec_seen", "")
+        events = [(r["submitted_at"], r) for r in self.gh.paginate(f"repos/{wi.repo}/pulls/{pr_no}/reviews") if r.get("submitted_at")]
+        events += [(c["created_at"], c) for c in self.gh.paginate(f"repos/{wi.repo}/issues/{pr_no}/comments")]
+        events += [(c["created_at"], c) for c in self.human_comments(wi)]
+        return [(when, ev) for when, ev in sorted(events, key=lambda e: e[0])
+                if when > seen and MARK not in (ev.get("body") or "") and "product" in self.policy.human_roles(user_id=ev["user"]["id"], decides_only=True)]
+
+    def revise(self, wi: WorkItem, when: str, ev: dict) -> None:
+        wi.data["spec_seen"] = when
+        wi.data["rounds"] = {}
+        wi.data.pop("regate", None)
+        wi.data["revise"] = (wi.data.get("revise", "") + f"\n- ({ev['user']['login']}) {ev['body'].strip()[len('/revise'):].strip()}").strip()
+        wi.data["feedback"] = ""
+        self.label(wi.repo, wi.issue, remove=["needs:product"])
+        self.intervention(wi, "/revise", ev["user"], when)
+        self.store.transition(wi, "intent", "", "düzeltme istendi")
 
     def amend_spec(self, wi: WorkItem, res: sessions.SessionResult) -> None:
         """Agent onaylı bir acceptance example'ın yanlış olduğunu söyledi (F3 `example_change`; çoğu zaman main'e giren başka bir iş davranışı
