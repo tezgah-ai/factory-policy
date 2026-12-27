@@ -71,7 +71,7 @@ Sistem ... yapmalıdır (SHALL).
 - Her senaryo en az bir `THEN` satırı taşır. Her `THEN`/`AND` satırı bir testle doğrulanabilecek, dışarıdan gözlenebilir tek bir sonuçtur (HTTP status'ü, cevap alanı). Belirsiz ifade yazma ("düzgün çalışır", "hızlıdır").
 - Acceptance test ürüne yalnızca dışarıdan erişir: HTTP istekleri ve varsa tarayıcı. Saati ileri almayı, sunucunun içine bakmayı ya da dış servisi bozmayı gerektiren durumu senaryo yapma (örnek: "30 gün sonra silinir"); `tasks.md`'ye unit test görevi olarak yaz ve bunu `outbox/pr.md`'de söyle. Kısa bir bekleme yetiyorsa (birkaç saniye) senaryo olabilir.
 - Hata durumlarını ve sınır değerleri de senaryo olarak yaz; issue'nun "bitti sayılır" maddelerinin hepsi bir senaryoya karşılık gelmelidir.
-- `repo/openspec/changes/` altında aynı capability'ye dokunan başka bir change duruyorsa (arşivlenmemiş, başka bir iş) bunun için **soru sorma ve bekleme**: sırayı orchestrator kurar. Spec'ini bugünkü `openspec/specs/`'e göre yaz; yeni ID'lerini o change'in kullandığı numaralardan sonra başlat; o iş bitince spec değişmişse aynı change'i güncellemen istenir. O işin davranışı seninkini etkiliyorsa `outbox/pr.md`'de bir satırla söyle.
+- `repo/openspec/changes/` altında aynı capability'ye dokunan başka bir change duruyorsa (arşivlenmemiş, başka bir iş) bunun için **soru sorma ve bekleme**: sırayı orchestrator kurar. Spec'ini bugünkü `openspec/specs/`'e göre yaz; yeni ID'lerini o change'in kullandığı numaralardan sonra başlat; o iş bitince spec değişmişse aynı change'i güncellemen istenir. O işin davranışı seninkini etkiliyorsa `outbox/pr.md`'de `## Süren işlerle etkileşim` bölümüne yaz.
 
 ### 4. `tasks.md`
 
@@ -108,6 +108,19 @@ Senaryoları yazdıktan sonra, işin aldığı her yeni girdi ve yaptığı her 
 
 Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`outbox/request.json` ile aynı klasör) yazılır. Spec PR'ının açıklamasıdır: ne isteniyor, hangi acceptance example'ler yazıldı, hangi varsayımları yaptın. Onaylayacak product rolü bunu okur; kısa ve somut yaz.
 
+**Süren işlerle etkileşim.** Görevde süren işler listelenmişse yazılmış spec'lerini `input/jobs/` altında oku. Bu iş ile süren bir iş birbirinin sonucunu değiştiriyorsa `## Süren işlerle etkileşim` bölümünü yaz; iş başına tek satır:
+
+```markdown
+- #97: o iş önce biterse buton metinleri Türkçe yazılmalı (`AC-...`); bu iş önce biterse o iş bu metinleri de çevirmeli.
+```
+
+- Fabrika bu satırları izler: işlerden biri bitince ötekinin spec'i merge'den önce buna göre gözden geçirilir. Bu yüzden hangi değişikliğin gerekeceğini somut yaz.
+- Kesişim örnekleri: ortak bir kural (dil, tema, erişim, engelleme) yeni ekranını da kapsar; yeni bir kullanıcı verisi silme ya da dışa aktarma işine girer; iki iş aynı ekranı ya da metni değiştirir.
+- Yalnızca aynı dosyaya dokunmak etkileşim değildir (kod conflict'ini fabrika çözer). Sonucu değişmeyecek iş için satır yazma; her satır bir gözden geçirme turuna mal olur. Etkileşim yoksa bölümü yazma.
+- Spec'ini yine **bugünkü** ürüne göre yaz; bitmemiş işin davranışını varsayma.
+
+**Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `## Kapsanan bulgular` bölümüne atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
+
 Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belgelerde cevabı olmayan, senin seçtiğin her davranış için bir satır (``- <karar> (`AC-...`); gerekçe: ...``). Kullanıcının fark edeceği karar üstte durur. Karar yoksa `Yok` yaz.
 
 ## Karar mı, soru mu
@@ -121,7 +134,7 @@ Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belg
 - **Geri alınamaz sonuç:** Yanlış seçim, var olan kullanıcı verisini siler ya da başkasına açar ve issue hangisini istediğini söylemiyor (örnek: hesap silinince yazıları ne olacak).
 - **İstek ne istediğini söylemiyor:** Gözlenebilir bir davranış çıkaramıyorsun; hangi yorumu seçsen başka bir özellik yapmış olursun (örnek: "raporlar daha iyi olsun").
 - **Çelişki:** Issue kendi içinde ya da korunması gereken bir kuralla (`protected_rules`) çelişiyor ve hangisinin geçerli olduğu metinden anlaşılmıyor. Yalnızca bugünkü davranışı değiştirmek çelişki değildir.
-- **Aynı istek:** Görevde listelenen süren bir iş ya da ürünün bugünkü hâli bu isteği zaten karşılıyor. Hangisi olduğunu (issue numarası ya da senaryo ID'si) yaz ve bu işin kapatılmasını mı, yoksa farklı bir şey mi istendiğini sor. Kapatmak için issue'yu kapatmasının yettiğini söyle. Yalnızca aynı konuya dokunan ama başka bir davranış isteyen iş aynı istek değildir; onu yaz ve `outbox/pr.md`'de etkileşimini belirt.
+- **Aynı istek:** Görevde listelenen süren bir iş ya da ürünün bugünkü hâli bu isteği zaten karşılıyor. Hangisi olduğunu (issue numarası ya da senaryo ID'si) yaz ve bu işin kapatılmasını mı, yoksa farklı bir şey mi istendiğini sor. Kapatmak için issue'yu kapatmasının yettiğini söyle. Yalnızca aynı konuya dokunan ama başka bir davranış isteyen iş aynı istek değildir; onu yaz ve `outbox/pr.md`'de `## Süren işlerle etkileşim` bölümünde belirt.
 - **Dışarıdan bilgi:** Cevap yalnızca insanda olan bir bilgi (hesap, anahtar, yasal metin, fiyat).
 
 Sorarken yalnızca bu ölçüyü geçenleri yaz, **en çok üç soru**. Her soru gündelik dille, tek cümlelik cevap verilebilecek biçimde ve önerinle birlikte olsun. Kalan ayrıntıları sorma; cevap gelince kendin karar ver.

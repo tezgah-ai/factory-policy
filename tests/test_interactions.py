@@ -1,0 +1,100 @@
+"""Yan yana süren işlerin birbirine düştüğü notlar: biri bitince öteki merge'den önce ona göre gözden geçirilir."""
+from __future__ import annotations
+
+import pytest
+
+from orchestrator import interactions
+from orchestrator.sessions import SessionResult
+from tests.test_multi_repo import API, CH, HUB, WEB, drive, fetch_once, world  # noqa: F401  (fixture'lar)
+from tests.test_resume import SHA, FlowGH, start
+
+BODY = """Özet #97.
+
+## Süren işlerle etkileşim
+
+- #97: o iş önce biterse metinler
+  Türkçe olmalı.
+- **#5** bitmiş iş
+- #98 (koyu tema): yeni sayfa da uymalı
+
+## Agent'ın kararları
+
+- #99: karar
+"""
+
+
+def test_only_running_jobs_in_the_section_are_kept():
+    assert interactions.parse(BODY, {"97", "98", "99"}) == {"97": "o iş önce biterse metinler Türkçe olmalı.", "98": "koyu tema): yeni sayfa da uymalı"}
+    assert interactions.parse("bölüm yok, #97", {"97"}) == {}
+
+
+def other(o, wi, mine: dict, state="deployed_test", step="done"):
+    w = o.store.create(wi.project, wi.repo, 50, "sha")
+    w.data.update(change_id="add-dark", interactions=mine, title="Koyu tema")
+    o.store.transition(w, state, step)
+    return w
+
+
+@pytest.mark.parametrize("side", ["mine", "theirs"])
+def test_finished_job_is_checked_before_merge_and_fitting_spec_continues_without_approval(world, monkeypatch, side):  # noqa: F811
+    o, gh, wi, seen = world
+    wi.data.update(spec_head="s" * 40)
+    if side == "mine":
+        wi.data["interactions"] = {"50": "koyu temaya uymalı"}
+    o.store.save(wi)
+    wi = drive(o, wi, {"verify"})
+    w = other(o, wi, {"1": "sürüm yazısı da koyu temaya uymalı"} if side == "theirs" else {}, "merged_test", "")
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step) == ("verify", "") and not wi.data.get("amend")      # öteki iş arşivlenene kadar beklenir
+    o.store.transition(w, "deployed_test", "done")
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert wi.state == "intent" and "koyu temaya uymalı" in wi.data["amend"]["why"]
+    asked = []
+    monkeypatch.setattr(o, "session", lambda wi, role, task, inputs, **k: asked.append((role, task)) or SessionResult(role, True, {"type": "done"}))
+    o.s_intent(wi, {"title": "Sürüm", "body": ""})
+    assert asked[0][0] == "intent-agent" and "#50 `add-dark`" in asked[0][1]
+    assert (wi.state, wi.data["spec_pr"], wi.data["notes_seen"]) == ("verify", 99, ["50"]) and "amend" not in wi.data
+    monkeypatch.undo()
+    assert not o.notes_due(wi)      # aynı iş ikinci kez sorulmaz
+
+
+def test_changed_spec_goes_to_a_new_approval(world, monkeypatch):  # noqa: F811
+    o, gh, wi, seen = world
+    wi.data.update(spec_head="s" * 40, interactions={"50": "uymalı"})
+    o.store.save(wi)
+    wi = drive(o, wi, {"verify"})
+    other(o, wi, {})
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    body = "Koyu tema eklendi\n\n## Süren işlerle etkileşim\n\nYok\n"
+    monkeypatch.setattr(o, "session", lambda wi, role, *a, **k: SessionResult(role, True, {"type": "done"}, changed=[f"openspec/changes/{CH}/tasks.md"], pr_body=body))
+    monkeypatch.setattr(o, "free_numbers", lambda *a: None)
+    monkeypatch.setattr("orchestrator.sessions.push", lambda *a, **k: "n" * 40)
+    monkeypatch.setattr(o, "queued", lambda *a: False)
+    monkeypatch.setattr(o, "dispatch_gate", lambda *a: None)
+    o.s_intent(wi, {"title": "Sürüm", "body": ""})
+    assert (wi.state, wi.step, wi.data["spec_head"]) == ("intent", "lint", "n" * 40) and wi.data["spec_pr"] != 99
+    assert wi.data["amend"]["from"] == "verify" and wi.data["notes_seen"] == ["50"] and wi.data["interactions"] == {}
+
+
+def test_limit_and_unrelated_jobs_do_not_stop_the_merge(world):  # noqa: F811
+    o, gh, wi, seen = world
+    other(o, wi, {})
+    assert not o.notes_due(wi)
+    wi.data.update(interactions={"50": "x"}, note_rounds=o.policy.limits["rounds"]["interactions"])
+    assert not o.notes_due(wi) and wi.data["notes_seen"] == ["50"]
+
+
+def test_spec_waiting_for_approval_is_rewritten_first(tmp_path):
+    o = start(tmp_path, FlowGH(), interactions={"50": "uymalı"})
+    wi = o.store.all()[0]
+    other(o, wi, {})
+    o.s_spec(wi, {})
+    assert (wi.state, wi.step) == ("intent", "") and wi.data["spec_head"] == SHA
+    o.notes_fit(wi, interactions.due(o, wi))
+    assert (wi.state, wi.step) == ("spec", "")            # henüz onaylanmamıştı: aynı commit onay bekler
+    wi.data.update(approved_sha=SHA, notes_seen=[])
+    o.notes_fit(wi, interactions.due(o, wi))
+    assert (wi.state, wi.step) == ("spec", "queued")      # onay aynı commit için geçerli

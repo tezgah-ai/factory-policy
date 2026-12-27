@@ -1,0 +1,74 @@
+"""Yan yana süren işlerin birbirinden haberi: intent agent'ın düştüğü notlar kayıt olur ve unutulmaz.
+
+Agent spec PR'ında "#97 önce biterse metinler Türkçe olmalı" gibi bir not yazar. İki işten biri bitince ötekinin spec'i merge'den önce
+bu nota göre bir kez gözden geçirilir. Değişiklik gerekmezse iş insana sormadan sürer; gerekirse insan yalnızca farkı onaylar.
+Not iki yöne de geçerlidir: hangi iş önce biterse sonraki iş uyar (conduit-hub#97 ile #163 birbirini görmüş, yine de kimse uymamıştı).
+"""
+from __future__ import annotations
+
+import re
+
+HEADING, COVERED = "Süren işlerle etkileşim", "Kapsanan bulgular"
+SPEC_CHARS = 14_000
+
+
+def section(text: str, title: str) -> str:
+    m = re.search(rf"^## {re.escape(title)}\s*$(.*?)(?=^## |\Z)", text or "", re.M | re.S)
+    return m[1].strip() if m else ""
+
+
+def parse(pr_body: str, active: set[str]) -> dict[str, str]:
+    """`- #97: önce biterse ...` satırları -> {issue: not}. Yalnızca o sırada süren işler sayılır."""
+    out: dict[str, str] = {}
+    for line in re.split(r"\n(?=- )", section(pr_body, HEADING)):
+        m = re.match(r"- \W{0,3}#(\d+)\b\W*(.*)", line.strip(), re.S)
+        if m and m[1] in active:
+            out[m[1]] = " ".join(m[2].split())[:800]
+    return out
+
+
+def related(o, wi) -> list[tuple[object, str]]:
+    """Bu işle arasında not olan ve bu işin henüz değerlendirmediği öteki işler."""
+    seen, mine, out = set(wi.data.get("notes_seen", [])), wi.data.get("interactions", {}), []
+    for w in o.store.all():
+        if w.repo != wi.repo or w.id == wi.id or str(w.issue) in seen or w.state == "cancelled":
+            continue
+        notes = [n for n in (mine.get(str(w.issue)), w.data.get("interactions", {}).get(str(wi.issue))) if n]
+        if notes:
+            out.append((w, " / ".join(dict.fromkeys(notes))))
+    return out
+
+
+def due(o, wi) -> list[tuple[object, str]]:
+    return [(w, n) for w, n in related(o, wi) if w.state == "deployed_test" and w.step == "done"]
+
+
+def closing(o, wi) -> bool:
+    """Notu olan iş merge olmuş ama arşivlenmemiş: spec'i birkaç dakika içinde `openspec/specs/`'e girer, bu iş onu bekler."""
+    return any(w.state in ("merged_test", "deployed_test") and w.step != "done" for w, _ in related(o, wi))
+
+
+def task(rows: list[tuple[object, str]]) -> str:
+    if not rows:
+        return ""
+    return ("\n## Etkileşimi olan iş bitti\n\nBu işin spec'i yazılırken aşağıdaki işler sürüyordu; artık bittiler ve spec'leri `repo/openspec/specs/`'tedir. Notları bugünkü spec ve kodla "
+            "karşılaştır. Bu change'in ürüne bugün uyması için gerekiyorsa senaryoları ve görevleri değiştir ya da ekle (metin dili, yeni ekranın ortak kurala uyması, yeni kuralın bu özelliği de kapsaması gibi). "
+            "İşin istediği davranışın kendisini değiştirme. Zaten uyuyorsa hiçbir dosyayı değiştirme ve `done` gönder.\n\n"
+            + "\n".join(f"- #{w.issue} `{w.data.get('change_id')}` ({w.data.get('title', '')}): {n}" for w, n in rows) + "\n")
+
+
+def specs(o, wi, repo) -> dict[str, str]:
+    """Süren işlerin spec'leri, agent okusun diye: input/jobs/<issue>.md. Main'e girmemiş spec yalnızca burada görünür."""
+    out = {}
+    for w in o.siblings(wi):
+        change, ref = w.data.get("change_id"), f"origin/wi/{w.id}/spec"
+        if not change:
+            continue
+        root = f"openspec/changes/{change}/"
+        if not repo.has_branch(f"wi/{w.id}/spec"):
+            ref = "origin/main"
+        files = sorted(f for f in repo.files(ref) if f.startswith(root) and (f.endswith("/spec.md") or f.endswith("/proposal.md")))
+        text = "\n\n".join(f"<!-- {f} -->\n" + repo.git("show", f"{ref}:{f}") for f in files)
+        if text:
+            out[f"jobs/{w.issue}.md"] = f"# #{w.issue} {w.data.get('title', '')} ({w.state})\n\n" + text[:SPEC_CHARS] + ("\n\n… (kısaltıldı)" if len(text) > SPEC_CHARS else "") + "\n"
+    return out

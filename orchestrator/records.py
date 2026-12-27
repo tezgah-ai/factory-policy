@@ -58,6 +58,7 @@ def export(o, wi: WorkItem, dest: Path) -> dict:
         sub = f"{i:02d}-{repo.split('/')[1]}-{kind}-{run}"
         try:
             ok = o.reports(repo, run, dest / "reports" / sub, name=name)
+            shutil.rmtree(dest / "reports" / sub / "evidence", ignore_errors=True)   # görüntüler issue'dadır; kayıt reposunu büyütmez
         except GitHubError as e:
             if e.status not in (404, 410):
                 raise

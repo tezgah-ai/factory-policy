@@ -42,8 +42,9 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import container, dependencies, sessions
+from . import container, dependencies, findings, interactions, sessions
 from .board import Board
+from .evidence import Evidence
 from .gitops import Repo
 from .records import Records
 from .store import Store, WorkItem
@@ -70,6 +71,7 @@ class Orchestrator:
         self._repos: dict[str, Repo] = {}
         self._kill: tuple[float, bool] = (0.0, True)
         self.records = Records(self)
+        self.evidence = Evidence(self)
         self.board = Board(self)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self._discover_error = ""
@@ -846,6 +848,7 @@ class Orchestrator:
         with self.turn:
             self.board.sync()
             self.records.publish()   # kendi hatasını yakalar
+            self.evidence.publish()
 
     def look_around(self) -> bool:
         """Yeni intent'ler ve işe ait olmayan PR'lar. False: GitHub'a erişilemedi, bu tick atlanır."""
@@ -865,6 +868,10 @@ class Orchestrator:
             self._discover_error = err
             return False
         self._discover_error = ""
+        try:
+            findings.pick(self)
+        except Exception as e:
+            self.store.audit(None, "orchestrator", "error", {"where": "findings.pick", "error": f"{type(e).__name__}: {e}"[:300]})
         with self.exclusive():
             self.board.sync()   # yeni işin kartı, ilk session bitmeden görünür; kendi hatasını yakalar
         try:
@@ -1142,6 +1149,7 @@ class Orchestrator:
         wi.data["multi"] = is_multi_repo(fy)
         existing = wi.data.get("change_id")
         stale = bool(existing) and self.stale_spec(wi, repo)
+        active, due = {str(w.issue) for w in self.siblings(wi)}, interactions.due(self, wi)
         others = [f"- #{w.issue} `{w.data.get('change_id') or 'spec yazılıyor'}`: {w.data.get('title', '')}" for w in self.siblings(wi)]
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
@@ -1152,10 +1160,12 @@ class Orchestrator:
                 + (f"Bu iş için change klasörü zaten var: `repo/openspec/changes/{existing}/`. Onu düzelt; yeni klasör açma. "
                    "`outbox/pr.md`'yi spec'in son hâline göre baştan yaz: PR açıklaması onunla değişir.\n" if existing else "")
                 + ("Bu change yazıldıktan sonra `repo/openspec/specs/` değişti. `MODIFIED` ve `REMOVED` bloklarını bugünkü spec metnine göre yeniden kur.\n" if stale else "")
-                + ("\nProjede süren öteki işler (spec'leri main'de olmayabilir; change adlarını kullanma):\n" + "\n".join(others) + "\n" if others else "")
+                + ("\nProjede süren öteki işler (spec'leri main'de olmayabilir; change adlarını kullanma). Yazılmış spec'leri `input/jobs/<issue>.md` dosyalarındadır; bu işle etkileşenleri oku:\n" + "\n".join(others) + "\n" if others else "")
+                + ("\nReviewer'ların açık bıraktığı bulgular `input/findings.md` dosyasındadır.\n" if (known := findings.listing(self, wi.repo)) else "")
+                + interactions.task(due)
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
-        res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md")},
+        res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md"), **({"findings.md": known + "\n"} if known else {}), **interactions.specs(self, wi, repo)},
                            branch=branch, **self.multi_args(wi, "intent-agent", wi.repo))
         if res is None:
             return
@@ -1166,6 +1176,8 @@ class Orchestrator:
             wi.data["asked_after"] = last + 1
             self.label(wi.repo, wi.issue, add=["needs:product"])
             return self.store.transition(wi, "intent", "waiting_answer", "açık soru")
+        if due and res.request["type"] == "done" and not (res.changed or res.violations) and (not stale or not wi.data.get("spec_head")) and wi.data.get("amend", {"head": ""}).get("head") is not None:
+            return self.notes_fit(wi, due)
         if res.violations or not (res.changed or stale):   # stale: branch'e yalnızca main'in alınması da bir değişikliktir
             msg = ("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
             if self.bump(wi, "intent", msg):
@@ -1191,11 +1203,62 @@ class Orchestrator:
         elif res.pr_body:   # onaycı spec'in son hâlinin özetini okur
             self.role_gh(res.role, wi.repo).patch(f"repos/{wi.repo}/pulls/{wi.data['spec_pr']}", {"body": body})
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
+        self.notes_read(wi, due, changed=True)
+        if res.pr_body:
+            wi.data["interactions"] = interactions.parse(res.pr_body, active)
+            fixes = findings.refs(interactions.section(res.pr_body, interactions.COVERED))
+            wi.data["fixes"] = {n: sorted({*fixes.get(n, []), *(wi.data.get("fixes") or {}).get(n, [])}) for n in {*fixes, *(wi.data.get("fixes") or {})}}
         if self.queued(wi, "intent"):
             return
         self.dispatch_gate(wi, wi.data["spec_pr"])  # public repoda pull_request_target engellidir; kontrolleri orchestrator ister
         self.clear_wait(wi)
         self.store.transition(wi, "intent", "lint", f"spec push edildi ({sha[:7]})")
+
+    def notes_read(self, wi: WorkItem, due: list, changed: bool = False) -> None:
+        if due:
+            wi.data["notes_seen"] = sorted({*wi.data.get("notes_seen", []), *(str(w.issue) for w, _ in due)})
+            self.store.audit(wi.id, "orchestrator", "interactions.reviewed", {"issues": [w.issue for w, _ in due], "changed": changed})
+
+    def notes_fit(self, wi: WorkItem, due: list) -> None:
+        """Biten iş bu spec'i değiştirmiyor: iş, onay istemeden kaldığı yerden sürer."""
+        self.notes_read(wi, due)
+        wi.data["feedback"] = ""
+        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti; bu işin spec'i ona zaten uyuyor. İş kaldığı yerden sürüyor.")
+        if not wi.data.get("spec_head"):   # onaylı spec merge'den önce gözden geçirilmişti (`notes_due`)
+            amend = wi.data.pop("amend")
+            wi.data.update(spec_pr=amend["pr"], spec_head=amend["head"])
+            return self.store.transition(wi, amend["from"], "", "biten iş spec'i değiştirmiyor")
+        if wi.data.get("approved_sha") == wi.data["spec_head"]:   # onay aynı commit için duruyor
+            return self.store.transition(wi, "spec", "queued", "biten iş spec'i değiştirmiyor, onay geçerli")
+        self.label(wi.repo, wi.issue, add=["needs:product"])
+        self.store.transition(wi, "spec", "", "biten iş spec'i değiştirmiyor")
+
+    def notes_due(self, wi: WorkItem) -> bool:
+        """Merge'den önce: etkileşimi yazılmış bir iş bu arada bittiyse onaylı spec bir kez gözden geçirilir. True: iş bekliyor ya da başka adımda."""
+        if not (cap := self.policy.limits["rounds"].get("interactions", 0)):
+            return False
+        if interactions.closing(self, wi):
+            self.store.save(wi)
+            return True
+        if not (due := interactions.due(self, wi)):
+            return False
+        if (n := wi.data.get("note_rounds", 0)) >= cap:
+            self.notes_read(wi, due)
+            self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti, ama gözden geçirme sınırı doldu (`rounds.interactions`). Bu iş ona göre güncellenmeden sürüyor:\n\n"
+                         + "\n".join(f"- #{w.issue}: {t}" for w, t in due))
+            return False
+        wi.data["note_rounds"] = n + 1
+        why = "\n".join(f"#{w.issue} bitti: {t}" for w, t in due)
+        wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "head": wi.data["spec_head"], "after": None}
+        wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback="Bu change onaylanmıştı, main'dedir ve kodu yazıldı. Yalnızca aşağıdaki etkileşim için değiştir; repo listesine ve ilgisiz senaryolara "
+                       "dokunma. Değiştirirsen `outbox/pr.md`'nin ilk bölümünde farkı kısaca yaz: insan yalnızca onu onaylayacak.")
+        for k in ("regate", "gate_dispatched", "no_change"):
+            wi.data.pop(k, None)
+        self.clear_wait(wi)
+        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti. Bu işin spec'i ona göre gözden geçiriliyor; değişiklik gerekmezse iş kendiliğinden sürer, gerekirse yalnızca farkı onaylarsınız.\n\n> "
+                     + why.replace("\n", "\n> "))
+        self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
+        return True
 
     def free_numbers(self, wi: WorkItem, repo: Repo, res: sessions.SessionResult) -> None:
         """Aynı anda yazılan iki spec aynı senaryo numarasını seçebilir; ilki merge olunca ötekinin onayı yalnızca numara yüzünden düşerdi.
@@ -1276,6 +1339,10 @@ class Orchestrator:
         if pr["state"] == "closed":
             return self.store.transition(wi, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
         cmd = self.policy.identity["approve_command"]
+        if wi.step in ("", "queued") and self.policy.limits["rounds"].get("interactions") and interactions.due(self, wi):
+            self.label(wi.repo, wi.issue, remove=["needs:product"])
+            self.clear_wait(wi)
+            return self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
         if wi.step == "queued":
             if self.queued(wi, "spec"):
                 return
@@ -1386,6 +1453,7 @@ class Orchestrator:
     def amended(self, wi: WorkItem) -> None:
         """Düzeltilen spec merge oldu: test writer yalnızca etkilenen testleri günceller, iş kaldığı yerden sürer."""
         a = wi.data.pop("amend")
+        wi.data.pop("reviewed", None)
         self.store.audit(wi.id, "orchestrator", "spec.amended", {"pr": wi.data["spec_pr"], "previous": a["pr"]})
         fb = f"Onaylı spec düzeltildi (spec PR'ı #{wi.data['spec_pr']}). Sebep:\n\n{a['why']}\n\nTestlerini change'in bugünkü metniyle karşılaştır; yalnızca artık uymayanları düzelt, yeni senaryo ve görevlerin testini ekle, kaldırılanlarınkini sil. Hepsi uyuyorsa dosya değiştirme, `done` gönder."
         if wi.data.get("work_pr"):   # hub'ın branch'i de düzeltilen change'i taşımalı: agent'lar ve CI onu okur
@@ -1975,6 +2043,8 @@ class Orchestrator:
             self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
             self.clear_wait(wi)
             return self.store.transition(wi, "verify", "gate", "PR set'in kalanı merge ediliyor")
+        if len(left) == len(order) and wi.step in ("", "gate") and self.notes_due(wi):
+            return
         if wi.step == "gate":
             full = left[0]   # merge order: önceki merge olmadan sıradakinde gate-policy istenmez
             n, head = self.pr_field(wi, full, "work_pr"), self.pr_field(wi, full, "work_head")
@@ -2005,7 +2075,7 @@ class Orchestrator:
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
                                  + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
             with self.exclusive():   # güncellik kontrolü ile merge arasına başka işin merge'ü giremez
-                if len(left) == len(order) and (self.others_merging(wi) or self.refresh(wi)):
+                if len(left) == len(order) and (self.notes_due(wi) or self.others_merging(wi) or self.refresh(wi)):
                     return
                 merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
                 if merged:
@@ -2205,6 +2275,8 @@ class Orchestrator:
             change_id = wi.data["change_id"]
             if change_id not in list_changes(self.change(wi)[0]):
                 return self.finish(wi)
+            e = self.effect(wi)   # arşivden sonra change'in main'deki spec'e etkisi okunamaz
+            wi.data["own_scenarios"] = {i: e.new[i].title for i in e.own}
             cli = self.policy.versions["openspec"]
             npx = shutil.which("npx")
 
@@ -2255,7 +2327,8 @@ class Orchestrator:
             return
         rows.sort(key=lambda r: -SEVERITY.index(r[1]["severity"]))
         body = (f"{MARK}\n`{wi.data.get('change_id')}` işinin (#{wi.issue}) reviewer bulguları. İşi tutmadılar ve hâlâ açıklar. "
-                "Giderilen ya da kabul edilen satırı işaretleyin; hepsi bitince issue'yu kapatın. Fabrika bu issue'dan kendiliğinden iş başlatmaz.\n\n"
+                "Giderilen ya da kabul edilen satırı işaretleyin; hepsi bitince issue'yu kapatın. Fabrika bu issue'dan kendiliğinden iş başlatmaz; "
+                "düzeltilmesini istediğiniz satırları sırasıyla yazın: `/fix 1 3` (yalnızca `/fix`: düzeltilecek bütün satırlar).\n\n"
                 + "\n".join(f"- [ ] **{f['severity']}** / {f['category']} ({role}) `{f.get('path', '')}{':' + str(f['line']) if f.get('line') else ''}`: "
                             + " ".join(f["summary"].split()) for role, f in rows)
                 + f"\n\nPR'lar: {self.pr_refs(wi)}. Work item: `{wi.id}`\n")
@@ -2278,6 +2351,9 @@ class Orchestrator:
 
     def finish(self, wi: WorkItem) -> None:
         self.track_findings(wi)
+        findings.close(self, wi)
+        if self.policy.limits["orchestrator"]["evidence"]:
+            wi.data["evidence"] = "pending"
         self.store.transition(wi, "deployed_test", "done", "arşivlendi")
         self.backup()
         self.label(wi.repo, wi.issue, remove=["needs:product", "needs:technical"])
