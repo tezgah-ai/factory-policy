@@ -150,7 +150,7 @@ def test_job_leaving_the_queue_does_not_read_the_old_lint_result(tmp_path, monke
     assert wi.step == "lint"
 
 
-def test_drain_waits_for_running_sessions_and_starts_nothing_new(tmp_path, monkeypatch):
+def test_drain_waits_for_running_sessions_and_starts_no_new_session(tmp_path, monkeypatch):
     o = orch(tmp_path, FakeGH())
     o.policy.limits["session"]["runner"] = "local"
     o.store.create("p", "tezgah-ai/x", 1, "sha")
@@ -163,7 +163,13 @@ def test_drain_waits_for_running_sessions_and_starts_nothing_new(tmp_path, monke
         return True
     monkeypatch.setattr(o, "look_around", look)
 
+    other = o.store.create("p", "tezgah-ai/x", 2, "sha").id
+
     def advance(wi):
+        if wi.id == other:   # session'ı olmayan iş (CI bekleyen, merge olan) drain sırasında da ilerler
+            return log.append(f"ucuz adım {o.draining}")
+        if o.draining:
+            return log.append(f"yeni session: {o.session_start(wi, 'coder', '', {})}")
         log.append("başladı")
         with o.waiting():
             go.wait(10)
@@ -171,7 +177,9 @@ def test_drain_waits_for_running_sessions_and_starts_nothing_new(tmp_path, monke
     monkeypatch.setattr(o, "advance", advance)
     monkeypatch.setitem(o.policy.limits["orchestrator"], "poll_seconds", 0)
     assert cmd_run(o, type("A", (), {"once": False, "until_idle": False})) == 0
-    assert log == ["başladı", "bitti"] and not (o.home / "drain").exists()
+    assert log[0] == "başladı" and "ucuz adım True" in log[:log.index("bitti")]
+    assert set(log) <= {"başladı", "bitti", "ucuz adım False", "ucuz adım True", "yeni session: None"} and log.count("başladı") == 1
+    assert not (o.home / "drain").exists() and not o._running
 
 
 def test_second_request_sees_running_jobs_and_cannot_reuse_a_name(world, monkeypatch):   # noqa: F811

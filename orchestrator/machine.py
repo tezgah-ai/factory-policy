@@ -95,6 +95,7 @@ class Orchestrator:
         self._project_error: dict[str, str] = {}
         self._runner_down = False
         self._runner_retry = 0.0
+        self.draining = False   # güncelleme için duruluyor: yeni session başlatılmaz (`drain`)
         # İşler yan yana ilerler: kararlar ve veritabanı yalnızca sırayı tutan thread'indir; agent, GitHub ya da git ağı beklenirken
         # sıra bırakılır. Kontrol ile sonucu bölünmemesi gereken yerler (merge) `exclusive` içindedir.
         self.turn = threading.Lock()
@@ -741,6 +742,8 @@ class Orchestrator:
                 self.park(wi, f"budget cap aşıldı: {wi.cost_usd:.2f} / {budget:.2f} USD")
             return None
         lim = self.policy.limits["session"]
+        if self.draining:   # güncelleme öncesi: iş olduğu adımda bekler, yeni süreç onu oradan sürdürür
+            return None
         if time.time() < self._runner_retry:   # az önce container hazırlanamadı; kısa bir ara verilir
             return None
         if lim["runner"] == "docker" and not container.available():
