@@ -177,7 +177,7 @@ def test_verify_gate_resume_does_not_rerun_reviewers(world):   # noqa: F811
     labels.clear()
     wi = drive(o, wi, {"parked", "merged_test"})
     assert wi.state == "merged_test", wi.parked_reason
-    assert [r for r, *_ in seen[before:]] == ["verifier", "code reviewer"]
+    assert sorted(r for r, *_ in seen[before:]) == ["code reviewer", "verifier"]
     assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
 
 

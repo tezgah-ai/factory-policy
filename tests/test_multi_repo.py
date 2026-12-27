@@ -724,7 +724,7 @@ def test_single_repo_flow_is_unchanged(tmp_path, monkeypatch):
     o.store.transition(wi, "tests_red")
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
-    assert seen == [(r, False, False) for r in ("test writer", "coder", "verifier", "code reviewer")]
+    assert sorted(seen) == sorted((r, False, False) for r in ("test writer", "coder", "verifier", "code reviewer"))   # reviewer'lar yan yana koşar, sıraları değişir
     assert gh.log == [("gate", demo, True), ("merge", demo)] and "prs" not in wi.data   # acceptance workflow'u istenmez
     assert not any(s["context"] == "acceptance" for ss in gh.statuses.values() for s in ss)
 
