@@ -825,12 +825,19 @@ class Orchestrator:
                 continue
             self._project_error.pop(full, None)
             for issue in issues:
-                if "pull_request" in issue or self.store.by_issue(full, issue["number"]):
+                if "pull_request" in issue or (last := self.store.by_issue(full, issue["number"])) and not self.reopened(last):
                     continue
                 if not self.policy.human_roles(user_id=issue["user"]["id"]):
                     continue  # yalnızca rol dosyasındaki insanlar intent açar
                 wi = self.store.create(project_name, full, issue["number"], self.policy_sha)
-                self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. Intent agent spec'i hazırlıyor.")
+                self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. " + ("Issue yeniden açıldığı için iş baştan başlıyor; iptalden sonra yazdıklarınız da okunur. " if last else "")
+                             + "Intent agent spec'i hazırlıyor.")
+
+    def reopened(self, wi: WorkItem) -> bool:
+        """İnsan issue'yu kapatıp vazgeçmişti, şimdi issue yine açık (conduit-hub#312). Temizliği bitmemiş iptal beklenir; başka sebeple iptal edilen iş kendiliğinden başlamaz."""
+        if (wi.state, wi.step) != ("cancelled", ""):
+            return False
+        return any(r["event"] == "transition" and r["detail"].get("reason") == "issue kapatıldı" for r in self.store.audit_rows(wi.id))
 
     def watch_untracked_prs(self) -> None:
         """Bir work item'a ait olmayan açık PR'larda (insan PR'ı, drill) gate-policy'yi ister.
@@ -2179,12 +2186,18 @@ class Orchestrator:
                        "Aşağıdaki acceptance testleri kırmızı ve kodu yazan agent'lar nedenin kodda olmadığını söylüyor. Testi onaylı spec'e göre incele: test hatalı, kararsız ya da başka bir işin "
                        "değiştirdiği davranışı bekliyorsa düzelt. Test doğruysa dosya değiştirme, `blocked` gönder ve nedenini yaz. " if wi.data.get("no_change") else "Verifier ya da code reviewer testleri aşağıdaki bulgularla reddetti. ") +
                     "Yalnızca bu bulguları gider; başka testi değiştirme, `trace.yaml` kayıtlarını tutarlı bırak.\n" + self.multi_note(wi, ch, full) + self.behavior_note(wi) +
-                    f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n")
+                    f"\n## Bulgular\n\n{wi.data.get('feedback', '')}\n"
+                    + (f"\nBu session yalnızca `{full.split('/')[1]}` testleri içindir; öteki repoların testleri ayrı session'larda güncellenir. Bu repoda değişecek test yoksa dosya değiştirme, `done` gönder.\n"
+                       if wi.data.get("spec_amended") and self.multi(wi) else ""))
             res = self.session(wi, "test-writer", task, {}, branch=branch, **self.multi_args(wi, "test-writer", full))
             if res is None:
                 return
             if res.request["type"] == "example_change":
                 return self.amend_spec(wi, res)
+            if wi.data.get("spec_amended") and full != wi.repo and res.request["type"] == "blocked" and not (res.changed or res.deleted or res.violations):
+                # hub'ın testi kendi session'ında güncellendi; bu repoda yapacak iş yok demek işi durdurmaz (conduit-hub#245), eksik kalan CI'da görünür
+                self.store.audit(wi.id, "test-writer", "tests.unaffected", {"repo": full, "reason": str(res.request.get("reason") or "")[:600]})
+                res.request["type"] = "done"
             unchanged = res.request["type"] == "done" and not (res.changed or res.deleted)
             if wi.data.get("test_change") and not res.violations and (unchanged or res.request["type"] == "blocked"):   # test doğruymuş: coder kodu düzeltir
                 why = res.request.get("reason") or res.request.get("summary") or "(neden yazılmadı)"

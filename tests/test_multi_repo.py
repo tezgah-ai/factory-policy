@@ -5,6 +5,7 @@ Akış testi gerçek git repolarıyla (yerel bare repo) ve bellekteki bir GitHub
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from checks.common.github import GitHubError
 from checks.common.policy import Policy
 from checks.common.spec import Change, pr_set
 from checks.gate_policy import Commit, PRData, evaluate
+from orchestrator.store import SCHEMA
 from orchestrator import sessions
 from orchestrator.gitops import Repo
 from orchestrator.machine import Orchestrator
@@ -1026,3 +1028,52 @@ def test_same_red_test_after_taking_main_is_fixed_even_if_main_moves_again(world
             break
     assert wi.state == "build" and wi.step == "" and len(n) == 1 and "red_before" not in wi.data
     assert "test_v" in wi.data["feedback"]
+
+
+def test_repo_without_tests_to_change_does_not_park_the_amendment(world, tmp_path, monkeypatch):
+    """conduit-hub#245: acceptance testi hub'da düzeltildi; web'in test writer'ı "burada yapacak iş yok" deyince iş park edildi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    real = sessions.run_agent
+
+    def agent(ws, prompt, r, pol, home):
+        if prompt.startswith("# Rol: test writer") and not (ws / "repo" / "acceptance").is_dir():
+            assert "öteki repoların testleri ayrı session'larda" in prompt
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "test bu repoda değil"}), encoding="utf-8")
+            return {"is_error": False, "total_cost_usd": 0, "num_turns": 1}
+        return real(ws, prompt, r, pol, home)
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi.data.update(amend={"from": "verify", "why": "w", "pr": 99, "after": None}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    o.amended(wi)
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert "tests.unaffected" in [r["event"] for r in o.store.audit_rows(wi.id)]
+
+
+def test_reopened_issue_starts_a_new_job(tmp_path):
+    """conduit-hub#312: insan vazgeçip issue'yu kapattı, sonra yeniden açtı; fabrika hiçbir şey yapmadı."""
+    class GH(Hub):
+        def paginate(self, path, params=None, **kw):
+            return [{"number": 7, "user": OPERATOR, "title": "t"}] if path == f"repos/{HUB}/issues" else []
+    db = sqlite3.connect(tmp_path / "factory.db")   # bugünkü kayıt: issue başına tek iş kısıtı olan tablo
+    db.executescript(SCHEMA.replace("updated TEXT NOT NULL);", "updated TEXT NOT NULL, UNIQUE(repo, issue));", 1))
+    db.execute("INSERT INTO work_items (id, project, repo, issue, state, cost_usd, created, updated) VALUES ('WI-ESKI','conduit',?,7,'build',2.5,'2026-01-01','2026-01-01')", (HUB,))
+    db.commit()
+    db.close()
+    o = Orchestrator(tmp_path, policy(), GH(tmp_path))
+    old = o.store.get("WI-ESKI")
+    assert old.cost_usd == 2.5
+    o.discover()
+    assert len(o.store.all()) == 1
+    o.store.transition(old, "cancelled", "cleanup", "issue kapatıldı")
+    o.discover()
+    assert len(o.store.all()) == 1      # temizlik bitmeden başlamaz
+    o.store.transition(old, "cancelled", "", "onaylı change main'den kaldırıldı")
+    o.discover()
+    o.discover()
+    new = o.store.by_issue(HUB, 7)
+    assert len(o.store.all()) == 2 and new.id != old.id and (new.state, new.cost_usd) == ("intent", 0)
+    o.store.transition(new, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
+    o.discover()
+    assert len(o.store.all()) == 2      # issue'su kapanmadan iptal edilen iş kendiliğinden başlamaz

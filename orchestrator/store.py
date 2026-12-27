@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   id TEXT PRIMARY KEY, project TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL,
   state TEXT NOT NULL, step TEXT NOT NULL DEFAULT '', parked_from TEXT, parked_reason TEXT,
   cost_usd REAL NOT NULL DEFAULT 0, policy_sha TEXT, data TEXT NOT NULL DEFAULT '{}',
-  created TEXT NOT NULL, updated TEXT NOT NULL, UNIQUE(repo, issue));
+  created TEXT NOT NULL, updated TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, work_item TEXT, actor TEXT NOT NULL,
   event TEXT NOT NULL, detail TEXT NOT NULL);
@@ -56,6 +56,10 @@ class Store:
         self.db = sqlite3.connect(self.home / "factory.db", check_same_thread=False)   # erişimi Orchestrator.turn sıralar
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        old = self.db.execute("SELECT sql FROM sqlite_master WHERE name = 'work_items'").fetchone()[0]
+        if "UNIQUE(repo, issue)" in old:   # yeniden açılan issue'ya yeni iş açılabilsin: eski kısıt tablo yenilenerek kalkar, satırlar aynen taşınır
+            self.db.executescript("BEGIN; ALTER TABLE work_items RENAME TO work_items_old;" + SCHEMA
+                                  + "INSERT INTO work_items SELECT * FROM work_items_old; DROP TABLE work_items_old; COMMIT;")
         self.audit_file = self.home / "audit.jsonl"
 
     # --- work item'lar ---------------------------------------------------------------
@@ -72,7 +76,8 @@ class Store:
         return WorkItem(row) if row else None
 
     def by_issue(self, repo: str, issue: int) -> WorkItem | None:
-        row = self.db.execute("SELECT * FROM work_items WHERE repo = ? AND issue = ?", (repo, issue)).fetchone()
+        """Issue'nun son işi: kapatılıp yeniden açılan issue'nun birden çok işi olabilir."""
+        row = self.db.execute("SELECT * FROM work_items WHERE repo = ? AND issue = ? ORDER BY created DESC, rowid DESC", (repo, issue)).fetchone()
         return WorkItem(row) if row else None
 
     def project_cost(self, project: str) -> float:
