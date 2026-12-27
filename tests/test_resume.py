@@ -157,7 +157,7 @@ def test_verify_gate_resume_does_not_rerun_reviewers(world):   # noqa: F811
     real, fail = gh.post, {"n": 2 + LIM["gate_retries"]}   # ilk istek + otomatik tekrar; `resume` sonrası bir kez daha
 
     def post(path, body=None, **kw):
-        if "/statuses/" in path and body["context"] == "gate-policy" and fail["n"]:
+        if f"{API}/statuses/" in path and body["context"] == "gate-policy" and fail["n"]:
             fail["n"] -= 1
             body = {**body, "state": "failure"}
         return real(path, body, **kw)

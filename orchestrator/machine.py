@@ -231,12 +231,13 @@ class Orchestrator:
     def dispatch_gate(self, wi: WorkItem, pr: int, full: str | None = None) -> None:
         self.gh.post(f"repos/{full or wi.repo}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr)}})
         wi.data["gate_dispatched"] = datetime.now(timezone.utc).isoformat()
+        wi.data.setdefault("gate_at", {})[f"{full or wi.repo}#{pr}"] = wi.data["gate_dispatched"]
         self.store.audit(wi.id, "orchestrator", "gate_policy.dispatched", {"pr": pr} | ({"repo": full} if full and full != wi.repo else {}))
 
     def gate_ok(self, wi: WorkItem, sha: str, pr: int | None = None, full: str | None = None) -> bool | None:
         """Dispatch'ten sonra yazılmış gate-policy sonucu. None: henüz yok."""
         st = self.status(full or wi.repo, sha, self.policy.identity["status_contexts"]["gate_policy"])
-        since = wi.data.get("gate_dispatched")
+        since = wi.data.get("gate_at", {}).get(f"{full or wi.repo}#{pr}") or wi.data.get("gate_dispatched")   # PR set'te her PR'ın isteği ayrıdır
         if st is None or (since and ts(st["created_at"]) < ts(since).replace(microsecond=0)):
             return None
         if pr and self.stale_after_kill(st):   # kill switch açıkken yazılmış başarısız sonuç kendiliğinden yenilenir
@@ -1225,6 +1226,23 @@ class Orchestrator:
         rows = re.findall(r"^\| ❌ \| `([\w-]+)` \| (.*?) \|", report.partition("intent-lint: ")[2], re.M)
         self.store.audit(wi.id, "orchestrator", "intent_lint.failed", {"sha": wi.data.get("spec_head", ""), "rules": [{"rule": r, "message": m[:300]} for r, m in rows]})
 
+    def gate_set(self, wi: WorkItem, left: list[str]) -> None:
+        """Merge edilecek PR'ların hepsinde gate-policy ister: kalan PR'lardaki sorun, ilk merge'den önce görülür (conduit-hub#97'de set yarım kaldı)."""
+        for full in left:
+            self.dispatch_gate(wi, self.pr_field(wi, full, "work_pr"), full)
+        wi.data["set_gates"] = True
+
+    def set_blocker(self, wi: WorkItem, later: list[str]) -> str | None:
+        """Sırası gelmemiş PR'larda merge order dışında kalan bir kural varsa o repo; yoksa "". None: sonuç bekleniyor."""
+        for full in later:
+            n, head = self.pr_field(wi, full, "work_pr"), self.pr_field(wi, full, "work_head")
+            ok = self.gate_ok(wi, head, n, full)
+            if ok is None:
+                return None
+            if not ok and set(re.findall(r"^\| ❌ \| `([\w-]+)`", self.gate_comment(full, n, head), re.M)) - {"merge-order"}:
+                return full
+        return ""
+
     def gate_comment(self, repo: str, pr: int, sha: str = "") -> str:
         """gate-policy'nin PR yorumu. Yorum status'ten sonra yazılır; `sha` verilirse o commit'in raporu kısa süre beklenir."""
         for attempt in range(6 if sha else 1):
@@ -1946,10 +1964,17 @@ class Orchestrator:
         if wi.step == "gate":
             full = left[0]   # merge order: önceki merge olmadan sıradakinde gate-policy istenmez
             n, head = self.pr_field(wi, full, "work_pr"), self.pr_field(wi, full, "work_head")
-            if self.regate(wi, n, full):
+            if wi.data.pop("regate", None):
                 wi.data["gate_resumed"] = head
+                self.gate_set(wi, left if len(left) == len(order) else left[:1])
                 return self.store.save(wi)
             ok, green = self.gate_ok(wi, head, n, full), self.checks_green(full, head)
+            if ok and green and wi.data.get("set_gates") and len(left) == len(order) > 1:
+                late = self.set_blocker(wi, left[1:])
+                if late is None:
+                    ok = None
+                elif late:
+                    full, n, head, ok = late, self.pr_field(wi, late, "work_pr"), self.pr_field(wi, late, "work_head"), False
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
                     self.park(wi, f"gate-policy sonucu beklenen sürede gelmedi ({self.pr_ref(wi, full)})", resume_at="gate")
@@ -1981,7 +2006,7 @@ class Orchestrator:
         if wi.step == "holdout":
             if not self.holdout_result(wi, sha):
                 return
-            self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
+            self.gate_set(wi, left)
             self.clear_wait(wi)
             return self.store.transition(wi, "verify", "gate", "holdout raporu yazıldı")
         if wi.step == "test_fix":
@@ -2140,7 +2165,7 @@ class Orchestrator:
         self.clear_wait(wi)
         if (wi.data.get("holdout") or {}).get("run_sha") == sha:
             return self.store.transition(wi, "verify", "holdout", "verifier ve code reviewer geçti; holdout raporu bekleniyor")
-        self.dispatch_gate(wi, self.pr_field(wi, first, "work_pr"), first)
+        self.gate_set(wi, [r for r in self.pr_set(wi) if not self.pr_field(wi, r, "merge_sha")])
         self.store.transition(wi, "verify", "gate", "verifier ve code reviewer geçti")
 
     # --- merged_test → deployed_test → archive ---------------------------------------------------
