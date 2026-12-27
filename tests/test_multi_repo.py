@@ -727,3 +727,28 @@ def test_cancelled_job_cleans_up_after_itself(world, monkeypatch):
     assert (wi.state, wi.step) == ("cancelled", "") and all(gh.prs[f][n]["state"] == "closed" for f, p in opened.items() for n in p)
     assert not [f for f in gh.tree(HUB, f"wi/{wi.id}/archive") if f.startswith(f"openspec/changes/{CH}/")]
     assert ("merge", HUB) in gh.log and o.store.all(active_only=True) == []
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_coders_test_change_request_goes_to_the_test_writer(world, monkeypatch, accepted):
+    """conduit-hub#132: eski bir unit test cevabın alanlarını birebir karşılaştırıyordu; iş park edilmişti."""
+    o, gh, wi, seen = world
+    real, asked, prompts = sessions.run_agent, [], []
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: coder"):
+            prompts.append(prompt)
+            if not asked:
+                asked.append(1)
+                (ws / "outbox" / "request.json").write_text(json.dumps({"type": "test_change", "path": "tests/test_old.py", "reason": "yeni alanı beklemiyor"}), encoding="utf-8")
+        elif "çeliştiğini söylüyor" in prompt:
+            assert "tests/test_old.py" in prompt and "yeni alanı beklemiyor" in prompt
+            if not accepted:
+                (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "test doğru, alan adı yanlış"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"merged_test"})
+    assert wi.state == "merged_test" and wi.data["rounds"]["test_change"] == 1 and "test_change" not in wi.data
+    assert any("test doğru, alan adı yanlış" in p for p in prompts) is (not accepted)
+    assert bool(wi.data.get("late_tests")) is accepted   # verifier bu testler için kırmızı kanıt istemez
