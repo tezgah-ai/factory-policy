@@ -1013,7 +1013,18 @@ class Orchestrator:
         repo.sync()
         touched = re.compile(r"openspec/changes/([^/]+)/specs/([^/]+)/")
         mine = {m[2] for f in repo.files(f"origin/wi/{wi.id}/spec") if (m := touched.match(f)) and m[1] == wi.data["change_id"]}
-        return {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
+        out = {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
+        # daha önce onaylanmış ama beklerken spec'i eskiyen iş sırasını kaybetmez; yeni onayı uzun süre gelmezse sıra geçer
+        hold = self.policy.limits["orchestrator"]["queue_hold_minutes"] * 60
+        for w in self.siblings(wi):
+            first, branch = w.data.get("first_approved"), f"wi/{w.id}/spec"
+            if not first or w.state not in ("intent", "spec") or first >= (wi.data.get("first_approved") or "9") or not repo.has_branch(branch):
+                continue
+            if w.step == "waiting_answer" or ((w.state, w.step) == ("spec", "") and time.time() - w.data.get("spec_ready", 0) > hold):
+                continue
+            if both := sorted({m[2] for f in repo.files(f"origin/{branch}") if (m := touched.match(f)) and m[1] == w.data.get("change_id")} & mine):
+                out.setdefault(w.data["change_id"], both[0])
+        return out
 
     def siblings(self, wi: WorkItem) -> list[WorkItem]:
         """Aynı hub'da süren öteki işler; park edilenler de sayılır."""
@@ -1075,6 +1086,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if st["state"] == "success":
                 warn = self.show_behavior(wi)
+                wi.data["spec_ready"] = time.time()
                 self.store.transition(wi, "spec", "", "intent-lint geçti")
                 self.label(wi.repo, wi.issue, add=["needs:product"])
                 cmd = self.policy.identity["approve_command"]
@@ -1278,6 +1290,7 @@ class Orchestrator:
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"], wi.data["approved_sha"] = when, ev["user"]["login"], sha
+                wi.data.setdefault("first_approved", when)
                 wi.data.pop("regate", None)
                 if self.queued(wi, "spec"):
                     return

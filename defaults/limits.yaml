@@ -47,6 +47,7 @@ orchestrator:
   ci_wait_minutes: 20             # bir CI sonucunun beklenme süresi; aşılınca iş park edilir
   gate_retries: 1                 # başarısız gate-policy aynı commit'te kaç kez kendiliğinden yeniden istenir; sonra iş park edilir
   refresh_ignore: [".github/workflows/factory-checks.yml", "docs/**", "*.md"]   # main'de yalnızca bunlar değiştiyse süren işin branch'i güncellenmez ve ci yinelenmez
+  queue_hold_minutes: 120         # onaylı spec'i beklerken eskiyen iş, yeni onayı beklenirken sırasını bu kadar korur
   ci_reruns: 1                    # spec ve arşiv PR'ında kırmızı ci aynı commit'te kaç kez yeniden koşulur (dış servis hatası); sonra iş park edilir
   merge_refusals: 15              # GitHub merge'ü art arda bu kadar reddederse iş park edilir
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
