@@ -552,6 +552,25 @@ def test_written_code_is_measured_again_before_the_coder_after_an_amendment(worl
     assert (wi.step, wi.data["todo"], wi.data["feedback"]) == ("ci", [], "") and "coder" not in [n for n, *_ in seen[before:]]
 
 
+def test_code_repos_take_main_before_ci_after_an_amendment(world, tmp_path):
+    """conduit-hub#188: hub biten işin testlerini aldı, web kodunu almadı; koşu 13 dakika boşa kırmızı koştu."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    wi.data.update(amend={"from": "verify", "why": "w", "pr": 99, "after": None}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    runs = len([x for x in gh.log if x[0] == "acceptance"])
+    o.amended(wi)
+    wi = drive(o, wi, {"build"})
+    assert wi.step == "ci" and wi.data["hub_ahead"]
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert "src/other.py" in gh.tree(API, o.pr_field(wi, API, "work_head"))
+    assert len([x for x in gh.log if x[0] == "acceptance"]) == runs   # eski kodla koşu başlatılmadı
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test" and "hub_ahead" not in wi.data, wi.parked_reason
+
+
 def events_of(o, wi, name):
     return [r for r in o.store.audit_rows(wi.id) if r["event"] == name]
 
