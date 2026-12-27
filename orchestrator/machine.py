@@ -418,6 +418,16 @@ class Orchestrator:
         branch = f"wi/{wi.id}/spec"
         return repo.has_branch(branch) and bool(repo.git("diff", "--name-only", f"origin/{branch}", "origin/main", "--", "openspec/specs").strip())
 
+    def rules_changed(self, wi: WorkItem, repo: Repo) -> bool:
+        """Spec yazıldıktan sonra bu change'in dokunduğu capability'lerde mevcut bir cümle değişti ya da kalktı mı? Yalnızca ekleme onayı bozmaz."""
+        ref, change = f"origin/wi/{wi.id}/spec", f"openspec/changes/{wi.data.get('change_id')}/specs/"
+        caps = sorted({f[len(change):].split("/")[0] for f in repo.files(ref) if f.startswith(change)})
+        if not caps:
+            return False
+        base = repo.git("merge-base", ref, "origin/main").strip()
+        out = repo.git("diff", "-U0", base, "origin/main", "--", *[f"openspec/specs/{c}" for c in caps])
+        return any(ln.startswith("-") and not ln.startswith("---") and ln[1:].strip() for ln in out.splitlines())
+
     def observed(self, wi: WorkItem, full: str, pr: int) -> None:
         """Merge olan PR'daki observe gözlemlerini audit log'a yazar; seçili kurallarınkini issue'ya da bildirir. İşi tutmaz."""
         try:
@@ -1266,9 +1276,13 @@ class Orchestrator:
         if pr["state"] == "closed":
             return self.store.transition(wi, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
         cmd = self.policy.identity["approve_command"]
-        if wi.step == "queued":   # onay duruyor; spec bayatladıysa aşağıdaki intent-lint yolu yeniden yazdırır ve yeni onay ister
+        if wi.step == "queued":
             if self.queued(wi, "spec"):
                 return
+            if "amend" not in wi.data and self.rules_changed(wi, self.repo(wi.repo)):   # yalnızca yeni senaryo ekleyen spec'i intent-lint bayat saymaz (conduit-hub#164)
+                self.comment(wi.repo, wi.issue, "🔄 Beklenen iş aynı konunun spec'ini değiştirdi; bu işin spec'i güncel hâle göre gözden geçiriliyor. İçerik değişirse yalnızca farkı onaylarsınız.")
+                self.clear_wait(wi)
+                return self.store.transition(wi, "intent", "", "beklenen iş bitti, spec güncel hâle göre yazılıyor")
             self.dispatch_gate(wi, pr_no)
             self.clear_wait(wi)
             return self.store.transition(wi, "spec", "gate", "beklenen iş bitti")
