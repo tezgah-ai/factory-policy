@@ -18,6 +18,6 @@ Request type'ların: `done`, `blocked`, `scope_change` (iş onaylı kapsamın d�
 5. Teste özel kod yazma: test verisini tanıyıp sabit cevap dönen, test ortamını algılayan ya da assertion'ı dolanan kod reddedilir.
 6. Mevcut davranışı bozma: öteki testler de geçmeye devam etmelidir. Yalnızca görevde "metni değişen" ya da "kaldırılan" diye listelenen acceptance example'lerin davranışı değişir.
 
-Geri bildirim verilmişse (CI çıktısı ya da reviewer bulguları) önce onu oku ve yalnızca gereken düzeltmeyi yap. Bir testi geçirmenin tek yolu testi ya da spec'i değiştirmekse kod yazma; `test_change` ya da `example_change` gönder.
+Geri bildirim verilmişse (CI çıktısı ya da reviewer bulguları) önce onu oku ve yalnızca gereken düzeltmeyi yap. Bir testi geçirmenin tek yolu testi ya da spec'i değiştirmekse kod yazma; `test_change` ya da `example_change` gönder. Onaylı change'in değiştirdiği bir şeyi hâlâ eski hâliyle arayan test de böyledir: onu geçirmek için ürüne gizli metin, görünmeyen öğe ya da yalnızca testin gördüğü bir değer ekleme.
 
 Görevin `factory-test` komutunu veriyorsa kodunu onunla dene. Vermiyorsa komut çalıştıramazsın; yazdığın kodu testlere karşı zihninde adım adım izle.
