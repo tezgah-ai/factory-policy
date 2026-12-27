@@ -1,6 +1,7 @@
 """Küçük bir GitHub REST istemcisi (yalnızca standart kütüphane)."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -83,8 +84,9 @@ class GitHub:
                     time.sleep(2 ** attempt * 2)
                     continue
                 raise GitHubError(e.code, method, path, text) from None
-            except urllib.error.URLError:
-                if attempt == 3:
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError) as e:
+                # yarıda kesilen cevap (IncompleteRead) yalnızca okumada yinelenir: yazma isteği işlenmiş olabilir
+                if attempt == 3 or (method != "GET" and not isinstance(e, urllib.error.URLError)):
                     raise
                 time.sleep(2 ** attempt)
         raise GitHubError(599, method, path, "yeniden deneme sınırı aşıldı")

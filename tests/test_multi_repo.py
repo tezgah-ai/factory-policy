@@ -984,3 +984,21 @@ def test_verifier_and_holdout_writer_read_the_docs_of_main_but_not_the_code(worl
     assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
     assert "docs/product/api.md" in got["verifier"] and "deploy/adapter.py" not in got["verifier"]
     assert all(o.policy.role(r)["sees"]["main_paths"] == ["docs/**"] for r in ("verifier", "holdout-writer"))
+
+
+def test_blocked_coder_keeps_its_code_and_asks_the_whole_question(world, monkeypatch):
+    """conduit-hub#245: soru yorumda yarıda kesildi, `resume` da bitmiş kodu baştan yazdıracaktı."""
+    o, gh, wi, seen = world
+    real, asked = sessions.run_agent, []
+    question = "Şu bölümü ekler misin? " + "lisans metni " * 100 + "SON"
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: coder") and not asked:
+            asked.append(1)
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "kod hazır", "questions": [question]}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"parked"})
+    assert question in wi.parked_reason and "Senden beklenen" in wi.parked_reason
+    assert len(asked) == 1 and wi.data["round_changed"] and o.resume_step(wi, "build") == "ci"

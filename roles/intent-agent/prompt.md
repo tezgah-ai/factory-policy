@@ -122,6 +122,8 @@ Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`
 
 **Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `## Kapsanan bulgular` bölümüne atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
 
+**İnsandan beklenen.** İş, hiçbir agent'ın yazamadığı bir dosyayı gerektiriyorsa (kökteki lisans ve bildirim dosyaları, `.github/**`, `factory.yaml`, `acceptance/conftest.py`) `## İnsandan beklenen` bölümünü yaz: hangi repo, hangi dosya, eklenecek metnin tamamı. O dosyayı göreve ya da senaryoya koyma; coder yazamaz ve iş durur. Gerek yoksa bölümü yazma.
+
 Son bölümü `## Agent'ın kararları` başlığını taşır: issue'da ve belgelerde cevabı olmayan, senin seçtiğin her davranış için bir satır (``- <karar> (`AC-...`); gerekçe: ...``). Kullanıcının fark edeceği karar üstte durur. Karar yoksa `Yok` yaz.
 
 ## Karar mı, soru mu

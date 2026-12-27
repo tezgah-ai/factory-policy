@@ -81,6 +81,27 @@ def test_unchanged_answer_is_read_with_etag(monkeypatch):
     assert sent[-1] is None
 
 
+def test_cut_download_is_repeated_but_a_write_is_not(monkeypatch):
+    """conduit-hub#281: rapor indirmesi yarıda kesildi (IncompleteRead); iş o turu hatayla geçti."""
+    calls = []
+
+    class Cut(io.BytesIO):
+        headers = {}
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self, *a):
+            if len(calls) < 2 or calls[-1] == "POST":
+                raise github.http.client.IncompleteRead(b"x", 5)
+            return b"{}"
+    monkeypatch.setattr(github.urllib.request, "urlopen", lambda req, timeout=0: calls.append(req.get_method()) or Cut())
+    monkeypatch.setattr(github.time, "sleep", lambda s: None)
+    gh = github.GitHub("t")
+    assert gh.get("x", raw=True) == b"{}" and calls == ["GET", "GET"]
+    with pytest.raises(github.http.client.IncompleteRead):
+        gh.post("x")
+    assert calls == ["GET", "GET", "POST"]
+
+
 @pytest.mark.parametrize("rerun,runs", [(True, 2), (False, 1)])
 def test_red_run_is_not_repeated(tmp_path, monkeypatch, rerun, runs):
     fy = {"services": {}, "spec_home": "h", "deploy": {"adapter": "a.py"}, "acceptance": {"command": "pytest", "report": str(tmp_path / "acceptance.xml")}}
