@@ -981,6 +981,7 @@ class Orchestrator:
         if ask and coding and not merged:
             said = "\n\n".join(f"{c['user']['login']}: " + ((c["body"] or "").strip().removeprefix("/revise").strip() or "(yukarıdaki yorumlarımı uygula)") for c in new)
             self.intervention(wi, "/revise", ask["user"], ask.get("created_at", ""))
+            wi.data["spec_seen"] = max(wi.data.get("spec_seen", ""), *(c.get("created_at", "") for c in new))   # s_spec aynı isteği yeniden işlemesin
             self.reopen_spec(wi, said, {}, human=True)
             return True
         if coding and not merged or wi.state in ("intent", "spec"):
