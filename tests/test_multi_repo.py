@@ -913,3 +913,28 @@ def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(wo
     assert len(reviews) == 2 and "Önceki incelemenin bulguları" not in reviews[0]
     assert all(x in reviews[1] for x in ("Önceki incelemenin bulguları", "zayıf test", "hatalı kod")) and ("test yeterli" in reviews[1]) == disputed
     assert not {"rejected", "after_tests", "objection"} & set(wi.data)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_code_reviewer_gets_the_screens_and_a_broken_report_does_not_stop_the_review(world, monkeypatch, broken):
+    o, gh, wi, seen = world
+    real, reviews, reports = sessions.run_agent, [], o.reports
+
+    def with_shots(full, run_id, dest, *a, **k):
+        ok = reports(full, run_id, dest, *a, **k)
+        (dest / "evidence").mkdir(parents=True, exist_ok=True)
+        (dest / "evidence" / "x.jpg").write_bytes(b"\xff\xd8resim")
+        (dest / "evidence" / "x.json").write_text("{" if broken else json.dumps({"scenarios": ["AC-version-001"], "outcome": "passed", "images": ["x.jpg"], "calls": []}), encoding="utf-8")
+        return ok
+
+    def agent(ws, prompt, r, pol, home):
+        if prompt.startswith(("# Rol: code reviewer", "# Rol: verifier")):
+            f = ws / "input" / "screens" / "1.jpg"
+            reviews.append((prompt.startswith("# Rol: code"), f.read_bytes() if f.is_file() else None, "input/screens.md`'de; her birini" in prompt))
+        return real(ws, prompt, r, pol, home)
+    monkeypatch.setattr(o, "reports", with_shots)
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
+    assert (True, None, False) in reviews if broken else (True, b"\xff\xd8resim", True) in reviews
+    assert (False, None, False) in reviews
+    assert len(events_of(o, wi, "screens.shown")) == (0 if broken else 1)

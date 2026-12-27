@@ -42,7 +42,7 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import container, dependencies, findings, interactions, sessions
+from . import container, dependencies, evidence, findings, interactions, sessions
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
@@ -2223,9 +2223,12 @@ class Orchestrator:
                     if changed or not self.multi(wi):
                         patch.append((f"# repo: {r.split('/')[1]}\n" if self.multi(wi) else "") + rr.diff("origin/main", head, changed))
                 inputs["diff.patch"] = "\n".join(patch)
+                if shots := self.screens(wi, results[wi.repo][1]):
+                    inputs |= shots
             task = (f"Work item: `{wi.id}`. Change: `repo/openspec/changes/{ch.id}/`. İncelenen commit: `{sha}`.\n"
                     f"CI sonucu `input/ci.md`, tests-red sonucu `input/tests-red.md` dosyasında."
                     + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else "")
+                    + (" Bu commit'in ekran görüntüleri `input/screens/` altında, hangisinin hangi senaryo olduğu `input/screens.md`'de; her birini aç ve bak." if "screens.md" in inputs else "")
                     + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
                        "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else "") + behavior
                     + (f"\n## Test writer'ın itirazı\n\nÖnceki incelemede testler reddedildi. Test writer bulguya katılmadı ve test değiştirmedi. Gerekçesini koda ve spec'e bakarak kendin değerlendir; "
@@ -2286,6 +2289,20 @@ class Orchestrator:
             wi.data.update(feedback=told("test"), todo=self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "test"]))
             return self.store.transition(wi, "verify", "test_fix", "verify reddi testleri ve kodu hedefliyor, önce testler")
         self.store.transition(wi, "build", "", "verify reddi")
+
+    def screens(self, wi: WorkItem, reports: Path) -> dict:
+        """Code reviewer'ın bakacağı ekranlar. Alınamazsa inceleme ekransız sürer."""
+        try:
+            limit = self.policy.limits["code_reviewer"].get("screens", 0)
+            if not limit:
+                return {}
+            e = self.effect(wi)
+            out = evidence.screens(reports, {i: e.new[i].title for i in e.own}, limit)
+            self.store.audit(wi.id, "orchestrator", "screens.shown", {"images": sum(k.endswith(".jpg") for k in out)})
+            return out
+        except Exception as e:
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "screens", "error": f"{type(e).__name__}: {e}"[:300]})
+            return {}
 
     def late_tests(self, wi: WorkItem) -> list[str]:
         """Ürün kodu yazıldıktan sonra değişen test dosyaları; audit log'dan okunur."""

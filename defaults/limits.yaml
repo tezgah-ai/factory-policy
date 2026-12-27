@@ -34,6 +34,7 @@ holdout:
   wait_minutes: 10                # holdout koşusu bu sürede bitmezse rapor yazılmadan devam edilir (holdout hiçbir adımı tutmaz)
 code_reviewer:
   fail_severity: high             # bu seviye ve üstü check'i başarısız yapar
+  screens: 10                     # reviewer'a verilen en çok ekran görüntüsü (yeşil acceptance koşusundan); 0: kapalı
 intent_lint:
   stale_days: 14                  # etki analizi bu süreden eskiyse yeniden yazılır (F2-S6)
 dependencies:
