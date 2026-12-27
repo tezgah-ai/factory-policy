@@ -65,6 +65,19 @@ def backtick_ids(body: str) -> list[str] | None:
     return ids
 
 
+def named(body: str, names: set[str]) -> list[str] | None:
+    """`backtick_ids` gibi, ama bilinen bir ad ters tırnaksız ya da kalın da yazılabilir (biçim değil bilgi denetlenir)."""
+    known = {" ".join(n.split()).casefold(): n for n in names}
+    ids = []
+    for it in list_items(body):
+        head, sep, text = it.partition(":")
+        name = " ".join(head.replace("`", "").replace("**", "").strip(' "“”').split())
+        if not sep or not text.strip():
+            return None
+        ids.append(known.get(name.casefold(), name))
+    return ids
+
+
 def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Policy, *, now: datetime | None = None,
         skip_openspec: bool = False) -> Result:
     res = Result("intent-lint")
@@ -325,7 +338,8 @@ def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: s
     if not effect.changes_behavior:
         add("proposal-sections", bool(body), "\"Davranış değişiklikleri\" boş olamaz; değişiklik yoksa `Yok` yazar", file=f)   # senaryosu olmayan bir etkinin açıklaması onaycıya bilgidir
     else:
-        ids, names = backtick_ids(body), {n for n, _, _ in effect.statements}
+        names = {n for n, _, _ in effect.statements}
+        ids = named(body, changed_ids | names)
         ok = ids is not None and bool(ids) and changed_ids <= set(ids) <= changed_ids | names and (bool(changed_ids) or names <= set(ids))
         add("proposal-sections", ok, "\"Davranış değişiklikleri\" her değişen ya da kaldırılan senaryoyu (yalnızca gereksinim cümlesi değişiyorsa gereksinimin adını) "
             f"``- `<ID>`: bugün ... → bu işten sonra ...`` biçiminde yazar. Beklenen: {sorted(changed_ids or names)}", file=f)
