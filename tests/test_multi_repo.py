@@ -775,3 +775,26 @@ def test_writers_objection_reaches_the_reviewer_once(world, monkeypatch, convinc
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == ("merged_test" if convinced else "parked"), wi.parked_reason
     assert len(tasks) == 2 and "bu kanıt üretilemez" in tasks[1] and "objection" not in wi.data
+
+
+def test_conflict_that_keeps_ci_from_starting_is_not_waited_for(world, tmp_path, monkeypatch):
+    """conduit-hub#147: kod, başka iş merge olduktan hemen sonra push edildi; GitHub çakışan PR'da `ci` başlatmadı, iş 15 dakika bekledi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    old, real = o.pr_field(wi, API, "work_head"), o.ci_run
+    advance_main(o, tmp_path, API, {"src/new.py": "başka\n"})
+    gh.prs[API][o.pr_field(wi, API, "work_pr")]["mergeable"] = False
+    monkeypatch.setattr(o, "ci_run", lambda repo, sha, *a, **k: None if sha == old else real(repo, sha, *a, **k))
+    for _ in range(3):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    assert (wi.state, wi.step) == ("build", "ci")   # ilk dakika beklenir: koşu geç de başlayabilir
+    wi.data["waits"] = {k: t - 61 for k, t in wi.data["waits"].items()}
+    o.store.save(wi)
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step, wi.data["todo"]) == ("build", "", [API]) and "src/new.py" in wi.data["feedback"]
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
