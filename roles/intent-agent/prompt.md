@@ -117,6 +117,7 @@ Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`
 - Fabrika bu satırları izler: işlerden biri bitince ötekinin spec'i merge'den önce buna göre gözden geçirilir. Bu yüzden hangi değişikliğin gerekeceğini somut yaz.
 - Kesişim örnekleri: ortak bir kural (dil, tema, erişim, engelleme) yeni ekranını da kapsar; yeni bir kullanıcı verisi silme ya da dışa aktarma işine girer; iki iş aynı ekranı ya da metni değiştirir.
 - Yalnızca aynı dosyaya dokunmak etkileşim değildir (kod conflict'ini fabrika çözer). Sonucu değişmeyecek iş için satır yazma; her satır bir gözden geçirme turuna mal olur. Etkileşim yoksa bölümü yazma.
+- Süren işin spec'i henüz yazılmamışsa dosyada yalnızca isteği vardır; etkileşimi istekten çıkarabiliyorsan yine yaz.
 - Spec'ini yine **bugünkü** ürüne göre yaz; bitmemiş işin davranışını varsayma.
 
 **Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `## Kapsanan bulgular` bölümüne atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
