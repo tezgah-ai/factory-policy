@@ -878,3 +878,38 @@ def test_conflict_that_keeps_ci_from_starting_is_not_waited_for(world, tmp_path,
     wi = o.store.get(wi.id)
     assert (wi.state, wi.step, wi.data["todo"]) == ("build", "", [API]) and "src/new.py" in wi.data["feedback"]
     assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
+
+
+@pytest.mark.parametrize("disputed", [False, True])
+def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(world, monkeypatch, disputed):
+    """conduit-hub#203: ret kodu ve testi birlikte hedefledi; bulgu yalnızca coder'a gitti, sonraki inceleme onu görmedi, zayıf test merge oldu."""
+    o, gh, wi, seen = world
+    real, reviews, fixes, coded = sessions.run_agent, [], [], []
+    bad = {"schema": "factory/review-findings@1", "verdict": "fail", "summary": "ikisi de", "findings": [
+        {"id": "V1", "severity": "high", "category": "fidelity", "target": "test", "path": "acceptance/version/test_version.py", "summary": "zayıf test"},
+        {"id": "V2", "severity": "high", "category": "fidelity", "target": "code", "path": "conduit-api/src/new.py", "summary": "hatalı kod"}]}
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: verifier"):
+            reviews.append(prompt)
+            if len(reviews) == 1:
+                (ws / "outbox" / "verdict.json").write_text(json.dumps(bad), encoding="utf-8")
+        elif "Verifier ya da code reviewer testleri" in prompt:
+            fixes.append(prompt)
+            if disputed:
+                (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "test yeterli"}), encoding="utf-8")
+            else:
+                (ws / "repo" / "acceptance" / "version" / "test_version.py").write_text('def test_v(page): record_property("wi", "AC-version-001")  # güçlü\n', encoding="utf-8")
+        elif fixes and prompt.startswith("# Rol: coder"):
+            coded.append(prompt)
+            (ws / "repo" / "src" / "new.py").write_text("2\n", encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert len(fixes) == 1 and "zayıf test" in fixes[0] and "hatalı kod" not in fixes[0]
+    assert len(coded) == 1 and "hatalı kod" in coded[0] and "zayıf test" not in coded[0]
+    assert len(reviews) == 2 and "Önceki incelemenin bulguları" not in reviews[0]
+    assert all(x in reviews[1] for x in ("Önceki incelemenin bulguları", "zayıf test", "hatalı kod")) and ("test yeterli" in reviews[1]) == disputed
+    assert not {"rejected", "after_tests", "objection"} & set(wi.data)

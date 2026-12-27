@@ -54,6 +54,23 @@ ASKED = "❓ **Intent agent'ın soruları var.**"
 SEVERITY = ["low", "medium", "high", "critical"]
 
 
+FLAKY_HEAD = "Aralıklı düşen test: "
+
+
+def flaky_text(rows: list[dict]) -> str:
+    """Aralıklı düşen testin tekrar sayısı, düşen ve geçen denemenin izi; agent nedeni tahmin etmesin diye (conduit-hub#203)."""
+    out = []
+    for r in rows:
+        out.append(f"\n\n### {FLAKY_HEAD}`{r['test']}`\n\nAynı commit'te {r['runs']} denemenin {r['failed']} tanesinde düştü.")
+        for key, title in (("failing", "Düşen deneme"), ("passing", "Geçen deneme")):
+            if t := r.get(key):
+                lines = [*t.get("trace", []), *(f"API {c.get('method')} {c.get('path')} -> {c.get('status')}" for c in t.get("calls", []))]
+                out.append(f"\n\n{title}:\n\n```\n" + ("\n".join(lines) or "(istek kaydı yok)").replace("```", "'''") + "\n```")
+    if out:
+        out.append("\n\nİki denemeyi karşılaştır. Nedeni izle destekle; izde görünmeyen bir ağ ya da environment hatasını neden sayma. Cevaplar aynıysa neden, üründe ya da testte zamana bağlı bir durumdur.")
+    return "".join(out)
+
+
 def ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
@@ -1824,7 +1841,7 @@ class Orchestrator:
             try:
                 s = json.loads((res[wi.repo][1] / "ci-summary.json").read_text(encoding="utf-8"))
                 if s.get("acceptance", {}).get("flaky"):
-                    fb += f"\n\nFlaky testler (aynı commit'te sonuç değişti): {s['acceptance']['flaky']}"
+                    fb += f"\n\nFlaky testler (aynı commit'te sonuç değişti): {s['acceptance']['flaky']}" + flaky_text(s["acceptance"].get("flaky_detail", []))
                 if not s.get("preview", {}).get("health", True):
                     fb += f"\n\nPreview environment ayağa kalkmadı: {s['preview'].get('steps')}"
             except Exception:
@@ -1930,7 +1947,7 @@ class Orchestrator:
         wi.data["after_tests"] = {"todo": list(wi.data["todo"]), "feedback": wi.data.get("feedback", "")} if wi.data.get("todo") else None
         wi.data.update(todo=list(asks), test_change=True, round_changed=False, feedback=(
             "Kodu yazan agent aşağıdaki testlerin onaylı change ile çeliştiğini söylüyor. Bildirimi change'e ve `openspec/specs/`'e göre doğrula. Haklıysa yalnızca o testleri change'in istediği davranışa "
-            "göre düzelt; assertion'ı zayıflatma, testi silme. Haklı değilse dosya değiştirme, `blocked` gönder ve `reason`'a nedenini yaz: iş park edilmez, gerekçen coder'a gider.\n\n" + text))
+            "göre düzelt; assertion'ı zayıflatma, testi silme. Haklı değilse dosya değiştirme, `blocked` gönder ve `reason`'a nedenini yaz: iş park edilmez, gerekçen coder'a gider.\n\n" + text + (seen[seen.index(FLAKY_HEAD) - 4:] if FLAKY_HEAD in (seen := (wi.data["after_tests"] or {}).get("feedback", "")) else "")))
         self.clear_wait(wi)
         self.store.transition(wi, "verify", "test_fix", "coder bir testin change ile çeliştiğini söyledi, test writer bakıyor")
 
@@ -2140,8 +2157,11 @@ class Orchestrator:
                 # test writer bulguya katılmıyor: gerekçesi reviewer'a bir kez gider; yine reddederse `verify_test_fix` sınırı işi park eder
                 why = str(res.request.get("reason") or res.request.get("summary") or "(neden yazılmadı)")
                 self.store.audit(wi.id, "test-writer", "finding.disputed", {"repo": full, "reason": why[:600]})
-                wi.data.update(objection=why, feedback="", todo=[])
                 self.clear_wait(wi)
+                if then := wi.data.pop("after_tests", None):   # aynı ret kodu da hedefliyordu: önce kod düzelir, itiraz sonraki incelemeye kalır
+                    wi.data.update(then, objection=why)
+                    return self.store.transition(wi, "build", "", "test writer test bulgusuna katılmadı, kod coder'da")
+                wi.data.update(objection=why, feedback="", todo=[])
                 return self.store.transition(wi, "verify", "", "test writer bulguya katılmadı, gerekçesiyle yeniden inceleniyor")
             if res.request["type"] != "done" or res.violations or (unchanged and not wi.data.get("spec_amended")):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
@@ -2209,7 +2229,9 @@ class Orchestrator:
                     + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
                        "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else "") + behavior
                     + (f"\n## Test writer'ın itirazı\n\nÖnceki incelemede testler reddedildi. Test writer bulguya katılmadı ve test değiştirmedi. Gerekçesini koda ve spec'e bakarak kendin değerlendir; "
-                       f"haklıysa bulguyu bırak, değilse neyin nasıl düzeltilmesi gerektiğini somut yaz.\n\n{wi.data['objection']}\n" if wi.data.get("objection") else ""))
+                       f"haklıysa bulguyu bırak, değilse neyin nasıl düzeltilmesi gerektiğini somut yaz.\n\n{wi.data['objection']}\n" if wi.data.get("objection") else "")
+                    + (f"\n## Önceki incelemenin bulguları\n\nİş bu bulgularla geri gönderilmişti. Her birinin giderilip giderilmediğine bugünkü koda ve testlere bakarak karar ver; yeşil CI tek başına kanıt değildir. "
+                       f"Giderilmeyeni yeniden yaz, gerçek olmayanı bırak.\n\n{wi.data['rejected'][:6000]}\n" if wi.data.get("rejected") else ""))
             jobs.append(dict(role=role, task=task, inputs=inputs, branch=branch, **self.multi_args(wi, role, wi.repo)))
         for role, res in zip(("verifier", "code-reviewer"), self.parallel(wi, jobs)):
             if res is None:
@@ -2235,11 +2257,17 @@ class Orchestrator:
             if not passed:
                 failures.append((role, v))
         wi.data.pop("objection", None)
+        wi.data.pop("after_tests", None)   # yarıda park edilmiş bir turdan kalmış olabilir
         if not failures:
             wi.data["reviewed"] = mark
+            wi.data.pop("rejected", None)
             return self.verified(wi, left[0], sha)
-        fb = "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
-            f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in v["findings"]) for role, v in failures)
+
+        def told(target: str = "") -> str:
+            return "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
+                f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in rows)
+                for role, v in failures if (rows := [f for f in v["findings"] if target in ("", f.get("target", "code"))]) or not target)
+        fb = wi.data["rejected"] = told()
         targets = {f.get("target", "code") for _, v in failures for f in v["findings"]}
         if targets == {"test"}:
             rounds = wi.data.setdefault("rounds", {})
@@ -2251,8 +2279,13 @@ class Orchestrator:
             return self.store.transition(wi, "verify", "test_fix", "verify reddi yalnızca testleri hedefliyor")
         hit = self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "code"])
         wi.data["todo"] = [r for r in hit if r in self.code_repos(wi)] or list(self.code_repos(wi))
-        if self.bump(wi, "build", fb):
-            self.store.transition(wi, "build", "", "verify reddi")
+        if not self.bump(wi, "build", fb):
+            return
+        if "test" in targets:   # test bulgusunu coder gideremez: önce test writer, sonra coder (conduit-hub#203'te zayıf test böyle merge oldu)
+            wi.data["after_tests"] = {"todo": list(wi.data["todo"]), "feedback": told("code") + "\n\nTest bulguları ayrıca test writer'a gitti; testler bu turda değişmiş olabilir."}
+            wi.data.update(feedback=told("test"), todo=self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "test"]))
+            return self.store.transition(wi, "verify", "test_fix", "verify reddi testleri ve kodu hedefliyor, önce testler")
+        self.store.transition(wi, "build", "", "verify reddi")
 
     def late_tests(self, wi: WorkItem) -> list[str]:
         """Ürün kodu yazıldıktan sonra değişen test dosyaları; audit log'dan okunur."""
