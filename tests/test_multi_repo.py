@@ -751,7 +751,7 @@ def test_coders_test_change_request_goes_to_the_test_writer(world, monkeypatch, 
     wi = drive(o, wi, {"merged_test"})
     assert wi.state == "merged_test" and wi.data["rounds"]["test_change"] == 1 and "test_change" not in wi.data
     assert any("test doğru, alan adı yanlış" in p for p in prompts) is (not accepted)
-    assert bool(wi.data.get("late_tests")) is accepted   # verifier bu testler için kırmızı kanıt istemez
+    assert bool(o.late_tests(wi)) is accepted   # verifier bu testler için kırmızı kanıt istemez
 
 
 @pytest.mark.parametrize("convinced", [True, False])
