@@ -1785,7 +1785,8 @@ class Orchestrator:
         # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
         if idle and self.multi(wi) and wi.data.get("feedback") and (wi.data.get("round_changed") or len(todo) > len(idle)):
             todo[:] = [r for r in todo if r not in idle]
-        elif idle and self.multi(wi) and wi.data.get("feedback") and wi.data.get("only_acceptance", True) and not trouble:
+        elif idle and self.multi(wi) and wi.data.get("feedback") and not trouble and (wi.data.get("only_acceptance", True) or wi.data.get("rounds", {}).get("build")):
+            # ikinci kez değişiklik yoksa eldeki rapor eskimiş olabilir (conduit-hub#97): coder yeniden çağrılmaz, koşu yinelenir
             return self.not_the_code(wi, notes)
         elif idle:
             trouble += [self.tag(wi, r) + "Hiçbir dosya değişmedi." for r in idle]
@@ -2027,12 +2028,12 @@ class Orchestrator:
                 return self.store.save(wi)
             wi.data["feedback"] = ""
             amended = wi.data.pop("spec_amended", None)
-            wi.data.pop("test_change", None)
+            changed = wi.data.pop("test_change", None)
             self.clear_wait(wi)
-            if amended and wi.data.get("after_tests") and self.resume_step(wi, "build") == "ci":
+            if (amended or changed) and wi.data.get("after_tests") and self.resume_step(wi, "build") == "ci":
                 wi.data.pop("after_tests")   # kod zaten yazılı: coder'ın elindeki hata raporu eski testlere aittir, önce koşu yinelenir
                 wi.data.update(todo=[], no_change=0)
-                return self.store.transition(wi, "build", "ci", "testler düzeltilen spec'e uydu, koşu yineleniyor")
+                return self.store.transition(wi, "build", "ci", "testler düzeltildi, koşu yineleniyor")
             if then := wi.data.pop("after_tests", None):
                 wi.data.update(then)
                 return self.store.transition(wi, "build", "", "testler düzeltildi, kod coder'da")
