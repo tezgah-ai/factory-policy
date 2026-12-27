@@ -1697,9 +1697,19 @@ class Orchestrator:
                     + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
                        "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
             jobs.append(dict(role="coder", task=task, inputs={}, branch=branch, **self.multi_args(wi, "coder", full)))
-        idle, notes, trouble, asked = [], [], [], None
+        idle, notes, trouble, asked, tests = [], [], [], None, {}
         for full, res in zip(batch, self.parallel(wi, jobs)):   # biten reponun kodu, ötekinin sorununu beklemeden push edilir
             if res is None:
+                continue
+            if res.request["type"] in ("test_change", "example_change") and (res.changed or res.deleted) and not res.violations and not self.dependencies(wi, ch, full, res, branch):
+                # yazdığı kod kaybolmaz: test ya da spec düzelince koşu bununla sürer
+                if sha := sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full)):
+                    self.set_pr_field(wi, full, "work_head", sha)
+                wi.data["round_changed"] = True
+                todo.remove(full)
+            if res.request["type"] == "test_change":
+                where = wi.repo if str(res.request.get("path", "")).startswith("acceptance/") else full
+                tests.setdefault(where, []).append(f"- `{res.request.get('path') or '(dosya yazılmadı)'}` (isteyen: {full.split('/')[1]} coder'ı): {res.request.get('reason') or json.dumps(res.request, ensure_ascii=False)}")
                 continue
             if res.request["type"] != "done":
                 asked = asked or res
@@ -1728,6 +1738,8 @@ class Orchestrator:
         if asked:
             return self.park(wi, f"coder `{asked.request['type']}` talebi gönderdi: {json.dumps(asked.request, ensure_ascii=False)[:800]}",
                              need="product" if asked.request["type"] == "scope_change" else "technical")
+        if tests:
+            return self.change_tests(wi, tests)
         # Düzeltme turunda sorun başka repodaysa session bir şey değiştirmeyebilir; turda hiçbir repo değişmezse tur sayılır
         if idle and self.multi(wi) and wi.data.get("feedback") and (wi.data.get("round_changed") or len(todo) > len(idle)):
             todo[:] = [r for r in todo if r not in idle]
@@ -1744,6 +1756,22 @@ class Orchestrator:
         wi.data.pop("no_change", None)
         self.clear_wait(wi)
         self.store.transition(wi, "build", "ci", f"kod push edildi ({(self.pr_field(wi, batch[-1], 'work_head') or '')[:7]})")
+
+    def change_tests(self, wi: WorkItem, asks: dict[str, list[str]]) -> None:
+        """Coder bir testin onaylı change ile çeliştiğini söyledi (F3 `test_change`): kararı test writer verir. Testi değiştirirse koşu yinelenir,
+        reddederse gerekçesi coder'a döner."""
+        text = "\n".join(x for rows in asks.values() for x in rows)
+        rounds = wi.data.setdefault("rounds", {})
+        rounds["test_change"] = rounds.get("test_change", 0) + 1
+        if rounds["test_change"] > self.policy.limits["rounds"]["test_change"]:
+            return self.park(wi, f"coder yeniden test değişikliği istedi ve sınır doldu (`rounds.test_change`):\n\n{text[:1500]}")
+        self.store.audit(wi.id, "coder", "test_change.requested", {"asks": {k.split("/")[1]: v for k, v in asks.items()}})
+        wi.data["after_tests"] = {"todo": list(wi.data["todo"]), "feedback": wi.data.get("feedback", "")} if wi.data.get("todo") else None
+        wi.data.update(todo=list(asks), test_change=True, round_changed=False, feedback=(
+            "Kodu yazan agent aşağıdaki testlerin onaylı change ile çeliştiğini söylüyor. Bildirimi change'e ve `openspec/specs/`'e göre doğrula. Haklıysa yalnızca o testleri change'in istediği davranışa "
+            "göre düzelt; assertion'ı zayıflatma, testi silme. Haklı değilse dosya değiştirme, `blocked` gönder ve `reason`'a nedenini yaz: iş park edilmez, gerekçen coder'a gider.\n\n" + text))
+        self.clear_wait(wi)
+        self.store.transition(wi, "verify", "test_fix", "coder bir testin change ile çeliştiğini söyledi, test writer bakıyor")
 
     def not_the_code(self, wi: WorkItem, notes: list[str]) -> None:
         """Yalnızca acceptance kırmızı ve coder'ların hepsi "sorun kodda değil" dedi: önce koşu bir kez yinelenir (geçici hata olabilir),
@@ -1929,18 +1957,28 @@ class Orchestrator:
             if res.request["type"] == "example_change":
                 return self.amend_spec(wi, res)
             unchanged = res.request["type"] == "done" and not (res.changed or res.deleted)
+            if wi.data.get("test_change") and not res.violations and (unchanged or res.request["type"] == "blocked"):   # test doğruymuş: coder kodu düzeltir
+                why = res.request.get("reason") or res.request.get("summary") or "(neden yazılmadı)"
+                self.store.audit(wi.id, "test-writer", "test_change.refused", {"repo": full, "reason": str(why)[:600]})
+                then = wi.data.pop("after_tests", None) or {}
+                wi.data.pop("test_change")
+                wi.data.update(todo=list(dict.fromkeys([*(then.get("todo") or []), *([full] if full in self.code_repos(wi) else self.code_repos(wi))])),
+                               feedback="Test değişikliği isteğin reddedildi; test doğru, kodu ona göre düzelt. Test writer'ın gerekçesi:\n\n" + str(why) + "\n\n" + (then.get("feedback") or ""))
+                return self.store.transition(wi, "build", "", "test writer test değişikliğini reddetti, kod coder'da")
             if res.request["type"] != "done" or res.violations or (unchanged and not wi.data.get("spec_amended")):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
             previous = self.pr_field(wi, full, "work_head")
             if not unchanged:
                 new = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
                 self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"repo": full, "sha": new, "previous": previous, "changed": res.changed, "deleted": res.deleted})
+                wi.data["late_tests"] = sorted({*wi.data.get("late_tests", []), *(f"{full.split('/')[1]}: {p}" for p in res.changed)})
                 self.set_pr_field(wi, full, "work_head", new)
             todo.pop(0)
             if todo:
                 return self.store.save(wi)
             wi.data["feedback"] = ""
             amended = wi.data.pop("spec_amended", None)
+            wi.data.pop("test_change", None)
             self.clear_wait(wi)
             if amended and wi.data.get("after_tests") and self.resume_step(wi, "build") == "ci":
                 wi.data.pop("after_tests")   # kod zaten yazılı: coder'ın elindeki hata raporu eski testlere aittir, önce koşu yinelenir
@@ -1971,6 +2009,9 @@ class Orchestrator:
         tr = wi.data.get("tests_red", {})
         red_md = f"tests-red (test writer'ın commit'i {tr.get('sha', '')[:7]}): `{tr.get('value')}`\n\n" + "\n".join(
             f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in tr.get("tests", []))
+        if wi.data.get("late_tests"):
+            red_md += ("\n\n## Ürün kodundan sonra değişen test dosyaları\n\nBu dosyalar kod yazıldıktan sonra değişti (onaylı spec sonradan düzeltildi ya da bir bulgu giderildi). "
+                       "Yukarıda adı geçmeyen testleri için kırmızı kanıt üretilemez.\n\n" + "\n".join(f"- `{p}`" for p in wi.data["late_tests"]))
         failures, jobs = [], []
         behavior = self.behavior_note(wi)
         for role in ("verifier", "code-reviewer"):

@@ -23,6 +23,7 @@ rounds:                           # döngü sınırları; aşılınca iş park e
   archive: 3
   refresh: 12                     # güncel main ile birleştirme (merge'den önce ve kırmızı koşuda); aynı anda çok iş varken main sık değişir
   spec_fix: 2                     # agent'ın `example_change` talebiyle onaylı spec'in düzeltilme sayısı (her biri yeni insan onayı ister); 0: iş park edilir
+  test_change: 3                  # coder'ın `test_change` talebiyle açılan test writer turu; sonra iş park edilir
   verify_test_fix: 1              # verify'ın yalnızca testleri hedefleyen reddinden sonra test writer turu; 0: iş park edilir
 nondeterministic_repeat_min: 3
 holdout:
