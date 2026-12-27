@@ -1747,8 +1747,11 @@ class Orchestrator:
                 wi.data["round_changed"] = True
                 todo.remove(full)
             if res.request["type"] == "test_change":
-                where = wi.repo if str(res.request.get("path", "")).startswith("acceptance/") else full
-                tests.setdefault(where, []).append(f"- `{res.request.get('path') or '(dosya yazılmadı)'}` (isteyen: {full.split('/')[1]} coder'ı): {res.request.get('reason') or json.dumps(res.request, ensure_ascii=False)}")
+                path, why = str(res.request.get("path") or ""), res.request.get("reason") or json.dumps(res.request, ensure_ascii=False)
+                hub_test = path.startswith("acceptance/")
+                # tek istek iki reponun testini birden anlatabilir (conduit-hub#97): gerekçede adı geçen acceptance testi hub'ın test writer'ına da gider
+                for where in dict.fromkeys(([] if hub_test else [full]) + ([wi.repo] if hub_test or re.search(r"acceptance/\S+\.py", str(why)) else [])):
+                    tests.setdefault(where, []).append(f"- `{path or '(dosya yazılmadı)'}` (isteyen: {full.split('/')[1]} coder'ı): {why}")
                 continue
             if res.request["type"] != "done":
                 asked = asked or res

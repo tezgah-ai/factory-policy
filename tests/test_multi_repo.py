@@ -754,6 +754,24 @@ def test_coders_test_change_request_goes_to_the_test_writer(world, monkeypatch, 
     assert bool(o.late_tests(wi)) is accepted   # verifier bu testler için kırmızı kanıt istemez
 
 
+def test_one_request_about_tests_in_two_repos_reaches_both(world, monkeypatch):
+    """conduit-hub#97: istek hem web'in unit test'ini hem hub'ın acceptance testini anlatıyordu; ikincisi kimseye gitmedi."""
+    o, gh, wi, seen = world
+    real, asked = sessions.run_agent, []
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: coder") and not asked:
+            asked.append(1)
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "test_change", "path": "tests/test_old.py", "reason": "metin eski; acceptance/version/test_version.py de eski metni bekliyor"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"merged_test"})
+    asks = [json.loads(r["detail"]) if isinstance(r["detail"], str) else r["detail"] for r in o.store.audit_rows() if r["event"] == "test_change.requested"]
+    assert len(asks) == 1 and len(asks[0]["asks"]) == 2 and HUB.split("/")[1] in asks[0]["asks"]
+    assert wi.state == "merged_test"
+
+
 @pytest.mark.parametrize("convinced", [True, False])
 def test_writers_objection_reaches_the_reviewer_once(world, monkeypatch, convinced):
     """factory-drill-fixture#243: verifier üretilemeyecek bir kanıt istedi, test writer haklı olarak dosya değiştirmedi, iş park edildi."""
