@@ -6,6 +6,7 @@ yazar; hiçbir rol App'i kullanılmaz. Hata hiçbir işi tutmaz, sonraki tick'le
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import tempfile
@@ -59,6 +60,28 @@ def render(own: dict[str, str], rows: list[dict], url: str, run: str) -> str:
                 body, left = body + x + "\n\n", left - 1
             out.append(f"<details><summary>{title}</summary>\n\n{body}" + (f"… ve {left} tane daha (koşunun raporunda).\n\n" if left else "") + "</details>\n")
     return "\n".join(out)
+
+
+def screens(reports: Path, own: dict[str, str], limit: int) -> dict[str, bytes | str]:
+    """İncelenen commit'in ekranları, code reviewer'ın girdisi olarak: `screens/<n>.jpg` ve hangi ekranın hangi senaryo olduğunu yazan liste.
+    Sınır aşılırsa senaryolar listeye eşit aralıkla dağıtılarak seçilir; aynı görüntü bir kez verilir."""
+    seen, rows = set(), []
+    for p in sorted((reports / "evidence").glob("*.json")):
+        row = json.loads(p.read_text(encoding="utf-8"))
+        ids = [i for i in row["scenarios"] if i in own]
+        for img in row["images"] if ids and row["outcome"] == "passed" else []:
+            f = reports / "evidence" / img
+            if f.is_file() and (h := hashlib.sha256(f.read_bytes()).hexdigest()) not in seen:
+                seen.add(h)
+                rows.append((ids, f))
+    rows.sort(key=lambda r: r[0])
+    if limit <= 0 or not rows:
+        return {}
+    if len(rows) > limit:
+        rows = [rows[i * len(rows) // limit] for i in range(limit)]
+    out: dict[str, bytes | str] = {f"screens/{n}.jpg": f.read_bytes() for n, (_, f) in enumerate(rows, 1)}
+    out["screens.md"] = "\n".join(f"- `input/screens/{n}.jpg`: " + "; ".join(f"`{i}` {own[i]}" for i in ids) for n, (ids, _) in enumerate(rows, 1)) + "\n"
+    return out
 
 
 class Evidence:

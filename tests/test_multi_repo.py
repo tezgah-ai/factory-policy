@@ -571,6 +571,39 @@ def test_code_repos_take_main_before_ci_after_an_amendment(world, tmp_path):
     assert wi.state == "merged_test" and "hub_ahead" not in wi.data, wi.parked_reason
 
 
+@pytest.mark.parametrize("new,moved", [(True, True), (True, False), (False, True)])
+def test_new_behavior_in_an_amended_spec_goes_to_the_coder_before_ci(world, tmp_path, monkeypatch, new, moved):
+    """conduit-hub#213: biten işin alanı spec'e ve teste girdi, kodu yoktu; düşeceği belli iki koşuya 17 dakika gitti."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    real, tasks = sessions.run_agent, []
+
+    def agent(ws, prompt, r, pol, home):
+        if prompt.startswith("# Rol: test writer") and not moved:   # testler yeni metne zaten uyuyor
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "done", "summary": "uyuyor"}), encoding="utf-8")
+            return {"is_error": False, "total_cost_usd": 0, "num_turns": 1}
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: test writer") and (ws / "repo" / "acceptance").is_dir():
+            (ws / "repo" / "acceptance" / "version" / "test_version.py").write_text('def test_v(page): record_property("wi", "AC-version-001")  # yeni\n', encoding="utf-8")
+        elif prompt.startswith("# Rol: coder"):
+            tasks.append(prompt)
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi.data.update(amend={"from": "verify", "why": "parentId de olmalı", "pr": 99, "after": None, "new": new}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    o.amended(wi)
+    runs = len([x for x in gh.log if x[0] == "acceptance"])
+    for _ in range(12):
+        if tasks or len([x for x in gh.log if x[0] == "acceptance"]) > runs:
+            break
+        o.advance(o.store.get(wi.id))
+    assert bool(tasks) == (new and moved)
+    if tasks:
+        assert "parentId de olmalı" in tasks[0] and len([x for x in gh.log if x[0] == "acceptance"]) == runs
+    wi = drive(o, o.store.get(wi.id), {"merged_test", "parked"})
+    assert wi.state == "merged_test" and {"coder_first", "tests_moved", "spec_amended"}.isdisjoint(wi.data), wi.parked_reason
+
+
 def events_of(o, wi, name):
     return [r for r in o.store.audit_rows(wi.id) if r["event"] == name]
 
@@ -913,3 +946,28 @@ def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(wo
     assert len(reviews) == 2 and "Önceki incelemenin bulguları" not in reviews[0]
     assert all(x in reviews[1] for x in ("Önceki incelemenin bulguları", "zayıf test", "hatalı kod")) and ("test yeterli" in reviews[1]) == disputed
     assert not {"rejected", "after_tests", "objection"} & set(wi.data)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_code_reviewer_gets_the_screens_and_a_broken_report_does_not_stop_the_review(world, monkeypatch, broken):
+    o, gh, wi, seen = world
+    real, reviews, reports = sessions.run_agent, [], o.reports
+
+    def with_shots(full, run_id, dest, *a, **k):
+        ok = reports(full, run_id, dest, *a, **k)
+        (dest / "evidence").mkdir(parents=True, exist_ok=True)
+        (dest / "evidence" / "x.jpg").write_bytes(b"\xff\xd8resim")
+        (dest / "evidence" / "x.json").write_text("{" if broken else json.dumps({"scenarios": ["AC-version-001"], "outcome": "passed", "images": ["x.jpg"], "calls": []}), encoding="utf-8")
+        return ok
+
+    def agent(ws, prompt, r, pol, home):
+        if prompt.startswith(("# Rol: code reviewer", "# Rol: verifier")):
+            f = ws / "input" / "screens" / "1.jpg"
+            reviews.append((prompt.startswith("# Rol: code"), f.read_bytes() if f.is_file() else None, "input/screens.md`'de; her birini" in prompt))
+        return real(ws, prompt, r, pol, home)
+    monkeypatch.setattr(o, "reports", with_shots)
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
+    assert (True, None, False) in reviews if broken else (True, b"\xff\xd8resim", True) in reviews
+    assert (False, None, False) in reviews
+    assert len(events_of(o, wi, "screens.shown")) == (0 if broken else 1)

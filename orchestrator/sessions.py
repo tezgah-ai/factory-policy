@@ -112,7 +112,7 @@ def build_workspace(ws: Path, repo: Repo, role: dict, table, *, main_ref: str, b
     for name, text in inputs.items():
         f = ws / "input" / name
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(text, encoding="utf-8")
+        f.write_bytes(text) if isinstance(text, bytes) else f.write_text(text, encoding="utf-8")
     snap = snapshot(ws / "repo")
     (ws / "input" / "tree.txt").write_text("\n".join(sorted(snap)) + "\n", encoding="utf-8")
     return snap

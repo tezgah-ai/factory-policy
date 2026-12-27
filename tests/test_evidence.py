@@ -119,3 +119,20 @@ def test_error_is_retried_and_does_not_stop_the_factory(world):
     o.reports = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("ağ"))
     assert o.evidence.publish() == 0 and not o.evidence.pending()       # bir süre sonra yeniden denenir
     assert o.store.get(wi.id).data["evidence"] == "pending" and not said
+
+
+def shot(d: Path, name: str, ids: list[str], data: bytes, outcome: str = "passed") -> None:
+    (d / "evidence").mkdir(exist_ok=True)
+    (d / "evidence" / f"{name}.jpg").write_bytes(data)
+    (d / "evidence" / f"{name}.json").write_text(json.dumps({"scenarios": ids, "outcome": outcome, "images": [f"{name}.jpg"], "calls": []}), encoding="utf-8")
+
+
+def test_reviewer_sees_only_the_jobs_own_distinct_screens(tmp_path):
+    for name, ids, data, outcome in (("a", ["AC-x-001"], b"1", "passed"), ("b", ["AC-x-002"], b"1", "passed"), ("c", ["AC-x-003"], b"3", "passed"), ("d", ["AC-y-001"], b"4", "passed"), ("e", ["AC-x-004"], b"5", "failed")):
+        shot(tmp_path, name, ids, data, outcome)
+    own = {f"AC-x-00{n}": f"Senaryo {n}" for n in range(1, 5)}
+    got = evidence.screens(tmp_path, own, 10)
+    assert {k: v for k, v in got.items() if k.endswith(".jpg")} == {"screens/1.jpg": b"1", "screens/2.jpg": b"3"}
+    assert "Senaryo 3" in got["screens.md"] and "AC-y-001" not in got["screens.md"]
+    assert len([k for k in evidence.screens(tmp_path, own, 1) if k.endswith(".jpg")]) == 1
+    assert evidence.screens(tmp_path, own, 0) == {} and evidence.screens(tmp_path / "yok", own, 5) == {}
