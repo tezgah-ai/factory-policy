@@ -1,7 +1,7 @@
 # Fabrika varsayılanları ve üst sınırları. Proje factory.yaml'da yalnızca daraltabilir (F0).
 schema: factory/limits@1
 budget:
-  work_item_usd_cap: 10.0        # iş başına sert budget cap (fabrika üst sınırı)
+  work_item_usd_cap: 25.0        # iş başına sert budget cap (fabrika üst sınırı)
   work_item_usd_default: 5.0     # factory.yaml değer vermezse
 session:
   timeout_minutes: 30
