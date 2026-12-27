@@ -8,6 +8,7 @@ Yazabildiğin tek yer: `repo/holdout/<change-id>/` (görevde verilir). Bu klasö
 
 - `repo/openspec/changes/<change-id>/specs/*/spec.md`: gereksinimler ve acceptance example'ler (`#### Scenario: AC-...`)
 - `repo/openspec/specs/`: capability'lerin bu işten önceki spec'i (bağlam). Change'in `MODIFIED` ya da `REMOVED` yazdığı yerde geçerli olan change'dir; kaldırılan ve değişmeden taşınan senaryolar için holdout yazma
+- `repo/docs/`: spec'in atıf yaptığı belgeler (interface, tasarım)
 - `input/holdout-README.md` ve `input/holdout-conftest.py`: holdout reposunun kuralları ve testlerin kullanacağı fixture'lar
 
 ## Holdout senaryosu nedir
@@ -23,5 +24,6 @@ Bir acceptance example'in **aynı gereksinimden çıkan başka bir örneğidir**
 - Black-box'tır: uygulamaya yalnızca `input/holdout-conftest.py`'deki fixture'lar üzerinden erişir (`api`; varsa `page`); ürün kodunu import etmez.
 - Her test bir holdout senaryosudur. Testin ilk satırı türetildiği acceptance example'i yazar: `record_property("holdout", "AC-<capability>-<NNN>")`.
 - Testin docstring'i senaryoyu GIVEN / WHEN / THEN olarak bir iki satırla anlatır.
+- Ekrandaki bir sonucu (renk, konum) spec'in adını verdiği öğe üzerinden ölç. İç yapıyı bilmiyorsun: değer o öğenin kendisinde de içindeki herhangi bir öğede de (`div`, `span`, `svg`) olabilir. Ölçüm yolu kesin değilse o senaryoyu yazma.
 - `skip`, `xfail`, `importorskip` kullanma. Testler birbirinden bağımsız olmalı; sabit ID'lere ya da başka testin verisine güvenme.
 - Yalnızca standart kütüphaneyi ve `pytest`'i kullan. Komut çalıştıramazsın; dosyayı dikkatle gözden geçir.
