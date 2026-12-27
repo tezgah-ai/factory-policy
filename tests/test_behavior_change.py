@@ -142,6 +142,14 @@ def test_lint_catches(tmp_path, kw, rule):
     assert rule in bad(lint(tmp_path, **kw))
 
 
+def test_names_in_behavior_section_need_no_backticks(tmp_path):
+    """Gece deneylerinde 18 dönüşün 15'i yalnızca ters tırnak yüzündendi; eksik ya da uydurma ad yine reddedilir."""
+    body = "- **AC-notes-002**: bugün 400 → bu işten sonra 422\n- AC-notes-004: bugün düz metin → kaldırılıyor, kullanılmıyor"
+    assert "proposal-sections" not in bad(lint(tmp_path / "a", prop=proposal(body=body)))
+    assert "proposal-sections" in bad(lint(tmp_path / "b", prop=proposal(body=body.split("\n")[0])))
+    assert "proposal-sections" in bad(lint(tmp_path / "c", prop=proposal(body=body + "\n- AC-notes-001: bugün a → bu işten sonra b")))
+
+
 def test_carried_scenario_with_altered_text_is_a_silent_change(tmp_path):
     res = lint(tmp_path, delta=MODIFIED.replace("cevap 201 olur", "cevap 200 olur") + SPLIT)
     assert "behavior-changes" in bad(res) and "AC-notes-001" in " ".join(i.message for i in res.failed)
