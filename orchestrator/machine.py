@@ -71,6 +71,15 @@ def flaky_text(rows: list[dict]) -> str:
     return "".join(out)
 
 
+def request_text(req: dict) -> str:
+    """Agent'ın durma talebi, insanın okuyacağı biçimde: sorular tam yazılır, yoksa insan ne yapacağını bilemez (conduit-hub#245)."""
+    out = str(req.get("reason") or req.get("summary") or "(neden yazılmadı)")[:3000]
+    if req.get("path"):
+        out += f"\n\nDosya: `{req['path']}`"
+    asks = [str(q) for q in req.get("questions") or []]
+    return out + ("\n\n**Senden beklenen:**\n\n" + "\n\n".join(q[:4000] for q in asks) if asks else "")
+
+
 def ts(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
@@ -1699,7 +1708,7 @@ class Orchestrator:
         if asked and asked.request["type"] == "example_change":
             return self.amend_spec(wi, asked)
         if asked:
-            return self.park(wi, f"test writer `{asked.request['type']}` talebi gönderdi: {json.dumps(asked.request, ensure_ascii=False)[:800]}", need="product")
+            return self.park(wi, f"test writer `{asked.request['type']}` talebi gönderdi: {request_text(asked.request)}", need="product")
         if trouble:
             self.bump(wi, "tests_fix", "\n\n".join(trouble))
             return
@@ -1879,16 +1888,19 @@ class Orchestrator:
         for full, res in zip(batch, self.parallel(wi, jobs)):   # biten reponun kodu, ötekinin sorununu beklemeden push edilir
             if res is None:
                 continue
-            if res.request["type"] in ("test_change", "example_change") and (res.changed or res.deleted) and not res.violations and not self.dependencies(wi, ch, full, res, branch):
-                # yazdığı kod kaybolmaz: test ya da spec düzelince koşu bununla sürer
-                if sha := sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full)):
-                    self.set_pr_field(wi, full, "work_head", sha)
-                wi.data["round_changed"] = True
-                todo.remove(full)
             named = re.search(r"acceptance/\S+\.py", f"{res.request.get('path') or ''} {res.request.get('reason') or ''}")
             if res.request["type"] == "blocked" and named and wi.data.get("feedback") and wi.data.get("only_acceptance") and not res.violations:
                 # kırmızı acceptance testini adıyla gösterip "sorun kodda değil" diyor: bu bir `test_change` isteğidir, iş park edilmez
                 res.request.update(type="test_change", path=named[0])
+            if res.request["type"] in ("test_change", "example_change", "blocked") and (res.changed or res.deleted) and not res.violations and not self.dependencies(wi, ch, full, res, branch):
+                # yazdığı kod kaybolmaz: test ya da spec düzelince, engel kalkınca koşu bununla sürer
+                if sha := sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"code: {ch.id}", policy=self.policy, token=self.role_token(res.role, full)):
+                    self.set_pr_field(wi, full, "work_head", sha)
+                    if res.request["type"] == "blocked":   # geri bildirimin işi yapıldı: `resume` coder'ı değil CI'ı başlatır
+                        wi.data["feedback"] = ""
+                        wi.data.setdefault("only_acceptance", False)
+                wi.data["round_changed"] = True
+                todo.remove(full)
             if res.request["type"] == "test_change":
                 path, why = str(res.request.get("path") or ""), res.request.get("reason") or json.dumps(res.request, ensure_ascii=False)
                 hub_test = "acceptance/" in path   # agent yolu `context/conduit-hub/acceptance/...` diye de yazabilir
@@ -1921,7 +1933,7 @@ class Orchestrator:
         if asked and asked.request["type"] == "example_change":
             return self.amend_spec(wi, asked)
         if asked:
-            return self.park(wi, f"coder `{asked.request['type']}` talebi gönderdi: {json.dumps(asked.request, ensure_ascii=False)[:800]}",
+            return self.park(wi, f"coder `{asked.request['type']}` talebi gönderdi: {request_text(asked.request)}",
                              need="product" if asked.request["type"] == "scope_change" else "technical")
         if tests:
             return self.change_tests(wi, tests)
@@ -2255,7 +2267,7 @@ class Orchestrator:
             if res.request["type"] == "example_change":
                 return self.amend_spec(wi, res)
             if res.request["type"] != "done" or res.verdict is None:
-                return self.park(wi, f"{role} `{res.request['type']}` talebi gönderdi: {json.dumps(res.request, ensure_ascii=False)[:800]}", need="product")
+                return self.park(wi, f"{role} `{res.request['type']}` talebi gönderdi: {request_text(res.request)}", need="product")
             v = res.verdict
             passed = v["verdict"] == "pass"
             if role == "code-reviewer":  # eşik veridir
