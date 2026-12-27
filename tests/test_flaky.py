@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -89,3 +91,40 @@ def test_green_run_writes_no_trace(project):
     fy["acceptance"]["command"] += " -k test_always"
     s = ci_runner.run_ci(fy, "WI", "c", reports, "b")
     assert s["ok"] and not (reports / "trace").exists()
+
+
+SHARDED = """import os, pytest
+@pytest.mark.parametrize("n", range(7))
+def test_n(n):
+    with open(os.environ["PREVIEW_URL"], "a") as f:
+        f.write(f"{n}\\n")
+    assert n != 3 or not os.path.exists("dus")
+"""
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_parallel_acceptance_splits_tests_over_separate_environments(project, monkeypatch, fail):
+    fy, reports = project
+    fy["acceptance"]["parallel"] = 3
+    write = Path("acceptance/test_x.py").write_text
+    write(SHARDED, encoding="utf-8")
+    Path("acceptance/test_kirik.py").write_text("import olmayan_modul\n" if fail else "", encoding="utf-8")
+    if fail:
+        fy["acceptance"]["command"] += " --continue-on-collection-errors"
+        Path("dus").touch()
+    steps = []
+    monkeypatch.setattr(ci_runner, "adapter", lambda fy, step, env, *a: steps.append((step, env)) or {"ok": True, "url": str(reports / f"{env}.txt")})
+    s = ci_runner.run_ci(fy, "WI", "c", reports, "b", rerun=False)
+    envs = ["preview-WI", "preview-WI-p2", "preview-WI-p3"]
+    assert [e for st, e in steps if st == "build"] == envs[:1] and [e for st, e in steps if st == "destroy"] == envs
+    ran = [(reports / f"{e}.txt").read_text().split() for e in envs]
+    assert ran == [["0", "3", "6"], ["1", "4"], ["2", "5"]]   # her test bir kez, kendi environment'ında
+    cases = [c.get("name") for c in ET.parse(reports / "acceptance.xml").getroot().iter("testcase")]
+    assert len(cases) == len(set(cases)) == (8 if fail else 7) and s["ok"] is not fail
+    assert (len(ci_runner.failed_tests(reports / "acceptance.xml")) == 2) is fail
+
+
+def test_a_missing_part_leaves_no_half_report(tmp_path):
+    (tmp_path / "p1.xml").write_text("<testsuites/>")
+    ci_runner.merge_reports([tmp_path / "p1.xml", tmp_path / "p2.xml"], tmp_path / "all.xml")
+    assert not (tmp_path / "all.xml").exists()

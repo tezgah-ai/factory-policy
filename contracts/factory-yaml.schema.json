@@ -27,7 +27,17 @@
         }
       }
     },
-    "acceptance": {"$ref": "#/$defs/test"},
+    "acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "command", "report"],
+      "properties": {
+        "tool": {"type": "string"},
+        "command": {"type": "string", "minLength": 1},
+        "report": {"type": "string", "minLength": 1},
+        "parallel": {"type": "integer", "minimum": 1, "maximum": 6, "description": "Testler bu kadar parçaya bölünür; her parça kendi preview environment'ında koşar (pytest)"}
+      }
+    },
     "deploy": {
       "type": "object",
       "additionalProperties": false,

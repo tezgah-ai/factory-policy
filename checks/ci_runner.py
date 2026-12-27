@@ -7,6 +7,9 @@ Fabrika projenin altyapısını bilmez: test komutları ve deploy adapter'ı fac
 Çıktı: reports/ci-summary.json. Test raporları factory.yaml'daki yollara yazılır; tests-red ilk koşunun
 raporunu okur.
 
+`acceptance.parallel: <n>` verilirse acceptance test'ler n parçaya bölünür; her parça kendi preview environment'ında
+(`<env>`, `<env>-p2`, …) sıralı koşar, yani testler birbirinin verisini görmez. Raporlar tek raporda birleşir.
+
 Flakiness kuralı (F1): başarısız olan acceptance koşusu aynı commit'te bir kez daha çalıştırılır;
 sonuç değişirse test flaky'dir ve CI başarısız sayılır. Kod yazılmadan önceki koşuda (tests_red) testlerin
 başarısız olması beklenir; orchestrator orada ikinci koşuyu istemez (`--no-rerun`).
@@ -21,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -31,13 +35,17 @@ from .common.spec import find_change_by_work_item
 FLAKY_MAX, FLAKY_TIMEOUT = 5, 180   # bundan çok test birden değiştiyse neden tek bir test değildir; tekrar koşusu yapılmaz
 
 
-def sh(command: str, env: dict | None = None, timeout: int = 1200) -> int:
+def sh(command: str, env: dict | None = None, timeout: int = 1200, log: Path | None = None) -> int:
+    """`log` verilirse çıktı dosyaya gider (yan yana koşan komutların satırları karışmaz)."""
     print(f"$ {command}", flush=True)
     argv = shlex.split(command)
     if argv and argv[0] in ("python", "python3"):
         argv[0] = sys.executable  # çalıştırıcının kendi yorumlayıcısı (Windows'ta venv için de gerekli)
     child = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | (env or {})  # fabrika kodu projenin testlerine sızmaz
     try:
+        if log:
+            with open(log, "wb") as f:
+                return subprocess.run(argv, env=child, timeout=timeout, stdout=f, stderr=subprocess.STDOUT).returncode
         return subprocess.run(argv, env=child, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
         print("timeout", flush=True)
@@ -59,6 +67,60 @@ def adapter(fy: dict, command: str, env_name: str, work_item: str, commit: str, 
         data = {}
     data["ok"] = rc == 0 and data.get("ok", True)  # yalnızca çıkış koduna ve çıktı dosyasına bakılır (G7)
     return data
+
+
+def bring_up(fy: dict, env_name: str, work_item: str, commit: str, out_dir: Path, steps=("build", "deploy", "seed", "health", "url")) -> tuple[bool, str, dict]:
+    """Environment'ı kurar -> (sağlıklı mı, url, adımlar)."""
+    done, url = {}, ""
+    for step in steps:
+        r = adapter(fy, step, env_name, work_item, commit, out_dir)
+        done[step] = r.get("ok", False)
+        url = r.get("url", "") if step == "url" else url
+        if not r.get("ok"):
+            return False, url, done | {"reason": r.get("reason", "")}
+    return True, url, done
+
+
+def acceptance(acc: dict, env: dict, urls: list[str]) -> int:
+    """Acceptance komutunu koşar; birden çok environment varsa testleri aralarında böler ve raporları birleştirir. Çıkış kodu: hepsi başarılıysa 0."""
+    if len(urls) == 1:
+        return sh(acc["command"], env)
+    report, n = Path(acc["report"]), len(urls)
+    parts = [Path(f"{report}.p{k}.xml") for k in range(1, n + 1)]
+    logs = [p.with_suffix(".log") for p in parts]
+    for p in (report, *parts):
+        p.unlink(missing_ok=True)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    plugins = str((Path(__file__).parent / "evidence").resolve())
+    opts = env.get("PYTEST_ADDOPTS", os.environ.get("PYTEST_ADDOPTS", ""))
+    with ThreadPoolExecutor(n) as pool:
+        rcs = list(pool.map(lambda k: sh(acc["command"], env | {"PREVIEW_URL": urls[k], "FACTORY_SHARD": f"{k + 1}/{n}", "PYTHONPATH": plugins,
+                                                                "PYTEST_ADDOPTS": f"{opts} -p factory_shard".strip()}, log=logs[k]), range(n)))
+    for k, log in enumerate(logs, 1):
+        print(f"--- parça {k}/{n} (çıkış kodu {rcs[k - 1]})\n" + log.read_text(encoding="utf-8", errors="replace"), flush=True)
+    merge_reports(parts, report)
+    return next((rc for rc in rcs if rc), 0)   # bir parçada hiç test kalmaması (5) da hatadır: parça sayısı test sayısını aşmamalı
+
+
+def merge_reports(parts: list[Path], report: Path) -> None:
+    """Parça raporlarını tek JUnit raporunda birleştirir. Eksik parça varsa rapor yazılmaz: yarım rapor bütün testler koşmuş gibi okunurdu."""
+    try:
+        roots = [ET.parse(p).getroot() for p in parts]
+    except Exception as e:
+        print(f"parça raporu okunamadı: {e}", flush=True)
+        return
+    seen, cases = set(), []
+    for c in (c for r in roots for c in r.iter("testcase")):
+        key = (c.get("classname"), c.get("name"))
+        if key not in seen:   # yüklenemeyen test dosyası her parçada aynı hatayı yazar
+            seen.add(key)
+            cases.append(c)
+    count = lambda tag: str(sum(c.find(tag) is not None for c in cases))   # noqa: E731
+    suite = ET.Element("testsuite", name="pytest", tests=str(len(cases)), failures=count("failure"), errors=count("error"), skipped=count("skipped"))
+    suite.extend(cases)
+    root = ET.Element("testsuites")
+    root.append(suite)
+    ET.ElementTree(root).write(report, encoding="utf-8", xml_declaration=True)
 
 
 def failed_tests(report: Path) -> set[str] | None:
@@ -117,17 +179,14 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
         summary["unit"][name] = {"rc": rc, "report": svc["test"]["report"]}
         summary["ok"] &= rc == 0
     env_name = f"preview-{work_item or 'ci'}"
-    steps = {}
-    healthy = True
-    url = ""
-    for step in ("build", "deploy", "seed", "health", "url"):
-        r = adapter(fy, step, env_name, work_item, commit, reports)
-        steps[step] = r.get("ok", False)
-        if step == "url":
-            url = r.get("url", "")
-        if not r.get("ok"):
-            healthy = False
-            steps["reason"] = r.get("reason", "")
+    healthy, url, steps = bring_up(fy, env_name, work_item, commit, reports)
+    urls, extra = [url], []
+    for k in range(2, fy["acceptance"].get("parallel", 1) + 1) if healthy else ():   # aynı build'in kopyaları: kendi verisiyle ayrı environment
+        extra.append(f"{env_name}-p{k}")
+        healthy, url, more = bring_up(fy, extra[-1], work_item, commit, reports / f"p{k}", ("deploy", "seed", "health", "url"))
+        urls.append(url)
+        if not healthy:
+            steps = steps | {"reason": f"{extra[-1]}: {more.get('reason', '')}"}
             break
     summary["preview"] = {"environment": env_name, "health": healthy, "steps": steps}
     if not healthy:
@@ -136,16 +195,16 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
     else:
         acc = fy["acceptance"]
         report = Path(acc["report"])
-        env = trace_env({"PREVIEW_URL": url, **evidence_env(acc, work_item, reports)}, reports, 1)
+        env = trace_env({"PREVIEW_URL": urls[0], **evidence_env(acc, work_item, reports)}, reports, 1)
         detail: list[dict] = []
-        rc = sh(acc["command"], env)
+        rc = acceptance(acc, env, urls)
         flaky: list[str] = []
         if rc != 0 and rerun and report.is_file():
             first = failed_tests(report)
             keep = report.with_suffix(".first.xml")
             shutil.copy(report, keep)
             env = trace_env(env, reports, 2)
-            rc2 = sh(acc["command"], env)
+            rc2 = acceptance(acc, env, urls)
             second = failed_tests(report)
             shutil.copy(report, report.with_suffix(".rerun.xml"))
             if first is not None and second is not None:
@@ -159,7 +218,8 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
             shutil.copy(keep, report)  # tests-red her zaman ilk koşuyu okur
         summary["acceptance"] = {"rc": rc, "report": acc["report"], "flaky": flaky, "flaky_detail": detail}
         summary["ok"] &= rc == 0 and not flaky
-    adapter(fy, "destroy", env_name, work_item, commit, reports)
+    for name in (env_name, *extra):
+        adapter(fy, "destroy", name, work_item, commit, reports)
     return summary
 
 
