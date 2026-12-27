@@ -311,3 +311,21 @@ def test_second_approval_shows_only_what_changed_since_the_first(world, tmp_path
     assert "değişen 2 satır" in text and "+- **THEN** footer sürümü 10 karakterle gösterir" in text
     wi.data["approved_sha"] = "0" * 40
     assert o.since_approval(wi) == ""
+
+
+def test_approved_spec_is_rewritten_only_if_the_awaited_job_changed_a_rule(world, tmp_path, monkeypatch):  # noqa: F811
+    """conduit-hub#164: yalnızca senaryo ekleyen onaylı spec, beklediği iş metinleri Türkçeye çevirdiği hâlde İngilizce metniyle merge oldu."""
+    o, gh, first, seen = world
+    repo = o.repo(HUB)
+    repo.sync()
+    fetch = lambda: repo.git("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*")  # noqa: E731
+    advance_main(o, tmp_path, HUB, {"openspec/specs/notes/spec.md": "bir\n", "openspec/specs/other/spec.md": "x\n"})
+    wi = o.store.create("conduit", HUB, 2, "sha")
+    wi.data["change_id"] = "mine"
+    spec_branch(tmp_path, wi, "notes")
+    for files, expected in [({"openspec/specs/notes/spec.md": "bir\niki\n"}, False),    # yalnızca ekleme
+                            ({"openspec/specs/other/spec.md": "y\n"}, False),              # başka capability
+                            ({"openspec/specs/notes/spec.md": "one\niki\n"}, True)]:       # mevcut cümle değişti
+        advance_main(o, tmp_path, HUB, files)
+        fetch()
+        assert o.rules_changed(wi, repo) is expected
