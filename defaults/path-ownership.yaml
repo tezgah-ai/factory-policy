@@ -19,6 +19,8 @@ classes:
     - apps/*/src/**
     - public/**                     # web uygulamasının statik dosyaları (stil, ikon): ürün kodudur
     - apps/*/public/**
+    - index.html                    # web uygulamasının giriş sayfası (dil, başlık, meta)
+    - apps/*/index.html
     - migrations/**
     - services/*/migrations/**
     - apps/*/migrations/**
