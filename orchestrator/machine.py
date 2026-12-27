@@ -396,6 +396,22 @@ class Orchestrator:
             self.store.audit(wi.id, "orchestrator", "error", {"where": "show_behavior", "error": f"{type(x).__name__}: {x}"[:300]})
             return "\n- ⚠️ Davranış değişikliği tablosu üretilemedi; PR'daki \"Davranış değişiklikleri\" bölümüne bakın."
 
+    def since_approval(self, wi: WorkItem) -> str:
+        """Daha önce onaylanmış spec yeniden onaya geliyorsa yalnızca son onaydan beri değişen satırlar; ilk onayda boş."""
+        old = wi.data.get("approved_sha")
+        if not old or old == wi.data["spec_head"]:
+            return ""
+        try:
+            out = self.repo(wi.repo).git("diff", "-U0", old, wi.data["spec_head"], "--", f"openspec/changes/{wi.data['change_id']}/specs", f"openspec/changes/{wi.data['change_id']}/intent.yaml")
+        except Exception:   # eski commit artık okunamıyorsa onay tam metinle yapılır
+            return ""
+        rows = [ln for ln in out.splitlines() if ln[:1] in "+-" and ln[:3] not in ("+++", "---") and ln[1:].strip()]
+        if not rows:
+            return "\n\n**Daha önce onayladınız.** O zamandan beri senaryolar ve gereksinimler değişmedi; yalnızca açıklama metinleri güncellendi."
+        text = "\n".join(rows)
+        return (f"\n\n**Daha önce onayladınız.** Son onayınızdan beri değişen {len(rows)} satır:\n\n<details><summary>Farkı göster</summary>\n\n````diff\n"
+                + text[:12000] + ("\n... (devamı PR'da)" if len(text) > 12000 else "") + "\n````\n\n</details>")
+
     def stale_spec(self, wi: WorkItem, repo: Repo) -> bool:
         """Spec branch'i açıldıktan sonra main'deki `openspec/specs/` değişmiş mi?"""
         branch = f"wi/{wi.id}/spec"
@@ -1064,7 +1080,7 @@ class Orchestrator:
                 how = "*Review changes → Approve* seçin" if self.policy.identity.get("mode") == "apps" else f"*Review changes → Comment* ile `{cmd}` yazın"
                 self.comment(wi.repo, wi.issue, f"📝 Spec hazır: #{wi.data['spec_pr']}. **Nokta 1 onayı bekleniyor.**\n\n"
                              f"- Onaylamak için PR'da {how}.\n"
-                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn)
+                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn + self.since_approval(wi))
                 return
             if self.queued(wi, "intent"):   # öteki iş, kontrol istendikten sonra main'e girmiş
                 return
@@ -1260,7 +1276,7 @@ class Orchestrator:
                 return self.store.transition(wi, "intent", "", "düzeltme istendi")
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
-                wi.data["spec_seen"], wi.data["approved_by"] = when, ev["user"]["login"]
+                wi.data["spec_seen"], wi.data["approved_by"], wi.data["approved_sha"] = when, ev["user"]["login"], sha
                 wi.data.pop("regate", None)
                 if self.queued(wi, "spec"):
                     return

@@ -272,3 +272,19 @@ def test_specs_written_at_the_same_time_get_different_scenario_numbers(world, tm
     assert f"{d}/tasks.md" in res.changed
     o.free_numbers(wi, repo, res)   # çakışma kalmadı: ikinci kez değişmez
     assert len([r for r in o.store.audit_rows(wi.id) if r["event"] == "scenarios.renumbered"]) == 1
+
+
+def test_second_approval_shows_only_what_changed_since_the_first(world, tmp_path):   # noqa: F811
+    o, gh, wi, _ = world
+    repo = o.repo(HUB)
+    repo.sync()
+    spec = f"openspec/changes/{wi.data['change_id']}/specs/version/spec.md"
+    wi.data["spec_head"] = first = repo.sha("origin/main")
+    assert o.since_approval(wi) == ""   # ilk onay
+    wi.data["approved_sha"] = first
+    advance_main(o, tmp_path, HUB, {spec: (tmp_path / "src/conduit-hub" / spec).read_text(encoding="utf-8").replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    wi.data["spec_head"] = repo.sha("origin/main")
+    text = o.since_approval(wi)
+    assert "değişen 2 satır" in text and "+- **THEN** footer sürümü 10 karakterle gösterir" in text
+    wi.data["approved_sha"] = "0" * 40
+    assert o.since_approval(wi) == ""
