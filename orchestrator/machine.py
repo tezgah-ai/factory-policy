@@ -719,6 +719,8 @@ class Orchestrator:
                 self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker"})
             return None
         self._runner_down = False
+        if not optional:
+            task += wi.data.get("resume_note", "")
         self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {
             "branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"), "runner": lim["runner"], "auth": self.auth_kind()})
         return dict(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role, work_item=wi.id, task=task,
@@ -737,6 +739,8 @@ class Orchestrator:
             return None
         if not res.ok and optional:
             return None
+        if res.ok and not optional:
+            wi.data.pop("resume_note", None)   # ilk başarılı session'a kadar taşınır
         if not res.ok:
             fails = wi.data["session_failures"] = wi.data.get("session_failures", 0) + 1
             if wi.state != "parked" and fails >= self.policy.limits["session"]["lost_session_restarts"]:
@@ -897,6 +901,7 @@ class Orchestrator:
                 self.clear_wait(wi)
                 self.intervention(wi, "resume", ev.get("actor"), ev.get("created_at", ""))
                 state = wi.parked_from or "intent"
+                self.resume_note(wi)
                 step = self.resume_step(wi, state)
                 if not step:   # adım baştan koşuyor: önceki inceleme taşınmaz
                     wi.data.pop("reviewed", None)
@@ -907,6 +912,18 @@ class Orchestrator:
         if self.late_comments(wi):
             return
         getattr(self, f"s_{wi.state}")(wi, issue)
+
+    def resume_note(self, wi: WorkItem) -> None:
+        """Sürdürülen işin ilk session'ı neden durulduğunu, bir insanın araya girdiğini ve park sırasında yazdığı yorumu bilir;
+        yoksa agent eski engeli gerçek sanıp denemeden yine `blocked` gönderir (conduit-hub#97)."""
+        new = self.human_comments(wi, wi.data["read_upto"]) if "read_upto" in wi.data else []
+        if any((c["body"] or "").strip().startswith("/revise") for c in new):   # spec değişecek; `late_comments` ya da s_spec okur
+            new = []
+        if new:
+            wi.data["read_upto"] = max(c["id"] for c in new)
+        wi.data["resume_note"] = ("\n## Bir insan işi sürdürdü\n\nİş aşağıdaki nedenle durmuştu ve bir insan sorunu giderip `resume` verdi. Engel büyük olasılıkla kalktı: önceki turda yazamadığın bir yol artık yazılabilir, "
+                                  "eksik bir şey artık yerinde olabilir. Eski rapora güvenme, bugünkü duruma bak ve gereken değişikliği yeniden dene; ancak yine olmazsa `blocked` gönder.\n\n"
+                                  f"**Durma nedeni:** {(wi.parked_reason or '')[:1500]}\n" + "".join(f"\n**{c['user']['login']}:** {(c['body'] or '').strip()[:1500]}\n" for c in new))
 
     def resume_step(self, wi: WorkItem, state: str) -> str:
         """Park edilen işin sürüleceği adım. gate-policy bekleyen adımlarda kontrol yeniden istenir (`regate`)."""
