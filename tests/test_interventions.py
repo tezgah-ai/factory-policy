@@ -83,14 +83,15 @@ def test_answer_records_who_answered(tmp_path):
     assert interventions(o, wi) == [("human:sahinaksoy", {"kind": "soruya cevap", "at": "2026-12-25T12:00:00Z"})]
 
 
-def test_revise_records_who_asked(tmp_path):
+@pytest.mark.parametrize("state, step", [("spec", ""), ("intent", "queued")])   # sıra bekleyen iş de isteği hemen alır (conduit-hub#299)
+def test_revise_records_who_asked(tmp_path, state, step):
     gh = IssueGH(comments=[{"id": 7, "body": "/revise kapsamı daralt", "user": OPERATOR, "created_at": "2026-12-25T12:00:00Z"}])
     o = orch(tmp_path, gh)
     wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
     wi.data.update(spec_pr=2, spec_head="a" * 40)
-    o.store.transition(wi, "spec", "", "intent-lint geçti")
-    o.s_spec(wi, {})
-    assert wi.state == "intent"
+    o.store.transition(wi, state, step, "intent-lint geçti")
+    getattr(o, f"s_{state}")(wi, {})
+    assert (wi.state, wi.step) == ("intent", "") and "kapsamı daralt" in wi.data["revise"]
     assert interventions(o, wi) == [("human:sahinaksoy", {"kind": "/revise", "at": "2026-12-25T12:00:00Z"})]
 
 
