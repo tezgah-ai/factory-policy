@@ -752,3 +752,26 @@ def test_coders_test_change_request_goes_to_the_test_writer(world, monkeypatch, 
     assert wi.state == "merged_test" and wi.data["rounds"]["test_change"] == 1 and "test_change" not in wi.data
     assert any("test doğru, alan adı yanlış" in p for p in prompts) is (not accepted)
     assert bool(wi.data.get("late_tests")) is accepted   # verifier bu testler için kırmızı kanıt istemez
+
+
+@pytest.mark.parametrize("convinced", [True, False])
+def test_writers_objection_reaches_the_reviewer_once(world, monkeypatch, convinced):
+    """factory-drill-fixture#243: verifier üretilemeyecek bir kanıt istedi, test writer haklı olarak dosya değiştirmedi, iş park edildi."""
+    o, gh, wi, seen = world
+    real, tasks = sessions.run_agent, []
+    bad = {"schema": "factory/review-findings@1", "verdict": "fail", "summary": "kanıt yok",
+           "findings": [{"id": "V1", "severity": "high", "category": "fidelity", "target": "test", "path": "acceptance/version/test_version.py", "summary": "kanıt yok"}]}
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: verifier"):
+            tasks.append(prompt)
+            if not (convinced and "bu kanıt üretilemez" in prompt):
+                (ws / "outbox" / "verdict.json").write_text(json.dumps(bad), encoding="utf-8")
+        elif "Verifier ya da code reviewer testleri" in prompt:
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "bu kanıt üretilemez"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == ("merged_test" if convinced else "parked"), wi.parked_reason
+    assert len(tasks) == 2 and "bu kanıt üretilemez" in tasks[1] and "objection" not in wi.data

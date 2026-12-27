@@ -1965,6 +1965,14 @@ class Orchestrator:
                 wi.data.update(todo=list(dict.fromkeys([*(then.get("todo") or []), *([full] if full in self.code_repos(wi) else self.code_repos(wi))])),
                                feedback="Test değişikliği isteğin reddedildi; test doğru, kodu ona göre düzelt. Test writer'ın gerekçesi:\n\n" + str(why) + "\n\n" + (then.get("feedback") or ""))
                 return self.store.transition(wi, "build", "", "test writer test değişikliğini reddetti, kod coder'da")
+            if (res.request["type"] == "blocked" or unchanged) and not res.violations and not (
+                    wi.data.get("no_change") or wi.data.get("spec_amended") or "<<<<<<<" in wi.data.get("feedback", "")):
+                # test writer bulguya katılmıyor: gerekçesi reviewer'a bir kez gider; yine reddederse `verify_test_fix` sınırı işi park eder
+                why = str(res.request.get("reason") or res.request.get("summary") or "(neden yazılmadı)")
+                self.store.audit(wi.id, "test-writer", "finding.disputed", {"repo": full, "reason": why[:600]})
+                wi.data.update(objection=why, feedback="", todo=[])
+                self.clear_wait(wi)
+                return self.store.transition(wi, "verify", "", "test writer bulguya katılmadı, gerekçesiyle yeniden inceleniyor")
             if res.request["type"] != "done" or res.violations or (unchanged and not wi.data.get("spec_amended")):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
             previous = self.pr_field(wi, full, "work_head")
@@ -2030,7 +2038,9 @@ class Orchestrator:
                     f"CI sonucu `input/ci.md`, tests-red sonucu `input/tests-red.md` dosyasında."
                     + (" Değişikliğin diff'i `input/diff.patch` dosyasında." if role == "code-reviewer" else "")
                     + (self.multi_note(wi, ch, wi.repo) + "Service repo'larının unit test'leri ve kodu `context/<repo>/` altındadır (rolünün gördüğü kadarı). "
-                       "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else "") + behavior)
+                       "Bulgunun `path`'ini service repo'sunda `<repo>/<yol>` biçiminde yaz.\n" if self.multi(wi) else "") + behavior
+                    + (f"\n## Test writer'ın itirazı\n\nÖnceki incelemede testler reddedildi. Test writer bulguya katılmadı ve test değiştirmedi. Gerekçesini koda ve spec'e bakarak kendin değerlendir; "
+                       f"haklıysa bulguyu bırak, değilse neyin nasıl düzeltilmesi gerektiğini somut yaz.\n\n{wi.data['objection']}\n" if wi.data.get("objection") else ""))
             jobs.append(dict(role=role, task=task, inputs=inputs, branch=branch, **self.multi_args(wi, role, wi.repo)))
         for role, res in zip(("verifier", "code-reviewer"), self.parallel(wi, jobs)):
             if res is None:
@@ -2055,6 +2065,7 @@ class Orchestrator:
             self.store.save(wi)
             if not passed:
                 failures.append((role, v))
+        wi.data.pop("objection", None)
         if not failures:
             wi.data["reviewed"] = mark
             return self.verified(wi, left[0], sha)
