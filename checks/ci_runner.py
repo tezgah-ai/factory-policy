@@ -25,7 +25,10 @@ from pathlib import Path
 
 import yaml
 
+from .common.policy import Policy
 from .common.spec import find_change_by_work_item
+
+FLAKY_MAX, FLAKY_TIMEOUT = 5, 180   # bundan çok test birden değiştiyse neden tek bir test değildir; tekrar koşusu yapılmaz
 
 
 def sh(command: str, env: dict | None = None, timeout: int = 1200) -> int:
@@ -64,6 +67,32 @@ def failed_tests(report: Path) -> set[str] | None:
     except Exception:
         return None
     return {f"{c.get('classname')}::{c.get('name')}" for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None}
+
+
+def flaky_detail(acc: dict, env: dict, flaky: list[str], report: Path, reports: Path, results: list[set[str] | None]) -> list[dict]:
+    """Aralıklı düşen testleri birkaç kez daha koşar; kaç kez düştüğünü, düşen ve geçen birer denemenin izini döndürür. CI sonucunu değiştirmez."""
+    repeats = Policy().limits.get("flaky_repeats", 0)
+    if not (env.get("FACTORY_TRACE_DIR") and 0 < len(flaky) <= FLAKY_MAX):
+        return []
+    names = " or ".join(sorted({f.rsplit("::", 1)[1].split("[")[0] for f in flaky}))
+    for n in range(3, 3 + repeats):
+        report.unlink(missing_ok=True)
+        sh(acc["command"], trace_env(env, reports, n) | {"FACTORY_TRACE_ALL": "1", "PYTEST_ADDOPTS": f"{env['PYTEST_ADDOPTS']} -k '{names}'"}, timeout=FLAKY_TIMEOUT)
+        results.append(failed_tests(report))
+    known = [r for r in results if r is not None]
+    rows = []
+    for f in sorted((reports / "trace").glob("*/*.json")):
+        try:
+            rows.append(json.loads(f.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return [{"test": t, "runs": len(known), "failed": sum(t in r for r in known),
+             **{key: {"trace": row["trace"], "calls": row["calls"]} for key, want in (("failing", "failed"), ("passing", "passed"))
+                if (row := next((x for x in rows if x["test"] == t and x["outcome"] == want), None))}} for t in flaky]
+
+
+def trace_env(env: dict, reports: Path, run: int) -> dict:
+    return env | ({"FACTORY_TRACE_DIR": str((reports / "trace" / str(run)).resolve())} if env.get("FACTORY_EVIDENCE_DIR") else {})
 
 
 def evidence_env(acc: dict, work_item: str, reports: Path) -> dict[str, str]:
@@ -107,22 +136,28 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
     else:
         acc = fy["acceptance"]
         report = Path(acc["report"])
-        env = {"PREVIEW_URL": url, **evidence_env(acc, work_item, reports)}
+        env = trace_env({"PREVIEW_URL": url, **evidence_env(acc, work_item, reports)}, reports, 1)
+        detail: list[dict] = []
         rc = sh(acc["command"], env)
         flaky: list[str] = []
         if rc != 0 and rerun and report.is_file():
             first = failed_tests(report)
             keep = report.with_suffix(".first.xml")
             shutil.copy(report, keep)
+            env = trace_env(env, reports, 2)
             rc2 = sh(acc["command"], env)
             second = failed_tests(report)
             shutil.copy(report, report.with_suffix(".rerun.xml"))
-            shutil.copy(keep, report)  # tests-red her zaman ilk koşuyu okur
             if first is not None and second is not None:
                 flaky = sorted(first ^ second)
             if rc2 == 0 and not flaky:
                 flaky = sorted(first or [])
-        summary["acceptance"] = {"rc": rc, "report": acc["report"], "flaky": flaky}
+            try:
+                detail = flaky_detail(acc, env, flaky, report, reports, [first, second])
+            except Exception as e:   # iz yalnızca yardımcıdır; CI sonucunu değiştirmez
+                print(f"flaky izi alınamadı: {type(e).__name__}: {e}", flush=True)
+            shutil.copy(keep, report)  # tests-red her zaman ilk koşuyu okur
+        summary["acceptance"] = {"rc": rc, "report": acc["report"], "flaky": flaky, "flaky_detail": detail}
         summary["ok"] &= rc == 0 and not flaky
     adapter(fy, "destroy", env_name, work_item, commit, reports)
     return summary

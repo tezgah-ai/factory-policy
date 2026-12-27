@@ -2,6 +2,9 @@
 
 `checks.ci_runner` acceptance koşusuna ekler; proje reposunda kurulum istemez. Kanıt bir testin sonucunu hiçbir zaman değiştirmez:
 buradaki her hata yutulur. Çıktı: FACTORY_EVIDENCE_DIR altında test başına bir JSON ve varsa ekran görüntüleri.
+
+FACTORY_TRACE_DIR verilirse düşen her testin (FACTORY_TRACE_ALL ile geçenlerin de) tarayıcı istekleri, cevap kodları ve konsol hataları
+ayrıca oraya yazılır: aralıklı düşen testte düşen ve geçen deneme karşılaştırılabilsin.
 """
 from __future__ import annotations
 
@@ -9,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +21,7 @@ SECRET_KEY = re.compile(r"password|passwd|token|secret|authorization|jwt", re.I)
 SECRET_TEXT = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+|(?<=token=)[^&\s\"']+", re.I)
 IDS = set(os.environ.get("FACTORY_EVIDENCE_IDS", "").split())
 KEEP_CALLS, KEEP_PAGES = 4, 3
+TRACE_DIR, TRACE_ALL, KEEP_TRACE = os.environ.get("FACTORY_TRACE_DIR", ""), bool(os.environ.get("FACTORY_TRACE_ALL")), 60
 
 
 def masked(value, key: str = ""):
@@ -34,8 +39,49 @@ def scenario_ids(item) -> list[str]:
     return sorted(i for i in IDS if any(re.search(re.escape(i) + r"(?!\d)", s) for s in said))
 
 
+def listen(item) -> list[str]:
+    """Testin tarayıcı penceresindeki istek, cevap ve hatalar; test başladığından beri geçen saniyeyle."""
+    lines, start = [], time.monotonic()
+    page = item.funcargs.get("page") if TRACE_DIR else None
+    if page is None:
+        return lines
+
+    def add(text: str) -> None:
+        lines.append(f"{time.monotonic() - start:6.2f} {SECRET_TEXT.sub('***', text)[:300]}")
+        del lines[:-KEEP_TRACE]
+
+    def req(sign: str, r, tail="") -> None:
+        try:
+            if r.resource_type in ("document", "xhr", "fetch"):
+                add(f"{sign} {r.method} {re.sub(r'^[a-z]+://[^/]+', '', r.url)} {tail}".rstrip())
+        except Exception:
+            pass
+    for event, seen in {"request": lambda r: req("->", r), "response": lambda r: req("<-", r.request, r.status), "requestfailed": lambda r: req("XX", r, r.failure or ""),
+                        "console": lambda m: add(f"konsol: {m.text}") if m.type == "error" else None, "weberror": lambda e: add(f"sayfa hatası: {e.error}")}.items():
+        try:
+            page.context.on(event, seen)
+        except Exception:
+            pass
+    return lines
+
+
+def write_trace(item, outcome: str) -> None:
+    if TRACE_DIR and (outcome == "failed" or TRACE_ALL):
+        out = Path(TRACE_DIR)
+        out.mkdir(parents=True, exist_ok=True)
+        file, *inner = item.nodeid.split("::")
+        row = {"test": "::".join([".".join([file.removesuffix(".py").replace("/", "."), *inner[:-1]]), item.name]), "outcome": outcome,
+               "trace": getattr(item, "_factory_trace", []), "calls": [{k: c[k] for k in ("method", "path", "status")} for c in getattr(item, "_factory_calls", [])]}
+        (out / f"{hashlib.sha256(item.nodeid.encode()).hexdigest()[:12]}.json").write_text(json.dumps(row, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
+    item._factory_trace = []
+    try:
+        item._factory_trace = listen(item)
+    except Exception:
+        pass
     api, calls = item.funcargs.get("api") if IDS else None, []
     real = getattr(api, "call", None)
     if callable(real):
@@ -72,7 +118,13 @@ def shots(item) -> list:
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
-    if call.when != "call" or not IDS:
+    if call.when != "call":
+        return
+    try:
+        write_trace(item, outcome.get_result().outcome)
+    except Exception:
+        pass
+    if not IDS:
         return
     try:
         ids = scenario_ids(item)

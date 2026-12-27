@@ -27,6 +27,7 @@ rounds:                           # döngü sınırları; aşılınca iş park e
   test_change: 3                  # coder'ın `test_change` talebiyle açılan test writer turu; sonra iş park edilir
   verify_test_fix: 1              # verify'ın yalnızca testleri hedefleyen reddinden sonra test writer turu; 0: iş park edilir
 nondeterministic_repeat_min: 3
+flaky_repeats: 5                  # aralıklı düşen acceptance testi nedeni bulunsun diye aynı koşuda kaç kez daha koşar; 0: kapalı
 holdout:
   per_example: 1
   per_work_item: 5
