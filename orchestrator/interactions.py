@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+UNSEEN = "iki spec aynı anda, birbirini görmeden yazıldı; etkileşim olup olmadığına şimdi bak"
 HEADING, COVERED = "Süren işlerle etkileşim", "Kapsanan bulgular"
 SPEC_CHARS = 14_000
 
@@ -27,6 +28,15 @@ def parse(pr_body: str, active: set[str]) -> dict[str, str]:
     return out
 
 
+def unseen(wi, w) -> bool:
+    """Yan yana sürmüş, ama iki agent'ın da ötekinin spec'ini okumadığı iki iş (aynı anda açılan istekler)."""
+    def beside(a, b) -> bool:
+        return str(b.issue) in a.data["active"] if "active" in a.data else b.created < a.updated and b.updated > a.created
+    def read(a, b) -> bool:
+        return str(b.issue) in a.data.get("specs_read", [])
+    return (beside(wi, w) or beside(w, wi)) and not read(wi, w) and not read(w, wi)
+
+
 def related(o, wi) -> list[tuple[object, str]]:
     """Bu işle arasında not olan ve bu işin henüz değerlendirmediği öteki işler."""
     seen, mine, out = set(wi.data.get("notes_seen", [])), wi.data.get("interactions", {}), []
@@ -34,8 +44,8 @@ def related(o, wi) -> list[tuple[object, str]]:
         if w.repo != wi.repo or w.id == wi.id or str(w.issue) in seen or w.state == "cancelled":
             continue
         notes = [n for n in (mine.get(str(w.issue)), w.data.get("interactions", {}).get(str(wi.issue))) if n]
-        if notes:
-            out.append((w, " / ".join(dict.fromkeys(notes))))
+        if notes or unseen(wi, w):
+            out.append((w, " / ".join(dict.fromkeys(notes)) or UNSEEN))
     return out
 
 
@@ -62,7 +72,9 @@ def specs(o, wi, repo) -> dict[str, str]:
     out = {}
     for w in o.siblings(wi):
         change, ref = w.data.get("change_id"), f"origin/wi/{w.id}/spec"
-        if not change:
+        if not change:   # spec'i henüz yazılmadı: agent en azından isteği bilir
+            if w.data.get("ask"):
+                out[f"jobs/{w.issue}.md"] = f"# #{w.issue} {w.data.get('title', '')}\n\nSpec'i henüz yazılmadı. İstek:\n\n{w.data['ask'][:2000]}\n"
             continue
         root = f"openspec/changes/{change}/"
         if not repo.has_branch(f"wi/{w.id}/spec"):

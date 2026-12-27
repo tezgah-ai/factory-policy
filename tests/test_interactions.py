@@ -79,9 +79,27 @@ def test_changed_spec_goes_to_a_new_approval(world, monkeypatch):  # noqa: F811
     assert wi.data["amend"]["from"] == "verify" and wi.data["notes_seen"] == ["50"] and wi.data["interactions"] == {}
 
 
+def test_specs_written_at_the_same_time_are_checked_once(world):  # noqa: F811
+    """conduit-hub#187 ile #189: aynı anda açıldılar, iki agent da ötekinin spec'ini göremedi."""
+    o, gh, wi, seen = world
+    w = other(o, wi, {})
+    wi.data["active"], w.data["active"] = ["50"], ["1"]
+    o.store.save(w)
+    assert [(x.issue, n) for x, n in interactions.due(o, wi)] == [(50, interactions.UNSEEN)]
+    w.data["specs_read"] = ["1"]        # biri ötekini okumuş ve not düşmemiş: etkileşim yok
+    o.store.save(w)
+    assert not interactions.due(o, wi)
+    w.data.update(specs_read=[], active=[])
+    o.store.save(w)
+    wi.data["active"] = []               # yan yana sürmemişler
+    assert not interactions.due(o, wi)
+
+
 def test_limit_and_unrelated_jobs_do_not_stop_the_merge(world):  # noqa: F811
     o, gh, wi, seen = world
-    other(o, wi, {})
+    w = other(o, wi, {})
+    wi.data["active"], w.data["active"] = [], []
+    o.store.save(w)
     assert not o.notes_due(wi)
     wi.data.update(interactions={"50": "x"}, note_rounds=o.policy.limits["rounds"]["interactions"])
     assert not o.notes_due(wi) and wi.data["notes_seen"] == ["50"]

@@ -51,7 +51,7 @@ orchestrator:
   queue_hold_minutes: 120         # onaylı spec'i beklerken eskiyen iş, yeni onayı beklenirken sırasını bu kadar korur
   ci_reruns: 1                    # spec ve arşiv PR'ında kırmızı ci aynı commit'te kaç kez yeniden koşulur (dış servis hatası); sonra iş park edilir
   merge_refusals: 15              # GitHub merge'ü art arda bu kadar reddederse iş park edilir
-  fix_window_hours: 48            # `/fix` yorumları ne kadar geriye okunur (orchestrator kapalıyken yazılanlar)
+  fix_window_hours: 12            # `/fix` yorumları ne kadar geriye okunur (orchestrator kapalıyken yazılanlar)
   evidence: true                  # biten işin ekran görüntüleri ve API cevapları intent issue'suna yazılır
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)

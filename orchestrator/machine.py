@@ -1140,6 +1140,8 @@ class Orchestrator:
         # step '': intent agent session'ı
         wi.data["title"] = issue["title"]
         issue_md = self.issue_text(wi, issue)
+        wi.data["ask"] = (issue["body"] or "")[:2000]
+        self.store.save(wi)   # aynı anda başlayan işin agent'ı bu isteği okuyabilsin
         repo = self.repo(wi.repo)
         repo.sync()
         fy = self.factory_yaml(repo)
@@ -1151,6 +1153,8 @@ class Orchestrator:
         stale = bool(existing) and self.stale_spec(wi, repo)
         active, due = {str(w.issue) for w in self.siblings(wi)}, interactions.due(self, wi)
         others = [f"- #{w.issue} `{w.data.get('change_id') or 'spec yazılıyor'}`: {w.data.get('title', '')}" for w in self.siblings(wi)]
+        jobs = interactions.specs(self, wi, repo)
+        read = [n[5:-3] for n, text in jobs.items() if "Spec'i henüz yazılmadı." not in text[:400]]
         task = (f"Work item: `{wi.id}`. Issue numarası: {wi.issue}. Proje reposu: `{wi.repo.split('/')[1]}`.\n"
                 f"Issue metni `input/issue.md` dosyasında. Proposal şablonu `input/proposal-template.md` dosyasında.\n"
                 + (f"Proje birden çok repodan oluşuyor: {', '.join('`' + r + '`' for r in fy['repos'])}; hub `{fy['spec_home']}`. Hub `repo/`'dadır, ötekiler "
@@ -1165,7 +1169,7 @@ class Orchestrator:
                 + interactions.task(due)
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
-        res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md"), **({"findings.md": known + "\n"} if known else {}), **interactions.specs(self, wi, repo)},
+        res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md"), **({"findings.md": known + "\n"} if known else {}), **jobs},
                            branch=branch, **self.multi_args(wi, "intent-agent", wi.repo))
         if res is None:
             return
@@ -1204,6 +1208,8 @@ class Orchestrator:
             self.role_gh(res.role, wi.repo).patch(f"repos/{wi.repo}/pulls/{wi.data['spec_pr']}", {"body": body})
         wi.data["spec_head"], wi.data["feedback"] = sha, ""
         self.notes_read(wi, due, changed=True)
+        wi.data["active"] = sorted(active | set(wi.data.get("active", [])))
+        wi.data["specs_read"] = sorted(set(read) | set(wi.data.get("specs_read", [])))
         if res.pr_body:
             wi.data["interactions"] = interactions.parse(res.pr_body, active)
             fixes = findings.refs(interactions.section(res.pr_body, interactions.COVERED))
