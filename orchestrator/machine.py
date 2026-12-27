@@ -1979,7 +1979,6 @@ class Orchestrator:
             if not unchanged:
                 new = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
                 self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"repo": full, "sha": new, "previous": previous, "changed": res.changed, "deleted": res.deleted})
-                wi.data["late_tests"] = sorted({*wi.data.get("late_tests", []), *(f"{full.split('/')[1]}: {p}" for p in res.changed)})
                 self.set_pr_field(wi, full, "work_head", new)
             todo.pop(0)
             if todo:
@@ -2017,9 +2016,9 @@ class Orchestrator:
         tr = wi.data.get("tests_red", {})
         red_md = f"tests-red (test writer'ın commit'i {tr.get('sha', '')[:7]}): `{tr.get('value')}`\n\n" + "\n".join(
             f"- `{t['file']}` {t['name']}: {t['class']} {t['reason']}" for t in tr.get("tests", []))
-        if wi.data.get("late_tests"):
+        if late := self.late_tests(wi):
             red_md += ("\n\n## Ürün kodundan sonra değişen test dosyaları\n\nBu dosyalar kod yazıldıktan sonra değişti (onaylı spec sonradan düzeltildi ya da bir bulgu giderildi). "
-                       "Yukarıda adı geçmeyen testleri için kırmızı kanıt üretilemez.\n\n" + "\n".join(f"- `{p}`" for p in wi.data["late_tests"]))
+                       "Yukarıda adı geçmeyen testleri için kırmızı kanıt üretilemez.\n\n" + "\n".join(f"- `{p}`" for p in late))
         failures, jobs = [], []
         behavior = self.behavior_note(wi)
         for role in ("verifier", "code-reviewer"):
@@ -2084,6 +2083,11 @@ class Orchestrator:
         wi.data["todo"] = [r for r in hit if r in self.code_repos(wi)] or list(self.code_repos(wi))
         if self.bump(wi, "build", fb):
             self.store.transition(wi, "build", "", "verify reddi")
+
+    def late_tests(self, wi: WorkItem) -> list[str]:
+        """Ürün kodu yazıldıktan sonra değişen test dosyaları; audit log'dan okunur."""
+        rows = [r["detail"] for r in self.store.audit_rows(wi.id, limit=2000) if r["event"] == "tests.changed_after_red"]
+        return sorted({f"{d['repo'].split('/')[1]}: {p}" for d in rows for p in d["changed"]})
 
     def verified(self, wi: WorkItem, first: str, sha: str) -> None:
         self.clear_wait(wi)
