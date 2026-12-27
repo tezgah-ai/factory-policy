@@ -971,3 +971,16 @@ def test_code_reviewer_gets_the_screens_and_a_broken_report_does_not_stop_the_re
     assert (True, None, False) in reviews if broken else (True, b"\xff\xd8resim", True) in reviews
     assert (False, None, False) in reviews
     assert len(events_of(o, wi, "screens.shown")) == (0 if broken else 1)
+
+
+def test_verifier_and_holdout_writer_read_the_docs_of_main_but_not_the_code(world, monkeypatch):
+    o, gh, wi, seen = world
+    real, got = sessions.run_agent, {}
+
+    def agent(ws, prompt, r, pol, home):
+        got.setdefault(prompt.split("\n")[0].removeprefix("# Rol: "), set()).update(p.relative_to(ws / "repo").as_posix() for p in (ws / "repo").rglob("*") if p.is_file())
+        return real(ws, prompt, r, pol, home)
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
+    assert "docs/product/api.md" in got["verifier"] and "deploy/adapter.py" not in got["verifier"]
+    assert all(o.policy.role(r)["sees"]["main_paths"] == ["docs/**"] for r in ("verifier", "holdout-writer"))

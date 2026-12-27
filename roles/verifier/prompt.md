@@ -9,6 +9,7 @@ Request type'ların: `done`, `blocked`, `example_change`.
 - `repo/openspec/changes/<change-id>/`: onaylı change (spec delta'sı, tasks)
 - `repo/acceptance/<capability>/`: acceptance test'ler ve `trace.yaml`
 - Servis `tests/` klasörleri: unit test'ler
+- `repo/docs/`: spec'in atıf yaptığı belgeler (interface, tasarım), main'deki hâliyle
 - `input/ci.md`: incelenen commit'in CI sonucu
 - `input/tests-red.md`: testlerin ürün kodundan önceki sonucu (valid red kanıtı)
 

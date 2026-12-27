@@ -101,6 +101,8 @@ def build_workspace(ws: Path, repo: Repo, role: dict, table, *, main_ref: str, b
         # main'in üstüne work item branch'inin yalnızca verilen class'ları (test writer coder'ın kodunu görmez)
         changed = set(repo.changed_files(main_ref, branch_ref))
         repo.export(branch_ref, ws / "repo", keep=lambda p: p in changed and table.classify(p) in overlay)
+    if docs := sees.get("main_paths"):   # spec'in atıf yaptığı belgeler; main'den alınır, coder'ın branch'inde yazdığı metin girmez
+        repo.export(main_ref, ws / "repo", keep=lambda p: any_match(docs, p))
     listing = []
     for c in context:
         c_ref = f"origin/{branch}" if sees.get("ref") == "branch" and branch and c.repo.has_branch(branch) else main_ref
