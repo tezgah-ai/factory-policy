@@ -772,6 +772,25 @@ def test_one_request_about_tests_in_two_repos_reaches_both(world, monkeypatch):
     assert wi.state == "merged_test"
 
 
+def test_blocked_naming_a_red_acceptance_test_is_a_test_change_request(world, monkeypatch):
+    """conduit-hub#97: coder testi adıyla gösterdi ama `blocked` gönderdi; iş park edildi."""
+    o, gh, wi, seen = world
+    real, asked = sessions.run_agent, []
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: coder") and "## Geri bildirim" in prompt and not asked:
+            asked.append(1)
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "kod doğru; conduit-hub/acceptance/version/test_version.py satır 5 eski metni bekliyor"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    gh.fail_acceptance = 1
+    wi = drive(o, wi, {"merged_test"})
+    asks = events_of(o, wi, "test_change.requested")
+    assert asked and len(asks) == 1 and "acceptance/version/test_version.py" in json.dumps(dict(asks[0]) if not isinstance(asks[0], (str, dict)) else asks[0])
+    assert wi.state == "merged_test"
+
+
 @pytest.mark.parametrize("convinced", [True, False])
 def test_writers_objection_reaches_the_reviewer_once(world, monkeypatch, convinced):
     """factory-drill-fixture#243: verifier üretilemeyecek bir kanıt istedi, test writer haklı olarak dosya değiştirmedi, iş park edildi."""
