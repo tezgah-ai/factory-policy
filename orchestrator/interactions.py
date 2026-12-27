@@ -63,7 +63,7 @@ def task(rows: list[tuple[object, str]]) -> str:
         return ""
     return ("\n## Etkileşimi olan iş bitti\n\nBu işin spec'i yazılırken aşağıdaki işler sürüyordu; artık bittiler ve spec'leri `repo/openspec/specs/`'tedir. Notları bugünkü spec ve kodla "
             "karşılaştır. Bu change'in ürüne bugün uyması için gerekiyorsa senaryoları ve görevleri değiştir ya da ekle (metin dili, yeni ekranın ortak kurala uyması, yeni kuralın bu özelliği de kapsaması gibi). "
-            "İşin istediği davranışın kendisini değiştirme. Zaten uyuyorsa hiçbir dosyayı değiştirme ve `done` gönder.\n\n"
+            "İşin istediği davranışın kendisini değiştirme. Zaten uyuyorsa hiçbir dosyayı değiştirme, `done` gönder ve `summary`'ye neden uyduğunu bir iki cümleyle yaz; insan onu okur.\n\n"
             + "\n".join(f"- #{w.issue} `{w.data.get('change_id')}` ({w.data.get('title', '')}): {n}" for w, n in rows) + "\n")
 
 

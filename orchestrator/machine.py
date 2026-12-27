@@ -1181,7 +1181,7 @@ class Orchestrator:
             self.label(wi.repo, wi.issue, add=["needs:product"])
             return self.store.transition(wi, "intent", "waiting_answer", "açık soru")
         if due and res.request["type"] == "done" and not (res.changed or res.violations) and (not stale or not wi.data.get("spec_head")) and wi.data.get("amend", {"head": ""}).get("head") is not None:
-            return self.notes_fit(wi, due)
+            return self.notes_fit(wi, due, str(res.request.get("summary") or ""))
         if res.violations or not (res.changed or stale):   # stale: branch'e yalnızca main'in alınması da bir değişikliktir
             msg = ("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
             if self.bump(wi, "intent", msg):
@@ -1225,11 +1225,12 @@ class Orchestrator:
             wi.data["notes_seen"] = sorted({*wi.data.get("notes_seen", []), *(str(w.issue) for w, _ in due)})
             self.store.audit(wi.id, "orchestrator", "interactions.reviewed", {"issues": [w.issue for w, _ in due], "changed": changed})
 
-    def notes_fit(self, wi: WorkItem, due: list) -> None:
+    def notes_fit(self, wi: WorkItem, due: list, why: str = "") -> None:
         """Biten iş bu spec'i değiştirmiyor: iş, onay istemeden kaldığı yerden sürer."""
         self.notes_read(wi, due)
         wi.data["feedback"] = ""
-        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti; bu işin spec'i ona zaten uyuyor. İş kaldığı yerden sürüyor.")
+        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti; bu işin spec'i ona zaten uyuyor. İş kaldığı yerden sürüyor."
+                     + ("\n\n> " + why[:800].replace("\n", "\n> ") if why else ""))
         if not wi.data.get("spec_head"):   # onaylı spec merge'den önce gözden geçirilmişti (`notes_due`)
             amend = wi.data.pop("amend")
             wi.data.update(spec_pr=amend["pr"], spec_head=amend["head"])
@@ -1470,6 +1471,7 @@ class Orchestrator:
                                               ("factory test-writer", self.policy.identity["bootstrap_commit_email"]), lambda f: table.classify(f) == own, token=self.role_token("test-writer", wi.repo))
             if sha:   # alınamazsa `refresh` sonra yeniden dener ve gerekirse insana gider
                 self.set_pr_field(wi, wi.repo, "work_head", sha)
+                wi.data["hub_ahead"] = self.multi(wi)
             if sha and files:
                 fb += "\n\nMain'den gelen testlerle conflict var; işaretleri (`<<<<<<<`, `=======`, `>>>>>>>`) iki işin testini de koruyarak çöz: " + ", ".join(files)
         if wi.data.get("holdout", {}).get("branch"):   # eski spec'e göre yazıldı; yanlış alarm verirdi
@@ -1795,6 +1797,12 @@ class Orchestrator:
         branch = f"wi/{wi.id}/work"
         hub = self.repo(wi.repo)
         if wi.step == "ci":
+            if wi.data.get("hub_ahead"):   # hub main'i düzeltilen spec'le aldı: kod repoları da almadan koşulursa biten işin testleri kodsuz kalır
+                with self.exclusive():
+                    if self.refresh(wi):
+                        return
+                wi.data.pop("hub_ahead")
+                self.store.save(wi)
             res = self.results(wi, "build")
             if res is None:
                 return
