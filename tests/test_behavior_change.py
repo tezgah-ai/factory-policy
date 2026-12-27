@@ -363,3 +363,15 @@ def test_archive_step_continues_from_a_pushed_branch(world):  # noqa: F811
     o.store.transition(wi, "deployed_test", "archive")
     o.s_deployed_test(wi, {"title": "t"})
     assert (wi.state, wi.step, wi.data["archive_head"]) == ("deployed_test", "archive_ci", sha) and wi.data["archive_pr"]
+
+
+def test_edited_line_of_an_existing_test_is_not_a_new_tag(tmp_path):
+    """conduit-hub#97: gereksinimin cümlesi değişince başka gereksinimin testi de yeni metni bekler; bu gözlemdir, merge'ü durdurmaz."""
+    from checks import acceptance_coverage
+    from checks.common.result import Result
+    f = "acceptance/notes/test_paging.py"
+    H.write(tmp_path / "base", {f: 'expect("old")  # AC-paging-007/2\n'})
+    base, pr = trees(tmp_path)
+    res = Result("t")
+    acceptance_coverage.run(pr, base, Change(pr, H.CHANGE), P, res, added_lines={f: 'expect("yeni")  # AC-paging-007/2\nexpect(1)  # AC-paging-099/1\n'})
+    assert [i.ref for i in res.failed if "eklenen etiket" in i.message] == ["AC-paging-099"]

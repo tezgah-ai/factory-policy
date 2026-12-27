@@ -166,6 +166,7 @@ class Hub:
     def __init__(self, remotes: Path):
         self.remotes, self.prs, self.statuses, self.runs, self.log, self.n = remotes, {}, {}, [], [], 0
         self.fail_acceptance = 0
+        self.gate_fails, self.comments = {}, {}   # repo → merge order'dan bağımsız düşen kural
         self.order = [API, WEB, HUB]
 
     def head(self, repo, ref):
@@ -195,6 +196,8 @@ class Hub:
     def paginate(self, path, params=None, **kw):
         if path.endswith("/statuses"):
             return self.statuses.get(path.split("/")[-2], [])
+        if path.endswith("/comments"):
+            return self.comments.get((path.split("/")[2], path.split("/")[-2]), [])
         return []
 
     def post(self, path, body=None, **kw):
@@ -218,7 +221,11 @@ class Hub:
         if path.endswith("factory-checks.yml/dispatches"):
             pr = self.prs[repo][int(body["inputs"]["pr"])]
             order = self.order
-            ok = all(any(p["merged"] for p in self.prs.get(r, {}).values()) for r in order[: order.index(repo)])
+            rules = ["merge-order"] if not all(any(p["merged"] for p in self.prs.get(r, {}).values()) for r in order[: order.index(repo)]) else []
+            rules += [self.gate_fails[repo]] if repo in self.gate_fails else []
+            ok = not rules
+            sha = self.head(repo, pr["head"]["ref"])
+            self.comments[(repo.split("/")[1], body["inputs"]["pr"])] = [{"id": 1, "user": OPERATOR, "body": "<!-- factory:gate-policy -->\n" + "\n".join(f"| ❌ | `{r}` | x | |" for r in rules) + f"\nhead `{sha[:7]}`"}]
             self.log.append(("gate", repo, ok))
             self.post(f"repos/{repo}/statuses/{self.head(repo, pr['head']['ref'])}", {"state": "success" if ok else "failure", "context": "gate-policy"})
         return {}
@@ -320,7 +327,9 @@ def test_pr_set_end_to_end(world, width):
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
     assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
-    assert [x for x in gh.log if x[0] == "gate"] == [("gate", API, True), ("gate", WEB, True), ("gate", HUB, True)]
+    assert [x for x in gh.log if x[0] == "gate"] == [
+        ("gate", API, True), ("gate", WEB, False), ("gate", HUB, False),   # set'in tamamı ilk merge'den önce denetlenir
+        ("gate", WEB, True), ("gate", HUB, True)]
     ran = [(r, n) for r, n, _ in seen]
     steps = [[("test writer", "conduit-api"), ("test writer", "conduit-web"), ("test writer", "conduit-hub")],
              [("coder", "conduit-api"), ("coder", "conduit-web")], [("verifier", "conduit-hub"), ("code reviewer", "conduit-hub")]]
@@ -570,6 +579,18 @@ def test_preview_that_never_started_is_rerun_without_a_coder(world, monkeypatch)
     gh.fail_acceptance = 1
     wi = drive(o, wi, {"verify"})
     assert [n for n, *_ in seen].count("coder") == 2 and len(events_of(o, wi, "acceptance.rerun")) == 1
+
+
+def test_problem_in_the_last_pr_stops_the_set_before_the_first_merge(world):
+    """conduit-hub#97: web merge oldu, sonra hub'ın gate-policy'si düştü ve set yarım kaldı."""
+    o, gh, wi, seen = world
+    gh.gate_fails[HUB] = "acceptance-coverage"
+    wi = drive(o, wi, {"parked", "merged_test"})
+    assert wi.state == "parked" and "acceptance-coverage" in wi.parked_reason and not [x for x in gh.log if x[0] == "merge"]
+    gh.gate_fails.clear()
+    o.store.transition(wi, "verify", o.resume_step(wi, "verify"), "resume")
+    wi = drive(o, wi, {"merged_test"})
+    assert [x[1] for x in gh.log if x[0] == "merge"] == [API, WEB, HUB]
 
 
 def test_half_merged_set_is_not_pulled_in(world, tmp_path):
