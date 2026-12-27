@@ -35,6 +35,7 @@ from pathlib import Path
 import yaml
 
 from checks import factory_yaml, tests_red
+from checks.ci_runner import failed_tests
 from checks.common.delta import Effect, side_by_side, spec_effect
 from checks.common.github import GitHub, GitHubError
 from checks.common.paths import matches
@@ -1844,13 +1845,19 @@ class Orchestrator:
             red = [r for r, (run, _) in res.items() if run["conclusion"] != "success"]
             if not red:
                 wi.data["feedback"] = ""
+                wi.data.pop("red_before", None)
                 wi.data["only_acceptance"] = False   # bundan sonraki geri bildirim reviewer'ındır
                 wi.data.pop("no_change", None)
                 self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
-            with self.exclusive():   # main ilerlediyse kırmızı bu işin olmayabilir: önce main alınır ve yeniden koşulur, coder uğraşmaz
-                if self.multi(wi) and self.refresh(wi):
-                    return
+            # main ilerlediyse kırmızı bu işin olmayabilir: önce main alınır ve yeniden koşulur, coder uğraşmaz. Aynı test main alındıktan
+            # sonra da kırmızıysa sebep main değildir: main ne kadar hızlı ilerlerse ilerlesin hata düzeltilir (conduit-hub#248)
+            bad = {t for _, d in res.values() for f in Path(d).rglob("*.xml") for t in failed_tests(f) or ()}
+            if self.multi(wi) and not bad & set(wi.data.pop("red_before", [])):
+                with self.exclusive():
+                    if self.refresh(wi):
+                        wi.data["red_before"] = sorted(bad)[:200]
+                        return self.store.save(wi)
             wi.data["only_acceptance"] = red == [wi.repo] and self.multi(wi)
             hub.sync()
             heads = ", ".join((f"{r.split('/')[1]} " if self.multi(wi) else "") + (self.pr_field(wi, r, "work_head") or "")[:7] for r in red)

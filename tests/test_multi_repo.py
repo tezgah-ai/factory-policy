@@ -1002,3 +1002,27 @@ def test_blocked_coder_keeps_its_code_and_asks_the_whole_question(world, monkeyp
     wi = drive(o, wi, {"parked"})
     assert question in wi.parked_reason and "Senden beklenen" in wi.parked_reason
     assert len(asked) == 1 and wi.data["round_changed"] and o.resume_step(wi, "build") == "ci"
+
+
+def test_same_red_test_after_taking_main_is_fixed_even_if_main_moves_again(world, tmp_path):
+    """conduit-hub#248: test hatası üç koşuda aynı kaldı; her kırmızıda main ilerlemişti ve hata kimseye gitmedi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    gh.fail_acceptance = 2
+    real, n = o.refresh, []
+
+    def refresh(w):
+        n.append(1)
+        advance_main(o, tmp_path, API, {f"src/other{len(n)}.py": "2\n"})   # her bakışta main ilerlemiş
+        return real(w) if len(n) == 1 else (_ for _ in ()).throw(AssertionError("ikinci kez main alındı"))
+    o.refresh = refresh
+    for _ in range(40):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+        if wi.step == "" and wi.state == "build":
+            break
+    assert wi.state == "build" and wi.step == "" and len(n) == 1 and "red_before" not in wi.data
+    assert "test_v" in wi.data["feedback"]
