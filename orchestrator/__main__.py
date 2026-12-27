@@ -51,11 +51,13 @@ def cmd_run(o: Orchestrator, a) -> int:
     drain.unlink(missing_ok=True)
     while True:
         if drain.exists():
-            print(f"drain: süren {len(o._running)} iş adımı bekleniyor", flush=True)
-            o.join()
-            drain.unlink(missing_ok=True)
-            print("drain: orchestrator durdu", flush=True)
-            return 0
+            if not o.draining:
+                print(f"drain: süren {len(o._running)} iş adımı bekleniyor", flush=True)
+            o.draining = True   # yeni session başlamaz; CI okuma, merge ve deploy sürer
+            if not o._running:
+                drain.unlink(missing_ok=True)
+                print("drain: orchestrator durdu", flush=True)
+                return 0
         o.tick()
         if a.once or a.until_idle:
             o.join()
@@ -68,7 +70,7 @@ def cmd_run(o: Orchestrator, a) -> int:
 
 def cmd_drain(o: Orchestrator, a) -> int:
     (o.home / "drain").touch()
-    print("orchestrator süren session'lar bitince duracak; yeni adım başlatılmaz")
+    print("orchestrator süren session'lar bitince duracak; yeni session başlatılmaz")
     return 0
 
 
