@@ -23,6 +23,7 @@ rounds:                           # döngü sınırları; aşılınca iş park e
   archive: 3
   refresh: 12                     # güncel main ile birleştirme (merge'den önce ve kırmızı koşuda); aynı anda çok iş varken main sık değişir
   spec_fix: 2                     # agent'ın `example_change` talebiyle onaylı spec'in düzeltilme sayısı (her biri yeni insan onayı ister); 0: iş park edilir
+  interactions: 4                 # etkileşimi yazılmış başka bir iş bitince onaylı spec'in merge'den önce gözden geçirilme sayısı; 0: kapalı
   test_change: 3                  # coder'ın `test_change` talebiyle açılan test writer turu; sonra iş park edilir
   verify_test_fix: 1              # verify'ın yalnızca testleri hedefleyen reddinden sonra test writer turu; 0: iş park edilir
 nondeterministic_repeat_min: 3
@@ -50,6 +51,8 @@ orchestrator:
   queue_hold_minutes: 120         # onaylı spec'i beklerken eskiyen iş, yeni onayı beklenirken sırasını bu kadar korur
   ci_reruns: 1                    # spec ve arşiv PR'ında kırmızı ci aynı commit'te kaç kez yeniden koşulur (dış servis hatası); sonra iş park edilir
   merge_refusals: 15              # GitHub merge'ü art arda bu kadar reddederse iş park edilir
+  fix_window_hours: 48            # `/fix` yorumları ne kadar geriye okunur (orchestrator kapalıyken yazılanlar)
+  evidence: true                  # biten işin ekran görüntüleri ve API cevapları intent issue'suna yazılır
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)
   observe_to_issue: [existing-test-changed, unit-test-skip, acceptance-count, dependency-added, contract-break]   # merge olan PR'daki bu gözlemler issue'ya da yazılır

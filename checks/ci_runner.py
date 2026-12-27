@@ -25,14 +25,15 @@ from pathlib import Path
 
 import yaml
 
+from .common.spec import find_change_by_work_item
+
 
 def sh(command: str, env: dict | None = None, timeout: int = 1200) -> int:
     print(f"$ {command}", flush=True)
     argv = shlex.split(command)
     if argv and argv[0] in ("python", "python3"):
         argv[0] = sys.executable  # çalıştırıcının kendi yorumlayıcısı (Windows'ta venv için de gerekli)
-    child = {**os.environ, **(env or {})}
-    child.pop("PYTHONPATH", None)  # fabrika kodu projenin testlerine sızmaz
+    child = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | (env or {})  # fabrika kodu projenin testlerine sızmaz
     try:
         return subprocess.run(argv, env=child, timeout=timeout).returncode
     except subprocess.TimeoutExpired:
@@ -63,6 +64,15 @@ def failed_tests(report: Path) -> set[str] | None:
     except Exception:
         return None
     return {f"{c.get('classname')}::{c.get('name')}" for c in root.iter("testcase") if c.find("failure") is not None or c.find("error") is not None}
+
+
+def evidence_env(acc: dict, work_item: str, reports: Path) -> dict[str, str]:
+    """İşin senaryolarını sınayan testlerin ekranını ve API cevaplarını `reports/evidence`'a yazan pytest eklentisi. Başka araçta kanıt alınmaz."""
+    ch = find_change_by_work_item(Path("."), work_item) if work_item and acc["tool"] == "pytest" else None
+    if ch is None:
+        return {}
+    return {"PYTHONPATH": str((Path(__file__).parent / "evidence").resolve()), "FACTORY_EVIDENCE_DIR": str((reports / "evidence").resolve()), "FACTORY_EVIDENCE_IDS": " ".join(ch.scenarios()),
+            "PYTEST_ADDOPTS": (os.environ.get("PYTEST_ADDOPTS", "") + " -p factory_evidence").strip()}
 
 
 def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, rerun: bool = True) -> dict:
@@ -97,13 +107,14 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
     else:
         acc = fy["acceptance"]
         report = Path(acc["report"])
-        rc = sh(acc["command"], {"PREVIEW_URL": url})
+        env = {"PREVIEW_URL": url, **evidence_env(acc, work_item, reports)}
+        rc = sh(acc["command"], env)
         flaky: list[str] = []
         if rc != 0 and rerun and report.is_file():
             first = failed_tests(report)
             keep = report.with_suffix(".first.xml")
             shutil.copy(report, keep)
-            rc2 = sh(acc["command"], {"PREVIEW_URL": url})
+            rc2 = sh(acc["command"], env)
             second = failed_tests(report)
             shutil.copy(report, report.with_suffix(".rerun.xml"))
             shutil.copy(keep, report)  # tests-red her zaman ilk koşuyu okur
