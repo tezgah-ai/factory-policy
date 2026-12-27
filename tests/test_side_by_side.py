@@ -114,6 +114,29 @@ def test_second_job_on_same_capability_waits_without_agent(world, tmp_path, monk
     assert not o.queued(other, "intent")
 
 
+def test_first_approved_job_keeps_its_place_while_its_spec_is_rewritten(world, tmp_path, monkeypatch):  # noqa: F811
+    """conduit-hub#97: ilk onaylanan iş, spec'i her eskidiğinde öne geçilerek saatlerce bekledi."""
+    o, gh, first, seen = world
+    monkeypatch.setattr(o.repo(HUB), "sync", lambda real=o.repo(HUB).sync: o.repo(HUB).git("fetch", "-q", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*") if (o.repo(HUB).dir / ".git").is_dir() else real())
+    old, new = (o.store.create("conduit", HUB, n, "sha") for n in (2, 3))
+    old.data.update(change_id="mine", first_approved="2026-01-01T00:00:00Z")
+    new.data.update(change_id="mine", first_approved="2026-01-02T00:00:00Z")
+    for w in (old, new):
+        spec_branch(tmp_path, w, "baska")
+    new.data["change_id"] = "yeni"      # iki branch de `mine` change'ini taşır; ad yalnızca burada ayrışır
+    monkeypatch.setattr(o, "siblings", lambda w: [old if w is new else new])
+    real = o.repo(HUB).files
+    monkeypatch.setattr(o.repo(HUB), "files", lambda ref: [f.replace("/mine/", "/yeni/") for f in real(ref)] if new.id in ref else real(ref))
+    old.state, old.step = "intent", ""                       # spec yeniden yazılıyor
+    assert o.ahead(new) == {"mine": "baska"} and o.ahead(old) == {}
+    old.state, old.data["spec_ready"] = "spec", time.time()   # yeni onayı bekliyor
+    assert o.ahead(new) == {"mine": "baska"}
+    old.data["spec_ready"] -= 121 * 60
+    assert o.ahead(new) == {}
+    old.state, old.step = "parked", ""
+    assert o.ahead(new) == {}
+
+
 def test_job_leaving_the_queue_does_not_read_the_old_lint_result(tmp_path, monkeypatch):
     o = start(tmp_path, FakeGH(), state="intent", step="queued")
     wi = o.store.all()[0]
