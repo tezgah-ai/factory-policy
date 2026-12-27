@@ -704,6 +704,7 @@ def test_plain_comment_after_approval_is_answered_once_and_revise_reopens_the_sp
     assert len([b for b in said if "yalnızca `/revise`" in b]) == 1 and wi.state == "verify"
     rows.append({"id": 200, "body": "/revise", "user": HUMAN, "created_at": "2099-01-02T00:00:00Z"})
     o.advance(wi)
+    assert wi.data["spec_seen"] == "2099-01-02T00:00:00Z"   # düzeltilen spec onaya gelince aynı `/revise` ikinci kez işlenmez
     assert wi.state == "intent" and "insan şunu istedi" in wi.data["feedback"] and wi.data["amend"]["pr"] == 99
     advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü ve tarihi gösterir")})
     wi.data["spec_pr"] = 98
