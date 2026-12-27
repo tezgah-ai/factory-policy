@@ -1267,6 +1267,9 @@ class Orchestrator:
         if not wi.data.get("spec_head"):   # onaylı spec merge'den önce gözden geçirilmişti (`notes_due`)
             amend = wi.data.pop("amend")
             wi.data.update(spec_pr=amend["pr"], spec_head=amend["head"])
+            if amend["from"] == "build":   # kırmızı CI'dan gelindi: biten işin kodu alınır ve yeniden koşulur, sonra coder bakar
+                wi.data["hub_ahead"] = self.multi(wi)
+                return self.store.transition(wi, "build", "ci", "biten iş spec'i değiştirmiyor")
             return self.store.transition(wi, amend["from"], "", "biten iş spec'i değiştirmiyor")
         if wi.data.get("approved_sha") == wi.data["spec_head"]:   # onay aynı commit için duruyor
             return self.store.transition(wi, "spec", "queued", "biten iş spec'i değiştirmiyor, onay geçerli")
@@ -1859,6 +1862,9 @@ class Orchestrator:
                 wi.data.pop("no_change", None)
                 self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
+            # etkileşimi yazılmış bir iş bittiyse kırmızının sebebi eskiyen spec olabilir: coder'dan ve merge'den önce gözden geçirilir (conduit-hub#245)
+            if not interactions.closing(self, wi) and self.notes_due(wi):
+                return
             # main ilerlediyse kırmızı bu işin olmayabilir: önce main alınır ve yeniden koşulur, coder uğraşmaz. Aynı test main alındıktan
             # sonra da kırmızıysa sebep main değildir: main ne kadar hızlı ilerlerse ilerlesin hata düzeltilir (conduit-hub#248)
             bad = {t for _, d in res.values() for f in Path(d).rglob("*.xml") for t in failed_tests(f) or ()}

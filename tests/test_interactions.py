@@ -116,3 +116,23 @@ def test_spec_waiting_for_approval_is_rewritten_first(tmp_path):
     wi.data.update(approved_sha=SHA, notes_seen=[])
     o.notes_fit(wi, interactions.due(o, wi))
     assert (wi.state, wi.step) == ("spec", "queued")      # onay aynı commit için geçerli
+
+
+def test_red_ci_checks_the_spec_before_the_coder(world, monkeypatch):  # noqa: F811
+    """Biten iş spec'i eskitmiş olabilir: kırmızı CI'da önce spec'e bakılır; uyuyorsa coder değil, güncel main ile CI koşar (conduit-hub#245)."""
+    o, gh, wi, seen = world
+    wi.data.update(spec_head="s" * 40, interactions={"50": "menüye uymalı"})
+    o.store.save(wi)
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    other(o, wi, {})
+    monkeypatch.setattr(o, "results", lambda *a: {HUB: ({"conclusion": "failure"}, "yok")})
+    coders = len([x for x in seen if x[0] == "coder"])
+    o.s_build(wi, {})
+    assert wi.state == "intent" and "menüye uymalı" in wi.data["amend"]["why"]
+    monkeypatch.setattr(o, "session", lambda wi, role, *a, **k: SessionResult(role, True, {"type": "done"}))
+    o.s_intent(wi, {"title": "Sürüm", "body": ""})
+    assert (wi.state, wi.step, wi.data["hub_ahead"], wi.data["notes_seen"]) == ("build", "ci", True, ["50"])
+    assert len([x for x in seen if x[0] == "coder"]) == coders
