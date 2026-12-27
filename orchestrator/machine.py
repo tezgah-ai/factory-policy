@@ -1386,7 +1386,12 @@ class Orchestrator:
         full = full or wi.repo
         run = self.ci_run(full, sha)
         if run is None or run["status"] != "completed":
-            if self.waited_too_long(wi, key):
+            late = self.waited_too_long(wi, key)
+            if run is None and wi.state == "build" and time.time() - wi.data["waits"][key] > 60 and self.conflicts_with_main(wi, full):
+                with self.exclusive():   # GitHub çakışan PR'da koşu başlatmaz: beklemek yerine main alınır
+                    if self.refresh(wi):
+                        return None
+            if late:
                 self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})", resume_at=wi.step)
             else:
                 self.store.save(wi)
@@ -1404,6 +1409,10 @@ class Orchestrator:
             self.set_pr_field(wi, full, "ci_audited", f"{run['id']}/{run.get('run_attempt')}")
             self.store.audit(wi.id, "orchestrator", "ci.result", {"repo": full, "sha": sha, "state": f"{wi.state}/{wi.step}", "conclusion": run["conclusion"], "flaky": flaky, "run": run["id"]})
         return run, dest
+
+    def conflicts_with_main(self, wi: WorkItem, full: str) -> bool:
+        n = self.pr_field(wi, full, "work_pr")
+        return bool(n) and self.gh.get(f"repos/{full}/pulls/{n}").get("mergeable") is False
 
     def classify_repo(self, wi: WorkItem, full: str, rdir: Path, fy: dict) -> dict:
         """Bir reponun tests-red değeri. Multi-repo'da service repo'su kendi görevlerinin unit test'leriyle, hub acceptance ile
