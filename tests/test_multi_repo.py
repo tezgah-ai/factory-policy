@@ -571,6 +571,39 @@ def test_code_repos_take_main_before_ci_after_an_amendment(world, tmp_path):
     assert wi.state == "merged_test" and "hub_ahead" not in wi.data, wi.parked_reason
 
 
+@pytest.mark.parametrize("new,moved", [(True, True), (True, False), (False, True)])
+def test_new_behavior_in_an_amended_spec_goes_to_the_coder_before_ci(world, tmp_path, monkeypatch, new, moved):
+    """conduit-hub#213: biten işin alanı spec'e ve teste girdi, kodu yoktu; düşeceği belli iki koşuya 17 dakika gitti."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    real, tasks = sessions.run_agent, []
+
+    def agent(ws, prompt, r, pol, home):
+        if prompt.startswith("# Rol: test writer") and not moved:   # testler yeni metne zaten uyuyor
+            (ws / "outbox" / "request.json").write_text(json.dumps({"type": "done", "summary": "uyuyor"}), encoding="utf-8")
+            return {"is_error": False, "total_cost_usd": 0, "num_turns": 1}
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: test writer") and (ws / "repo" / "acceptance").is_dir():
+            (ws / "repo" / "acceptance" / "version" / "test_version.py").write_text('def test_v(page): record_property("wi", "AC-version-001")  # yeni\n', encoding="utf-8")
+        elif prompt.startswith("# Rol: coder"):
+            tasks.append(prompt)
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi.data.update(amend={"from": "verify", "why": "parentId de olmalı", "pr": 99, "after": None, "new": new}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    o.amended(wi)
+    runs = len([x for x in gh.log if x[0] == "acceptance"])
+    for _ in range(12):
+        if tasks or len([x for x in gh.log if x[0] == "acceptance"]) > runs:
+            break
+        o.advance(o.store.get(wi.id))
+    assert bool(tasks) == (new and moved)
+    if tasks:
+        assert "parentId de olmalı" in tasks[0] and len([x for x in gh.log if x[0] == "acceptance"]) == runs
+    wi = drive(o, o.store.get(wi.id), {"merged_test", "parked"})
+    assert wi.state == "merged_test" and {"coder_first", "tests_moved", "spec_amended"}.isdisjoint(wi.data), wi.parked_reason
+
+
 def events_of(o, wi, name):
     return [r for r in o.store.audit_rows(wi.id) if r["event"] == name]
 

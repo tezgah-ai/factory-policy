@@ -1273,7 +1273,7 @@ class Orchestrator:
             return False
         wi.data["note_rounds"] = n + 1
         why = "\n".join(f"#{w.issue} bitti: {t}" for w, t in due)
-        wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "head": wi.data["spec_head"], "after": None}
+        wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "head": wi.data["spec_head"], "after": None, "new": True}
         wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback="Bu change onaylanmıştı, main'dedir ve kodu yazıldı. Yalnızca aşağıdaki etkileşim için değiştir; repo listesine ve ilgisiz senaryolara "
                        "dokunma. Değiştirirsen `outbox/pr.md`'nin ilk bölümünde farkı kısaca yaz: insan yalnızca onu onaylayacak.")
         for k in ("regate", "gate_dispatched", "no_change"):
@@ -1460,7 +1460,7 @@ class Orchestrator:
         if human:
             self.store.audit(wi.id, "orchestrator", "spec.amend_requested", {"from": f"{wi.state}/{wi.step}", "spec_pr": wi.data["spec_pr"], "request": {"type": "revise", "reason": why}})
             wi.data["rounds"] = {}
-        wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "after": after}
+        wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "after": after, "new": human}
         wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback=(
             f"Bu change onaylanmıştı ve main'dedir. İş yazılırken insan şunu istedi:\n\n{why}\n\n"
             "Change'i yalnızca bu istek için değiştir: gerekiyorsa senaryo ve görev ekle, değiştir ya da kaldır; var olan ID'leri başka anlamda kullanma. Repo listesi aynı kalır; istek başka bir repo "
@@ -1494,7 +1494,7 @@ class Orchestrator:
         if wi.data.get("holdout", {}).get("branch"):   # eski spec'e göre yazıldı; yanlış alarm verirdi
             wi.data["holdout"] = {"repo": wi.data["holdout"]["repo"]}
             self.holdout_skipped(wi, "orchestrator", "onaylı spec sonradan düzeltildi")
-        wi.data.update(feedback=fb, spec_amended=True)
+        wi.data.update(feedback=fb, spec_amended=a["why"] if a.get("new") else True)
         if a["from"] == "tests_red":
             wi.data["todo"] = list(self.pr_set(wi))
             return self.store.transition(wi, "tests_red", "", "düzeltilen spec merge oldu")
@@ -1820,6 +1820,11 @@ class Orchestrator:
                         return
                 wi.data.pop("hub_ahead")
                 self.store.save(wi)
+            if why := wi.data.pop("coder_first", None):
+                wi.data.update(todo=list(self.code_repos(wi)), only_acceptance=True, no_change=0, round_changed=False, feedback=(
+                    f"Onaylı spec, kod yazıldıktan sonra değişti (spec PR'ı #{wi.data['spec_pr']}); testler güncellendi. Sebep:\n\n{why}\n\nKodu change'in bugünkü metnine getir. "
+                    "Kod zaten uyuyorsa hiçbir dosyayı değiştirme, `done` gönder."))
+                return self.store.transition(wi, "build", "", "düzeltilen spec'in kodu yazılıyor")
             res = self.results(wi, "build")
             if res is None:
                 return
@@ -2170,6 +2175,7 @@ class Orchestrator:
                 new = sessions.push(res, self.repo(full), branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"test-fix: {ch.id}", policy=self.policy, token=self.role_token(res.role, full))
                 self.store.audit(wi.id, "test-writer", "tests.changed_after_red", {"repo": full, "sha": new, "previous": previous, "changed": res.changed, "deleted": res.deleted})
                 self.set_pr_field(wi, full, "work_head", new)
+                wi.data["tests_moved"] = isinstance(wi.data.get("spec_amended"), str)
             todo.pop(0)
             if todo:
                 return self.store.save(wi)
@@ -2177,6 +2183,10 @@ class Orchestrator:
             amended = wi.data.pop("spec_amended", None)
             changed = wi.data.pop("test_change", None)
             self.clear_wait(wi)
+            if wi.data.pop("tests_moved", None) and isinstance(amended, str):   # spec yeni davranış istedi, kodu daha yazılmadı: koşu kesin kırmızı olurdu
+                wi.data.pop("after_tests", None)
+                wi.data.update(todo=[], coder_first=amended)
+                return self.store.transition(wi, "build", "ci", "düzeltilen spec'in testleri yazıldı, önce kod")
             if (amended or changed) and wi.data.get("after_tests") and self.resume_step(wi, "build") == "ci":
                 wi.data.pop("after_tests")   # kod zaten yazılı: coder'ın elindeki hata raporu eski testlere aittir, önce koşu yinelenir
                 wi.data.update(todo=[], no_change=0)
@@ -2294,7 +2304,7 @@ class Orchestrator:
         """Code reviewer'ın bakacağı ekranlar. Alınamazsa inceleme ekransız sürer."""
         try:
             limit = self.policy.limits["code_reviewer"].get("screens", 0)
-            if not limit:
+            if not limit or not (reports / "evidence").is_dir():
                 return {}
             e = self.effect(wi)
             out = evidence.screens(reports, {i: e.new[i].title for i in e.own}, limit)
