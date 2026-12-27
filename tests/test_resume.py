@@ -8,6 +8,7 @@ import pytest
 from checks.common.github import GitHubError
 from checks.common.policy import Policy
 from orchestrator import report
+from orchestrator.sessions import SessionResult
 from tests.test_multi_repo import API, HUB, WEB, drive, fetch_once, world  # noqa: F401  (fixture'lar)
 from tests.test_orchestrator import OPERATOR, REPO, FakeGH, orch
 
@@ -271,3 +272,20 @@ def test_archive_ci_is_rerun_once_before_parking(tmp_path, red, ends):
     o = start(tmp_path, gh, "deployed_test", "archive_ci", archive_pr=6, archive_head=SHA, regate=True)
     wi = ticks(o, 5)
     assert wi.state == ends and gh.attempt == 2 and len(events(o, "ci.rerun")) == 1
+
+
+def test_first_session_after_resume_knows_a_human_stepped_in(tmp_path):
+    """conduit-hub#97: yol izni açıldı, ama coder eski raporu okuyup denemeden yine `blocked` gönderdi."""
+    o = start(tmp_path, FlowGH(), state="build", read_upto=0)
+    o.park(o.store.all()[0], "coder `blocked` talebi gönderdi: index.html yazılamıyor")
+    o.gh.comments = [{"id": 9, "body": "index.html artık yazılabilir", "user": OPERATOR, "created_at": "2026-12-27T02:18:00Z"}]
+    o.gh.labels.append("resume")
+    o.advance(o.store.all()[0])
+    wi = o.store.all()[0]
+    assert wi.state == "build" and wi.data["read_upto"] == 9
+    assert all(t in wi.data["resume_note"] for t in ("index.html yazılamıyor", "index.html artık yazılabilir", "yeniden dene"))
+    lost = SessionResult("coder", False, error="koptu")
+    o.session_end(wi, lost, False)
+    assert "resume_note" in wi.data       # görevi gören session bitmedi: not sonrakine de gider
+    o.session_end(wi, SessionResult("coder", True), False)
+    assert "resume_note" not in wi.data
