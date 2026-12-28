@@ -1371,8 +1371,8 @@ class Orchestrator:
             wi.data["asked_after"] = last + 1
             self.label(wi.repo, wi.issue, add=["needs:product"])
             return self.store.transition(wi, "intent", "waiting_answer", "açık soru")
-        if due and res.request["type"] == "done" and not (res.changed or res.violations) and (not stale or not wi.data.get("spec_head")) and wi.data.get("amend", {"head": ""}).get("head") is not None:
-            return self.notes_fit(wi, due, str(res.request.get("summary") or ""))
+        if due and res.request["type"] == "done" and not (res.changed or res.violations) and (not stale or not wi.data.get("spec_head") or not self.rules_changed(wi, repo)) and wi.data.get("amend", {"head": ""}).get("head") is not None:
+            return self.notes_fit(wi, due, str(res.request.get("summary") or ""))   # yalnızca main ilerlemişse push yok: commit ve onay aynı kalır
         if res.violations or not (res.changed or stale):   # stale: branch'e yalnızca main'in alınması da bir değişikliktir
             msg = ("Yazma iznin olmayan yollara dokundun: " + ", ".join(res.violations)) if res.violations else "Hiçbir dosya değişmedi."
             if self.bump(wi, "intent", msg):
@@ -1544,15 +1544,20 @@ class Orchestrator:
         if pr["state"] == "closed":
             return self.store.transition(wi, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
         cmd = self.policy.identity["approve_command"]
-        if wi.step in ("", "queued") and self.policy.limits["rounds"].get("interactions") and interactions.due(self, wi):
+        def review() -> bool:
+            if not (self.policy.limits["rounds"].get("interactions") and interactions.due(self, wi)):
+                return False
             self.label(wi.repo, wi.issue, remove=["needs:product"])
             self.clear_wait(wi)
-            return self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
+            self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
+            return True
+        if wi.step == "" and not self.unmet(wi) and review():
+            return
         if wi.step == "queued":
             for when, ev in self.product_events(wi):   # bekleyen onaylı işin düzeltmesi (ör. bağımlılığın kaldırılması) sırayı beklemez
                 if (ev.get("body") or "").strip().startswith("/revise"):
                     return self.revise(wi, when, ev)
-            if self.queued(wi, "spec"):
+            if self.queued(wi, "spec") or review():   # sırada bekleyen iş her biten işten sonra değil, sırası gelince bir kez incelenir (conduit-hub#373)
                 return
             if "amend" not in wi.data and self.rules_changed(wi, self.repo(wi.repo)):   # yalnızca yeni senaryo ekleyen spec'i intent-lint bayat saymaz (conduit-hub#164)
                 self.comment(wi.repo, wi.issue, "🔄 Beklenen iş aynı konunun spec'ini değiştirdi; bu işin spec'i güncel hâle göre gözden geçiriliyor. İçerik değişirse yalnızca farkı onaylarsınız.")
