@@ -2,7 +2,7 @@
 """Agent'ın tek komutu: repo/ klasörünün bir kopyasında projenin test komutlarını koşar. Kopyada koştuğu için
 testin ürettiği dosyalar workspace'e karışmaz. Ayar input/tests.json'dadır (projects.yaml, agent_tests).
 
-  factory-test              # bütün komutlar
+  factory-test              # bu işin testleri ve kontroller (`own` ayarı varsa); yoksa bütün testler
   factory-test <argüman>    # yalnızca test komutu, argüman eklenerek (örnek: factory-test tests/test_x.py)
 """
 import json
@@ -57,8 +57,13 @@ if (DEPS / "venv").is_dir() and (RUN / "pyproject.toml").is_file():
 for c in cfg.get("setup", []):
     need(c)
 args = sys.argv[1:]
-rc = 0
-for i, c in enumerate([cfg.get("single", cfg["command"]) if args else cfg["command"], *([] if args else cfg.get("after", []))]):
+own = cfg.get("own")   # {"dir", "change"}: işin testleri change adını taşır; bütün paketi push'tan sonra CI koşar (conduit-hub#456: burada süre sınırına takılıyordu)
+mine = sorted(str(p.relative_to(RUN)) for p in (RUN / own["dir"]).rglob("*") if p.is_file() and f"{own['change']}#" in p.read_text("utf-8", "ignore")) if own else []
+rc, whole = 0, not args
+if whole and mine:
+    print(f"Yalnızca bu işin test dosyaları koşuyor: {', '.join(mine)}\nDeğiştirdiğin dosyaların eski testlerini `factory-test <dosya>` ile ayrıca koş; bütün paketi push'tan sonra CI koşar.", flush=True)
+    args = mine
+for i, c in enumerate([cfg.get("single", cfg["command"]) if args else cfg["command"], *(cfg.get("after", []) if whole else [])]):
     argv = shlex.split(c)
     if args and i == 0:
         argv += (["--"] if argv[0] == "npm" else []) + args

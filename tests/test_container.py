@@ -119,6 +119,9 @@ def test_test_command_comes_from_project_manifest(world):  # noqa: F811
     o.policy.projects["projects"][wi.project]["agent_tests"] = real
     got = o.agent_tests(wi, fy, WEB)
     assert got["command"] == "npm test" and got["after"] == ["npm run typecheck"]
+    assert "own" not in got or got["own"]["change"] == wi.data["change_id"]
+    wi.data["change_id"] = "add-x"
+    assert o.agent_tests(wi, fy, WEB)["own"] == {"dir": "tests", "change": "add-x"}
     out = " FAIL  tests/a.test.tsx > x\n FAIL  tests/a.test.tsx > y\n FAIL  tests/b.test.tsx > z\n"
     assert set(re.findall(got["retry"]["failed"], out, re.M)) == {"tests/a.test.tsx", "tests/b.test.tsx"}
 

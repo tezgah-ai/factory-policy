@@ -15,9 +15,11 @@ projects:
         env: {DATABASE_URL: "postgresql+psycopg://postgres@localhost:5432/test"}
         setup: ["python -m alembic upgrade head"]
         single: "python -m pytest"   # argüman verilince `command` yerine koşar
+        own_dir: tests               # argümansız `factory-test` yalnızca işin bu klasördeki testlerini koşar; satır silinirse bütün paket koşar
       conduit-web:
         env: {VITEST_MAX_WORKERS: "3"}   # container'ın CPU payı (limits.yaml, session.cpus); vitest makinenin bütün çekirdeklerini sayar
         after: ["npm run typecheck"]
+        own_dir: tests
         retry: {failed: '^\s*FAIL\s+(\S+)', command: "npx vitest run --no-file-parallelism"}   # yük altında düşen dosyalar tek başına bir kez daha koşar
     board: 2                 # GitHub Projects numarası; orchestrator işlerin kartlarını günceller (yazılmazsa kapalı)
     ops_issue: null

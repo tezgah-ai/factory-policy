@@ -863,7 +863,10 @@ class Orchestrator:
         short = full.split("/")[1]
         cfg = (self.policy.projects["projects"].get(wi.project, {}).get("agent_tests") or {}).get(short)
         svcs = list(factory_yaml.services_of(fy, short).values()) if cfg is not None and fy else []
-        return {**cfg, "command": svcs[0]["test"]["command"]} if svcs else None
+        if not svcs:
+            return None
+        own = {"own": {"dir": cfg["own_dir"], "change": wi.data["change_id"]}} if cfg.get("own_dir") and wi.data.get("change_id") else {}
+        return {**cfg, **own, "command": svcs[0]["test"]["command"]}
 
     # --- keşif -------------------------------------------------------------------------
     def project_repos(self) -> list[tuple[str, str]]:
