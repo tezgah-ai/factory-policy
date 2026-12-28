@@ -21,6 +21,7 @@ criteria: []             # ölçülebilir başarı kriterleri: {id, method: metr
 behavior_changes: []     # metni değişen ya da kaldırılan mevcut senaryolar: {scenario: AC-..., kind: modified|removed}
 nondeterministic: []     # sonucu çalıştırmadan çalıştırmaya değişebilen senaryo ID'leri
 open_questions: []       # onaya giden change'de boş olmalı
+depends_on: []           # önce bitmesi gereken süren işler: {issue: 97, reason: "...", by: agent|human}; bkz. "Önce bitmesi gereken iş"
 ```
 
 ### 2. `proposal.md`
@@ -118,7 +119,14 @@ Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`
 - Kesişim örnekleri: ortak bir kural (dil, tema, erişim, engelleme) yeni ekranını da kapsar; yeni bir kullanıcı verisi silme ya da dışa aktarma işine girer; iki iş aynı ekranı ya da metni değiştirir.
 - Yalnızca aynı dosyaya dokunmak etkileşim değildir (kod conflict'ini fabrika çözer). Sonucu değişmeyecek iş için satır yazma; her satır bir gözden geçirme turuna mal olur. Etkileşim yoksa bölümü yazma.
 - Süren işin spec'i henüz yazılmamışsa dosyada yalnızca isteği vardır; etkileşimi istekten çıkarabiliyorsan yine yaz.
-- Spec'ini yine **bugünkü** ürüne göre yaz; bitmemiş işin davranışını varsayma.
+- Spec'ini yine **bugünkü** ürüne göre yaz; bitmemiş işin davranışını varsayma (tek istisna `depends_on`'a yazdığın iştir).
+
+**Önce bitmesi gereken iş.** Bu iş, süren başka bir iş bitmeden **yapılamıyor ya da anlamsız kalıyorsa** onu `intent.yaml`'daki `depends_on`'a yaz. Bu bir öneridir: insan spec'i onaylarken karar verir, fabrika işi o zamana kadar başlatmaz.
+
+- Ölçü: öteki iş hiç yapılmasaydı bu iş yine yapılabilir ve işe yarar mıydı? Evetse yazma. Örnek: "kapakları gizle" işi, kapakları ekleyen iş bitmeden anlamsızdır (yaz); iki iş aynı ekranı değiştiriyor ya da sonra biten ötekine uymalı (yazma, `## Süren işlerle etkileşim`'e yaz).
+- İnsan issue'da ya da yorumda "#97'den sonra" gibi bir sıra istediyse ölçüye bakmadan yaz (`by: human`). İnsan bağımlılığı istemediğini söylediyse kaldır ve yeniden önerme. İnsanın sözü senin önerinden önce gelir.
+- `reason` tek cümledir ve insana yazılır: öteki iş olmadan neyin eksik kalacağını söyler. Emin değilsen yazma; gereksiz bağımlılık işi sessizce yavaşlatır.
+- Bağımlı olduğun işin getireceği davranışı spec'inde yalnızca o işin yazılmış spec'inden al; o iş bitince bu spec yeniden gözden geçirilir.
 
 **Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `## Kapsanan bulgular` bölümüne atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
 

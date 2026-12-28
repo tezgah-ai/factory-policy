@@ -1092,6 +1092,8 @@ class Orchestrator:
             branch = f"wi/{w.id}/spec"
             if w.state not in ("intent", "spec") or self.place(w) >= self.place(wi) or not repo.has_branch(branch):
                 continue
+            if self.unmet(w):   # başka bir işin bitmesini bekleyen iş aynı konudakileri tutmaz
+                continue
             if "amend" in wi.data and "amend" not in w.data:   # change'i main'de olan iş, başlamamış işi beklemez: o zaten bunu bekler
                 continue
             if w.step == "waiting_answer" or ((w.state, w.step) == ("spec", "") and time.time() - w.data.get("spec_ready", 0) > hold):
@@ -1099,6 +1101,68 @@ class Orchestrator:
             if both := sorted({m[2] for f in repo.files(f"origin/{branch}") if (m := touched.match(f)) and m[1] == w.data.get("change_id")} & mine):
                 out.setdefault(w.data["change_id"], both[0])
         return out
+
+    # --- depends_on: agent önerir, insan spec onayıyla karar verir, burası yalnızca uygular ---
+    def read_depends(self, wi: WorkItem, workspace: Path, change_id: str) -> str:
+        """`intent.yaml`'daki `depends_on`'u işe yazar. Uygulanamayacak bir bağımlılıkta agent'a dönecek mesajı döndürür."""
+        try:
+            rows = yaml.safe_load((workspace / "repo/openspec/changes" / change_id / "intent.yaml").read_text(encoding="utf-8")).get("depends_on") or []
+            deps = {str(int(r["issue"])): {"reason": str(r["reason"]), "by": str(r["by"])} for r in rows}
+        except Exception:   # biçim hatasını intent-lint bildirir
+            return ""
+        for n in deps:
+            w = self.store.by_issue(wi.repo, int(n))
+            if w is None or w.id == wi.id:
+                return f"`depends_on`: #{n} fabrikada süren bir iş değil. Yalnızca görevde listelenen süren işler yazılabilir."
+            if w.state == "cancelled" and n not in (wi.data.get("depends_on") or {}):
+                return f"`depends_on`: #{n} iptal edilmiş; ona bağımlılık yazılamaz."
+            seen, todo = set(), [w]
+            while todo:
+                j = todo.pop()
+                if j.id == wi.id:
+                    return f"`depends_on`: #{n} (doğrudan ya da başka işler üzerinden) bu işi bekliyor; ikisi de başlayamazdı. Bu bağımlılığı kaldır. İnsan istediyse çelişkiyi `blocked` ile sor."
+                if j.id not in seen and j.state != "cancelled":
+                    seen.add(j.id)
+                    todo += [w for _, _, w in self.unmet(j)]
+        wi.data["depends_on"] = deps
+        return ""
+
+    def unmet(self, wi: WorkItem) -> list[tuple[str, dict, WorkItem]]:
+        """Bu işin beklediği, bitmemiş işler. Change'i main'e girmiş (başlamış) iş artık beklemez."""
+        if "amend" in wi.data:
+            return []
+        rows = [(n, d, self.store.by_issue(wi.repo, int(n))) for n, d in (wi.data.get("depends_on") or {}).items()]
+        return [(n, d, w) for n, d, w in rows if w and (w.state, w.step) != ("deployed_test", "done")]
+
+    def depends_text(self, wi: WorkItem) -> str:
+        """Onaylayanın göreceği satır; agent'ın yazdığı açıklamaya bırakılmaz."""
+        rows = self.unmet(wi)
+        return "" if not rows else "\n".join(
+            f"**⏸️ Önce #{n} bitmeli** ({'insan istedi' if d['by'] == 'human' else 'agent önerdi'}): {d['reason']}" for n, d, _ in rows) + (
+            "\n\nOnaylarsanız bu iş o zamana kadar başlamaz. İstemiyorsanız `/revise bağımlılığı kaldır` yazın.")
+
+    def waits_for_jobs(self, wi: WorkItem, rows: list[tuple[str, dict, WorkItem]]) -> None:
+        """Onaylı iş, beklediği iş bitene kadar başlamaz; süre sınırı yoktur. Beklenen iş park ya da iptal olursa insana bir kez yazılır, karar onundur."""
+        ids = sorted(w.data["change_id"] for _, _, w in rows if w.data.get("change_id"))
+        told = {n: w.state if w.state in ("parked", "cancelled") else "running" for n, _, w in rows}
+        if wi.data.get("depends_told") != told:
+            old, wi.data["depends_told"] = wi.data.get("depends_told") or {}, told
+            new = {s: ", ".join(f"#{n}" for n in told if told[n] == s and old.get(n) != s) for s in ("running", "parked", "cancelled")}
+            lines = [f"⏸️ Bu iş {new['running']} bitince başlayacak: " + " ".join(d["reason"] for n, d, _ in rows if f"#{n}" in new["running"].split(", "))] if new["running"] else []
+            if new["parked"]:
+                lines.append(f"⚠️ Beklenen iş park edilmiş: {new['parked']}. O iş sürdürülene kadar bu iş de bekler.")
+            if new["cancelled"]:
+                lines.append(f"⚠️ Beklenen iş iptal edildi: {new['cancelled']}. Karar sizin: bu iş onsuz yapılacaksa `/revise bağımlılığı kaldır` yazın, yapılmayacaksa bu issue'yu kapatın.")
+            if lines:
+                self.comment(wi.repo, wi.issue, "\n\n".join(lines) + ("" if new["cancelled"] else "\n\nBeklemesin istiyorsanız `/revise bağımlılığı kaldır` yazın."))
+            self.label(wi.repo, wi.issue, remove=["needs:product"])
+            if add := [label for s, label in (("cancelled", "needs:product"), ("parked", "needs:technical")) if s in told.values()]:
+                self.label(wi.repo, wi.issue, add=add)
+            self.store.audit(wi.id, "orchestrator", "queue.depends", {"on": told, "by": {n: d["by"] for n, d, _ in rows}})
+        wi.data["waits_for"] = ids
+        if (wi.state, wi.step) != ("spec", "queued"):
+            return self.store.transition(wi, "spec", "queued", "önce bitmesi gereken iş: " + ", ".join(f"#{n}" for n in told))
+        self.store.save(wi)
 
     @staticmethod
     def place(wi: WorkItem) -> tuple[str, str]:
@@ -1164,6 +1228,9 @@ class Orchestrator:
 
     def queued(self, wi: WorkItem, state: str) -> bool:
         """Aynı capability'de tek change sürer: önce başlayan iş arşivlenene kadar bu iş agent harcamadan bekler. True: bekliyor."""
+        if state == "spec" and (rows := self.unmet(wi)):   # spec yazılır ve onaylanır; yalnızca test ve kod bekler
+            self.waits_for_jobs(wi, rows)
+            return True
         ahead = self.ahead(wi)
         if ring := self.loop(wi, ahead):
             ahead = {c: cap for c, cap in ahead.items() if c not in ring}
@@ -1234,7 +1301,7 @@ class Orchestrator:
                 how = "*Review changes → Approve* seçin" if self.policy.identity.get("mode") == "apps" else f"*Review changes → Comment* ile `{cmd}` yazın"
                 self.comment(wi.repo, wi.issue, f"📝 Spec hazır: #{wi.data['spec_pr']}. **Nokta 1 onayı bekleniyor.**\n\n"
                              f"- Onaylamak için PR'da {how}.\n"
-                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn + self.since_approval(wi))
+                             f"- Düzeltme istemek için PR'a ya da bu issue'ya `/revise <istenen değişiklik>` yazın." + warn + (f"\n\n{top}" if (top := self.depends_text(wi)) else "") + self.since_approval(wi))
                 return
             if self.queued(wi, "intent"):   # öteki iş, kontrol istendikten sonra main'e girmiş
                 return
@@ -1302,12 +1369,16 @@ class Orchestrator:
             if self.bump(wi, "intent", f"`{next(iter(ids))}` adını başka bir iş kullanıyor ya da kullanmış; change klasörüne başka bir ad ver."):
                 self.store.save(wi)
             return
+        if why := self.read_depends(wi, res.workspace, next(iter(ids))):
+            if self.bump(wi, "intent", why):
+                self.store.save(wi)
+            return
         wi.data["change_id"] = ids.pop()
         self.free_numbers(wi, repo, res)
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
-        body = (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
+        body = (f"{top}\n\n" if (top := self.depends_text(wi)) else "") + (res.pr_body or f"`{wi.data['change_id']}` change'i.") + f"\n\nIntent: #{wi.issue}\nWork item: `{wi.id}`\n"
         if not wi.data.get("spec_pr"):
             wi.data["spec_pr"] = self.open_pr(res.role, wi.repo, branch, f"spec: {issue['title']}", body)
         elif res.pr_body:   # onaycı spec'in son hâlinin özetini okur
@@ -1460,6 +1531,9 @@ class Orchestrator:
             self.clear_wait(wi)
             return self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
         if wi.step == "queued":
+            for when, ev in self.product_events(wi):   # bekleyen onaylı işin düzeltmesi (ör. bağımlılığın kaldırılması) sırayı beklemez
+                if (ev.get("body") or "").strip().startswith("/revise"):
+                    return self.revise(wi, when, ev)
             if self.queued(wi, "spec"):
                 return
             if "amend" not in wi.data and self.rules_changed(wi, self.repo(wi.repo)):   # yalnızca yeni senaryo ekleyen spec'i intent-lint bayat saymaz (conduit-hub#164)
