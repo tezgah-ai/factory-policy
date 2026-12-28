@@ -1882,6 +1882,13 @@ class Orchestrator:
             hub.sync()
             fy = self.factory_yaml(hub)
             each = {r: self.classify_repo(wi, r, d, fy) for r, (_, d) in res.items()}
+            if any(x["value"] == "valid_red" for x in each.values()):
+                # Kırmızı test işin bütününde aranır: ötekinde yalnızca korunan davranışın testi olan repo geçer (conduit-hub#444)
+                for r, x in each.items():
+                    if x["value"] == "green":
+                        x.update(value="valid_red", reason="bu repoda yalnızca korunan davranışın testleri var; işin kırmızı testi başka repoda")
+                        self.store.audit(wi.id, "orchestrator", "tests_red.accepted", {"repo": r, "reason": x["reason"]})
+                        self.set_status(r, self.pr_field(wi, r, "work_head"), self.policy.identity["status_contexts"]["tests_red"], True, f"valid_red: {x['reason']}")
             bad = {r: x for r, x in each.items() if x["value"] != "valid_red"}
             first = next(iter(bad.values()), each[wi.repo])
             result = {**first, "tests": [t for x in each.values() for t in x["tests"]]}
