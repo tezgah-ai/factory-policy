@@ -10,7 +10,8 @@ raporunu okur.
 `acceptance.parallel: <n>` verilirse acceptance test'ler n parçaya bölünür; her parça kendi preview environment'ında
 (`<env>`, `<env>-p2`, …) sıralı koşar, yani testler birbirinin verisini görmez. Raporlar tek raporda birleşir.
 
-Flakiness kuralı (F1): başarısız olan acceptance koşusu aynı commit'te bir kez daha çalıştırılır;
+Flakiness kuralı (F1): başarısız olan acceptance testleri aynı commit'te bir kez daha çalıştırılır (pytest'te yalnızca düşenler,
+öteki araçlarda ya da çok test düştüyse bütün koşu);
 sonuç değişirse test flaky'dir ve CI başarısız sayılır. Kod yazılmadan önceki koşuda (tests_red) testlerin
 başarısız olması beklenir; orchestrator orada ikinci koşuyu istemez (`--no-rerun`).
 """
@@ -32,6 +33,7 @@ import yaml
 from .common.policy import Policy
 from .common.spec import find_change_by_work_item
 
+RERUN_MAX = 40   # bundan çok test düştüyse sorun ortak olabilir: bütün koşu tekrarlanır
 FLAKY_MAX, FLAKY_TIMEOUT = 5, 180   # bundan çok test birden değiştiyse neden tek bir test değildir; tekrar koşusu yapılmaz
 
 
@@ -100,6 +102,16 @@ def acceptance(acc: dict, env: dict, urls: list[str]) -> int:
         print(f"--- parça {k}/{n} (çıkış kodu {rcs[k - 1]})\n" + log.read_text(encoding="utf-8", errors="replace"), flush=True)
     merge_reports(parts, report)
     return next((rc for rc in rcs if rc), 0)   # bir parçada hiç test kalmaması (5) da hatadır: parça sayısı test sayısını aşmamalı
+
+
+def only_failed(acc: dict, env: dict, first: set[str] | None, reports: Path) -> dict | None:
+    """Tekrar koşusunun environment'ı: yalnızca düşen testler seçilir. None: bütün koşu tekrarlanır."""
+    if acc.get("tool") != "pytest" or not first or len(first) > RERUN_MAX:
+        return None
+    names = (reports / "rerun-only.json").resolve()
+    names.write_text(json.dumps(sorted(first)), encoding="utf-8")
+    return env | {"FACTORY_ONLY": str(names), "PYTHONPATH": str((Path(__file__).parent / "evidence").resolve()),
+                  "PYTEST_ADDOPTS": f"{env.get('PYTEST_ADDOPTS', os.environ.get('PYTEST_ADDOPTS', ''))} -p factory_only".strip()}
 
 
 def merge_reports(parts: list[Path], report: Path) -> None:
@@ -204,7 +216,8 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
             keep = report.with_suffix(".first.xml")
             shutil.copy(report, keep)
             env = trace_env(env, reports, 2)
-            rc2 = acceptance(acc, env, urls)
+            some = only_failed(acc, env, first, reports)
+            rc2 = acceptance(acc, some or env, urls[:1] if some else urls)
             second = failed_tests(report)
             shutil.copy(report, report.with_suffix(".rerun.xml"))
             if first is not None and second is not None:

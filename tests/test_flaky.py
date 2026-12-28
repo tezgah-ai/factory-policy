@@ -128,3 +128,26 @@ def test_a_missing_part_leaves_no_half_report(tmp_path):
     (tmp_path / "p1.xml").write_text("<testsuites/>")
     ci_runner.merge_reports([tmp_path / "p1.xml", tmp_path / "p2.xml"], tmp_path / "all.xml")
     assert not (tmp_path / "all.xml").exists()
+
+
+RERUN = """import os, pytest
+class TestA:
+    @pytest.mark.parametrize("yol", ["a::b/[c]", "d"])
+    def test_n(self, yol):
+        with open("kosan.txt", "a", encoding="utf-8") as f:
+            f.write(yol + "\\n")
+        assert yol == "d"
+def test_ok():
+    open("kosan.txt", "a").write("ok\\n")
+"""
+
+
+@pytest.mark.parametrize("limit,again", [(40, ["a::b/[c]"]), (0, ["a::b/[c]", "d", "ok"])])
+def test_red_run_repeats_only_the_failed_tests(project, monkeypatch, limit, again):
+    """conduit-hub#312: 9 test düştü, flaky ayrımı için 895 testin tamamı yeniden koştu (her kırmızı koşuda 4 dakika)."""
+    fy, reports = project
+    monkeypatch.setattr(ci_runner, "RERUN_MAX", limit)
+    Path("acceptance/test_x.py").write_text(RERUN, encoding="utf-8")
+    s = ci_runner.run_ci(fy, "WI", "c", reports, "b")
+    assert Path("kosan.txt").read_text(encoding="utf-8").split() == ["a::b/[c]", "d", "ok", *again]
+    assert not s["ok"] and s["acceptance"]["flaky"] == []
