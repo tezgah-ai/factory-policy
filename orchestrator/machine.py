@@ -1010,6 +1010,8 @@ class Orchestrator:
             step = "archive_ci" if wi.data.get("archive_pr") else "archive"
         if state == "build" and not step and "only_acceptance" in wi.data and "<<<<<<<" not in wi.data.get("feedback", ""):   # kod yazılmıştı: önce güncel main ile yeniden koşulur, eski geri bildirimle coder çalışmaz
             step = "ci"
+        if state == "build" and wi.data.get("todo") and "only_acceptance" not in wi.data:   # kod hiç yazılmadı: listede yalnızca kod repoları kalır
+            wi.data["todo"] = [r for r in wi.data["todo"] if r in self.code_repos(wi)]
         if state == "tests_red" and not step and wi.data.get("pr_set") and all(self.pr_field(wi, r, "work_head") for r in wi.data["pr_set"]):
             step = "ci"   # bütün repoların testleri yazılmıştı: önce yeniden ölçülür, eski geri bildirimle test writer çalışmaz (conduit-hub#444)
         if step in ("lint", "gate", "archive_ci"):
@@ -1898,6 +1900,7 @@ class Orchestrator:
             wi.data["tests_red"] = {"sha": wi.data["work_head"], **result}
             if value == "valid_red":
                 wi.data["feedback"] = ""
+                wi.data.pop("todo", None)   # reddedilen bir turdan kalan liste coder'ı yanlış repoda açmasın (conduit-hub#444)
                 return self.store.transition(wi, "build", "", "valid red")
             if any(x["value"] == "environment_unavailable" for x in bad.values()):
                 return self.park(wi, "preview environment sağlıksız; tests-red değerlendirilemedi", resume_at="ci")
