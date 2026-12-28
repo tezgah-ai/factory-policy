@@ -168,3 +168,12 @@ def test_approval_survives_when_only_main_moved(world, monkeypatch, rules, step,
         monkeypatch.setattr(o, name, lambda *a, v=value: v)
     o.s_intent(wi, {"title": "Sürüm", "body": ""})
     assert wi.step == step and (wi.data["spec_head"] == sha) is head and bool(pushed) is not head
+
+
+def test_leaving_the_queue_tells_the_real_reason(world, monkeypatch):  # noqa: F811
+    """conduit-hub#415: beklediği iki iş sürerken "beklenen iş bitti" yazıldı."""
+    o = world[0]
+    (wait, awaited), _ = jobs(o, monkeypatch, (2, "spec", "queued", {"waits_for": ["c3"]}), (3, "build", "", {}))
+    assert "#3" in o.unqueued(wait) and "gerek kalmadı" in o.unqueued(wait)
+    o.store.transition(awaited, "deployed_test", "done", "")
+    assert o.unqueued(wait) == "beklenen iş bitti"

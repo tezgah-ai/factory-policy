@@ -237,3 +237,32 @@ def test_one_cause_is_written_once_per_job_and_studied_once(tmp_path, monkeypatc
         tick(o)
     assert [n for n, b in said if "Fabrika uyarısı" in b] == [7, 8] and len(calls) == 1
     assert "#7" in next(b for n, b in said if n == 8)
+
+
+def test_silenced_park_does_not_come_back_when_its_cause_leaves_the_window(tmp_path, monkeypatch):
+    """conduit-hub#444: iş bittikten 20 dakika sonra, 51 dakika önceki park yeniden uyarı oldu."""
+    o, wi, said, calls = world(tmp_path, monkeypatch, DONE)
+    ago = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).isoformat(timespec="seconds")   # noqa: E731
+    for minutes in (64, 55):   # ilki pencerenin (60 dk) dışında, ikincisi içinde
+        o.store.audit(wi.id, "orchestrator", "transition", {"from": "tests_red/", "to": "parked/", "reason": f"neden {minutes}"})
+        o.store.db.execute("UPDATE audit SET ts = ? WHERE seq = (SELECT MAX(seq) FROM audit)", (ago(minutes),))
+    tick(o)
+    assert not said and not calls
+
+
+def test_gap_in_decision_chain_is_a_signal():
+    assert rules([row(3, "chain.checked", ok=False, gaps=["x#1: valid red kaydı yok"])]) == [("chain_gap", "Karar zinciri eksik: x#1: valid red kaydı yok")]
+    assert not rules([row(3, "chain.checked", ok=True, gaps=[])])
+
+
+def test_report_shows_if_diagnoses_were_right(tmp_path, monkeypatch):
+    from orchestrator import report
+    o, wi, _, _ = world(tmp_path, monkeypatch)
+    assert report.watch(o.store) == ""
+    seqs = []
+    for ok in (True, True, False):
+        o.store.audit(wi.id, ROLE, "diagnosis.finished", {"ok": ok, "cause": "n", "where": "factory", "cost_usd": 0.25, "seconds": 30})
+        seqs.append(o.store.head()[0])
+    o.store.audit(wi.id, "human:x", "diagnosis.rated", {"diagnosis": seqs[0], "verdict": "dogru", "used": True})
+    text = report.watch(o.store)
+    assert "Teşhis: 3; nedeni bulan: 2; maliyet: 0.75" in text and "dogru 1); önerisi düzeltmeye götüren: 1" in text and f"rate {seqs[1]} " in text and f"rate {seqs[2]} " not in text

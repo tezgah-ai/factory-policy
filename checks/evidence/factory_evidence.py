@@ -21,6 +21,8 @@ SECRET_KEY = re.compile(r"password|passwd|token|secret|authorization|jwt", re.I)
 SECRET_TEXT = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+|(?<=token=)[^&\s\"']+", re.I)
 IDS = set(os.environ.get("FACTORY_EVIDENCE_IDS", "").split())
 KEEP_CALLS, KEEP_PAGES = 4, 3
+SETTLE_MS = 3000   # görüntüden önce sayfanın yüklenmesi en çok bu kadar beklenir
+LOADED = """() => !document.querySelector('[aria-busy="true"]') && !/^\\s*(Yükleniyor|Loading)\\b[.… ]*$/mi.test((document.querySelector('main') || document.body).innerText)"""
 TRACE_DIR, TRACE_ALL, KEEP_TRACE = os.environ.get("FACTORY_TRACE_DIR", ""), bool(os.environ.get("FACTORY_TRACE_ALL")), 60
 
 
@@ -102,11 +104,15 @@ def pytest_runtest_call(item):
     item._factory_calls = calls
     item._factory_closed = []
     browser = item.funcargs.get("browser") if IDS else None
-    try:
-        keep_closing(browser, item._factory_closed)
-    except Exception:
-        pass
+    unwatch = lambda: None  # noqa: E731
+    if browser is not None:
+        try:
+            unwatch = watch_expect(item)
+            keep_closing(browser, item._factory_closed, item._factory_seen)
+        except Exception:
+            pass
     yield
+    unwatch()
     try:
         del browser.new_context
     except Exception:
@@ -118,7 +124,46 @@ def pytest_runtest_call(item):
             pass
 
 
-def keep_closing(browser, kept: list[bytes]) -> None:
+def watch_expect(item):
+    """Testin son baktığı öğe: görüntü onun olduğu yeri göstersin. `expect(...)` yalnızca dinlenir, sonucu değişmez. Geri alma işlevini döndürür."""
+    item._factory_seen = {}
+    try:
+        from playwright.sync_api import expect
+    except Exception:
+        return lambda: None
+    kind = type(expect)
+    real = kind.__call__
+
+    def call(self, actual, *a, **k):
+        try:
+            if hasattr(actual, "scroll_into_view_if_needed"):
+                item._factory_seen[id(actual.page)] = actual
+        except Exception:
+            pass
+        return real(self, actual, *a, **k)
+    kind.__call__ = call
+    return lambda: setattr(kind, "__call__", real)
+
+
+def settle(page, seen: dict) -> None:
+    """Yükleme yazısı gidene kadar bekler ve testin son baktığı öğeye kaydırır. Olmazsa sayfa olduğu gibi çekilir."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=SETTLE_MS)
+    except Exception:
+        pass
+    try:
+        page.wait_for_function(LOADED, timeout=SETTLE_MS)
+    except Exception:
+        pass
+    try:
+        at = seen.get(id(page))
+        if at is not None and at.count():
+            at.first.scroll_into_view_if_needed(timeout=500)
+    except Exception:
+        pass
+
+
+def keep_closing(browser, kept: list[bytes], seen: dict) -> None:
     """Testin açıp kendisi kapattığı pencere (ikinci cihaz, ikinci kullanıcı) test bitince yoktur: son ekranı kapanırken alınır."""
     real = getattr(browser, "new_context", None)
     if not callable(real):
@@ -133,6 +178,7 @@ def keep_closing(browser, kept: list[bytes]) -> None:
                 for p in list(ctx.pages):
                     try:
                         if not p.is_closed() and p.url != "about:blank":
+                            settle(p, seen)
                             kept.append(p.screenshot(type="jpeg", quality=70, timeout=5000))
                             del kept[:-KEEP_PAGES]
                     except Exception:
@@ -176,6 +222,7 @@ def pytest_runtest_makereport(item, call):
                 if isinstance(p, bytes):
                     (out / f"{name}-{n}.jpg").write_bytes(p)
                 else:
+                    settle(p, getattr(item, "_factory_seen", {}))
                     p.screenshot(path=str(out / f"{name}-{n}.jpg"), type="jpeg", quality=70, timeout=5000)
                 images.append(f"{name}-{n}.jpg")
             except Exception:

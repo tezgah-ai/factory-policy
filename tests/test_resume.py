@@ -215,8 +215,10 @@ def test_open_findings_go_to_one_issue_and_report(tmp_path):
     assert "durumu okunamayan: 1" in report.markdown(items)
 
 
-def test_no_findings_no_issue(tmp_path):
-    o, _ = finished(tmp_path, FlowGH(), findings={"verifier": []})
+@pytest.mark.parametrize("notes", [[], [{"severity": "low", "category": "green_on_main", "summary": "test önce de geçiyordu"}]])
+def test_no_findings_no_issue(tmp_path, notes):
+    """"Önce de geçiyordu" notu bir iş istemez: Conduit'te takip satırlarının 182'de 121'i buydu."""
+    o, _ = finished(tmp_path, FlowGH(), findings={"verifier": notes})
     assert not [p for p, _ in o.gh.posts if p.endswith("/issues")]
 
 
