@@ -412,6 +412,8 @@ def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F
     o = world[0]
     (lead, plain, q1, q2), said = jobs(o, monkeypatch, (2, "build", "ci", {}), (3, "verify", "gate", {}), (4, "intent", "queued", {"waits_for": ["c2"]}), (5, "intent", "queued", {"waits_for": ["c4"]}))
     assert (o.holding(lead), o.holding(plain)) == (2, 0)      # dolaylı bekleyen de sayılır
+    late: dict = {}
+    monkeypatch.setattr(o, "behind", lambda w: late)
     assert o.yields(plain) and o.yields(plain) and not o.yields(lead)
     assert len(said) == 1 and said[0][0] == 3 and "#2" in said[0][1]
     o.store.transition(lead, "build", "")                     # kodu yeniden yazılıyor: bitmeye yakın değil
@@ -421,6 +423,9 @@ def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F
     plain.data["yielded"][lead.id] -= 31 * 60
     assert not o.yields(plain)
     plain.data.pop("yielded")
+    late["web"] = ["src/App.tsx"]                             # öncelikli iş main'in gerisinde: nasıl olsa yeniden koşacak (conduit-hub#373)
+    assert not o.yields(plain) and "yielded" not in plain.data
+    late.clear()
     o.policy.limits["orchestrator"]["merge_yield_minutes"] = 0
     assert not o.yields(plain)
     o.policy.limits["orchestrator"]["merge_yield_minutes"] = 30
@@ -433,6 +438,8 @@ def test_yielding_job_neither_merges_nor_reruns_its_tests(world, tmp_path, monke
     o, gh, wi, _ = world
     wi = drive(o, wi, {"verify"})
     (lead, _), _ = jobs(o, monkeypatch, (2, "verify", "gate", {}), (3, "intent", "queued", {"waits_for": ["c2"]}))
+    real = o.behind
+    monkeypatch.setattr(o, "behind", lambda w: {} if w.id == lead.id else real(w))
     advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
     head = o.pr_field(wi, API, "work_head")
     o.advance(wi)
