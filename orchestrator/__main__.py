@@ -7,12 +7,16 @@
   python -m orchestrator resume WI                     park edilmiş işe `resume` label'ı ekler
   python -m orchestrator doctor                        kurulum kontrolü
   python -m orchestrator report [--since TARİH]        M6 ölçümleri (audit log'dan, Markdown)
+  python -m orchestrator trace WI|#issue|repo#PR|SHA    bir işin karar zinciri (kim, neye dayanarak, hangi kanıtla)
+  python -m orchestrator audit verify|check             hash zinciri ve GitHub'daki halkalar | biten işlerin zinciri tam mı
+  python -m orchestrator rate SEQ dogru|kismen|yanlis   bir teşhisin değerlendirmesi (`diagnosis.finished` satırının numarası)
 
 Kayıtlar FACTORY_HOME klasöründe durur (varsayılan: ~/.factory).
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -25,6 +29,7 @@ from checks.common.policy import Policy
 
 from . import container
 from .machine import Orchestrator
+from .store import broken
 
 
 def home() -> Path:
@@ -129,6 +134,48 @@ def cmd_kill(o: Orchestrator, a) -> int:
     return 0
 
 
+def cmd_trace(o: Orchestrator, a) -> int:
+    from . import chain
+    if not (wi := chain.find(o.store, a.ref)):
+        print("bu numaraya ya da SHA'ya uyan iş yok")
+        return 1
+    t = chain.trace(o.store, wi, o.approvers())
+    print(json.dumps(t, ensure_ascii=False, indent=2) if a.json else chain.markdown(t))
+    return 1 if t["gaps"] else 0
+
+
+def cmd_audit(o: Orchestrator, a) -> int:
+    from . import chain
+    if a.what == "check":
+        jobs = [w for w in o.store.all() if (w.state, w.step) == ("deployed_test", "done")]
+        bad = [(w, g) for w in jobs if (g := chain.check(o.store.audit_rows(w.id, 1_000_000), w, o.approvers()))]
+        for w, g in bad:
+            print(f"⚠️ {w.repo.split('/')[1]}#{w.issue} ({w.created[:10]}): " + "; ".join(g))
+        print(f"biten iş: {len(jobs)}; zinciri tam: {len(jobs) - len(bad)}")
+        return 1 if bad else 0
+    heads, forced, note = {}, [], ""
+    try:
+        heads, forced = o.records.anchors()
+    except Exception as e:
+        note = f"⚠️ GitHub'daki halkalar okunamadı, yalnızca yerel zincir denetlendi: {str(e)[:200]}"
+    out = broken(o.store.db, heads)
+    print("\n".join(out[:20]) or f"✅ zincir sağlam: {o.store.head()[0]} satır, son hash {o.store.head()[1][:16]}; GitHub'daki {len(heads)} halka aynı")
+    for f in forced:
+        print(f"⚠️ kayıt reposunun geçmişi zorla değiştirilmiş: {f}")
+    if note:
+        print(note)
+    return 1 if out or forced or note else 0
+
+
+def cmd_rate(o: Orchestrator, a) -> int:
+    row = o.store.db.execute("SELECT * FROM audit WHERE seq = ? AND event = 'diagnosis.finished'", (a.seq,)).fetchone()
+    if not row:
+        print("bu numarada bir `diagnosis.finished` satırı yok")
+        return 1
+    o.store.audit(row["work_item"], f"human:{a.by}", "diagnosis.rated", {"diagnosis": a.seq, "verdict": a.verdict, "used": a.used} | ({"note": a.note} if a.note else {}) | ({"via": a.via} if a.via else {}))
+    return 0
+
+
 def cmd_resume(o: Orchestrator, a) -> int:
     wi = o.store.get(a.work_item)
     if not wi:
@@ -185,6 +232,7 @@ def cmd_doctor(o: Orchestrator, a) -> int:
                 check(f"board {name}", True, f"(Projects {p['board']})")
             except Exception as e:
                 check(f"board {name}", False, str(e)[:200])
+    check("audit log hash zinciri", not (gone := broken(o.store.db)), "; ".join(gone[:3]))
     files = sorted(o.store.backup_dir().glob("factory-*.db"))
     print(f"yedekler: {o.store.backup_dir()} ({len(files)} dosya; son: {files[-1].name if files else 'yok'})")
     print(f"kimlik modu: {o.policy.identity['mode']}; kayıtlar: {o.home}")
@@ -209,6 +257,18 @@ def main(argv=None) -> int:
     rs.add_argument("work_item")
     sub.add_parser("drain")
     sub.add_parser("doctor")
+    t = sub.add_parser("trace", help="bir işin karar zinciri")
+    t.add_argument("ref")
+    t.add_argument("--json", action="store_true")
+    au = sub.add_parser("audit", help="audit log'un bütünlüğü")
+    au.add_argument("what", choices=["verify", "check"])
+    ra = sub.add_parser("rate", help="teşhis değerlendirmesi")
+    ra.add_argument("seq", type=int)
+    ra.add_argument("verdict", choices=["dogru", "kismen", "yanlis"])
+    ra.add_argument("--used", action="store_true", help="öneri uygulandı ya da düzeltmeye götürdü")
+    ra.add_argument("--note", default="")
+    ra.add_argument("--by", default="operator")
+    ra.add_argument("--via", default="", help="değerlendirmeyi insan adına yapan araç")
     rp = sub.add_parser("report", help="M6 ölçümleri (audit log'dan)")
     rp.add_argument("--since", default="", help="bu tarihten (ISO) sonra açılan işler")
     rp.add_argument("--json", action="store_true")
@@ -218,7 +278,7 @@ def main(argv=None) -> int:
         from .store import Store
         return report.main(Store(home()), a.since, a.json)
     o = Orchestrator(home(), Policy())
-    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "drain": cmd_drain, "doctor": cmd_doctor}[a.cmd](o, a)
+    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "drain": cmd_drain, "doctor": cmd_doctor, "trace": cmd_trace, "audit": cmd_audit, "rate": cmd_rate}[a.cmd](o, a)
 
 
 if __name__ == "__main__":

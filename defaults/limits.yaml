@@ -52,6 +52,7 @@ signals:                          # fabrikanın kendi aksamalarını fark etmesi
     red_not_code: {mode: observe, diagnose: true}                           # agent "sorun kodda değil" dedi, o commit'in ci'ı kırmızı
     approval_waiting: {mode: observe, diagnose: false, minutes: 60}         # spec onay bekliyor
     parked: {mode: observe, diagnose: true}                                 # iş durdu ve son 15 dakikada nedenini söyleyen başka uyarı yok
+    chain_gap: {mode: observe, diagnose: false}                             # biten işin karar zincirinde eksik kayıt var
     queue_waiting: {mode: observe, diagnose: false, minutes: 30}            # aynı konuda sırada bekliyor; insanın onayladığı `depends_on` sayılmaz
   diagnosis:                      # sınır dolunca uyarı yine yazılır, agent çalışmaz; 0: teşhis kapalı
     per_work_item: 3
@@ -79,4 +80,6 @@ orchestrator:
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)
   observe_to_issue: [existing-test-changed, unit-test-skip, acceptance-count, dependency-added, contract-break]   # merge olan PR'daki bu gözlemler issue'ya da yazılır
   records_repo: factory-records   # biten işlerin audit log'u, CI raporları ve kayıt yedeği bu private repoya yazılır; "" kapatır
+  records_transcripts: true       # agent dökümleri de (sıkıştırılmış) kayıt reposuna yazılır; false: yalnızca özetleri audit log'da kalır
+  records_anchor_minutes: 60      # audit log'un son hash'i, yeni satır varsa en çok bu aralıkla kayıt reposuna yazılır; 0: yalnızca iş bitince
   records_per_tick: 3             # bir tick'te en çok kaç işin kaydı aktarılır

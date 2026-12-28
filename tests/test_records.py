@@ -78,7 +78,7 @@ def test_finished_job_is_published_once(world, tmp_path):
     assert o.records.publish() == 1 and o.records.publish() == 0
     d = "jobs/factory-drill-fixture/0007-add-x"
     got = files(remote)
-    assert {f"{d}/audit.jsonl", f"{d}/work-item.json", "db/factory.db", "README.md", f"{d}/reports/01-factory-drill-fixture-ci-11/r.xml",
+    assert {f"{d}/audit.jsonl", f"{d}/work-item.json", f"{d}/trace.md", f"{d}/trace.json", "chain/heads.jsonl", "db/factory.db", "README.md", f"{d}/reports/01-factory-drill-fixture-ci-11/r.xml",
             f"{d}/reports/04-factory-drill-fixture-holdout-holdout-12/r.xml", f"{d}/reports/05-factory-drill-fixture-deploy-13/r.xml"} == set(got)
     info = json.loads(git("show", f"main:{d}/work-item.json", cwd=remote))
     assert info["missing_reports"] == ["02-factory-drill-fixture-ci-14", "03-factory-drill-fixture-ci-404"]

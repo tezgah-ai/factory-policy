@@ -1,10 +1,12 @@
 """Work item kayıtları ve audit log (yerel profil: SQLite; hedef: Postgres).
 
 Orchestrator bu kayıtların tek yazarıdır. Audit log append-only'dir; ayrıca okunabilsin diye
-JSONL dosyasına da yazılır.
+JSONL dosyasına da yazılır. Her satır bir öncekinin hash'ini taşır (hash zinciri): eski bir satır değişir ya da
+silinirse zincir orada kopar (`python -m orchestrator audit verify`).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -23,8 +25,9 @@ CREATE TABLE IF NOT EXISTS work_items (
   created TEXT NOT NULL, updated TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, work_item TEXT, actor TEXT NOT NULL,
-  event TEXT NOT NULL, detail TEXT NOT NULL);
+  event TEXT NOT NULL, detail TEXT NOT NULL, policy TEXT, hash TEXT);
 """
+GENESIS = "0" * 64
 
 
 def now() -> str:
@@ -37,6 +40,28 @@ def new_ulid() -> str:
     for _ in range(26):
         out = ULID_ALPHABET[n & 31] + out
         n >>= 5
+    return out
+
+
+def row_hash(prev: str, r) -> str:
+    """Satırın hash'i: önceki satırın hash'i ve satırın bütün alanları. `detail` saklandığı metinle girer."""
+    return hashlib.sha256((prev + "\n" + json.dumps([r["seq"], r["ts"], r["work_item"], r["actor"], r["event"], r["detail"], r["policy"]], ensure_ascii=False)).encode()).hexdigest()
+
+
+def broken(db: sqlite3.Connection, heads: dict[int, str] | None = None) -> list[str]:
+    """Zincirin koptuğu yerler; sağlamsa boş. `heads`: dışarıya (GitHub) yazılmış seq -> hash çiftleri."""
+    out, prev, last, seen = [], GENESIS, 0, {}
+    for r in db.execute("SELECT * FROM audit ORDER BY seq"):
+        if r["seq"] != last + 1:
+            out.append(f"seq {last + 1}–{r['seq'] - 1} yok")
+        if row_hash(prev, r) != r["hash"]:
+            out.append(f"seq {r['seq']} ({r['event']}) değişmiş ya da önceki satır eksik")
+        prev, last = r["hash"] or "", r["seq"]
+        if heads and last in heads:
+            seen[last] = prev
+    for seq, h in sorted((heads or {}).items()):
+        if seen.get(seq) != h:
+            out.append(f"seq {seq} GitHub'a yazılan hash ile uyuşmuyor" if seq in seen else f"seq {seq} GitHub'da var, burada yok")
     return out
 
 
@@ -61,6 +86,8 @@ class Store:
             self.db.executescript("BEGIN; ALTER TABLE work_items RENAME TO work_items_old;" + SCHEMA
                                   + "INSERT INTO work_items SELECT * FROM work_items_old; DROP TABLE work_items_old; COMMIT;")
         self.audit_file = self.home / "audit.jsonl"
+        self.policy_sha: str | None = None   # koşan factory-policy commit'i; her audit satırına yazılır
+        self.link()
 
     # --- work item'lar ---------------------------------------------------------------
     def create(self, project: str, repo: str, issue: int, policy_sha: str) -> WorkItem:
@@ -102,11 +129,45 @@ class Store:
         self.audit(wi.id, "orchestrator", "transition", {"from": old, "to": f"{state}/{step}", "reason": reason})
 
     # --- audit log -----------------------------------------------------------------------
+    def link(self) -> None:
+        """Zincire girmemiş satırları (bu sürümden öncekiler) sırayla zincire ekler; hash'i olan satıra dokunmaz."""
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(audit)")}
+        for col in ("policy", "hash"):
+            if col not in have:
+                self.db.execute(f"ALTER TABLE audit ADD COLUMN {col} TEXT")
+        first = self.db.execute("SELECT MIN(seq) FROM audit WHERE hash IS NULL").fetchone()[0]
+        if first is None:
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        prev, new = self.head(first)[1], []
+        for r in self.db.execute("SELECT * FROM audit WHERE seq >= ? ORDER BY seq", (first,)):
+            prev = r["hash"] or row_hash(prev, r)
+            if not r["hash"]:
+                new.append((prev, r["seq"]))
+        self.db.executemany("UPDATE audit SET hash = ? WHERE seq = ?", new)
+        self.db.commit()
+        self.audit(None, "orchestrator", "audit.linked", {"from": first, "rows": len(new)})   # zincirin bu satırlar için ne zaman başladığı görünür
+
+    def head(self, before: int | None = None) -> tuple[int, str]:
+        """Zincirin son halkası: (seq, hash)."""
+        r = self.db.execute("SELECT seq, hash FROM audit WHERE seq < ? ORDER BY seq DESC LIMIT 1", (before or 1 << 62,)).fetchone()
+        return (r["seq"], r["hash"] or "") if r else (0, GENESIS)
+
     def audit(self, work_item: str | None, actor: str, event: str, detail: dict | None = None) -> None:
         rec = {"ts": now(), "work_item": work_item, "actor": actor, "event": event, "detail": detail or {}}
-        self.db.execute("INSERT INTO audit (ts, work_item, actor, event, detail) VALUES (?,?,?,?,?)",
-                        (rec["ts"], work_item, actor, event, json.dumps(rec["detail"], ensure_ascii=False)))
-        self.db.commit()
+        if self.db.in_transaction:
+            self.db.commit()
+        self.db.execute("BEGIN IMMEDIATE")   # CLI de yazar: iki süreç aynı halkaya bağlanamaz
+        try:
+            seq, prev = self.head()
+            row = rec | {"seq": seq + 1, "detail": json.dumps(rec["detail"], ensure_ascii=False), "policy": self.policy_sha}
+            row["hash"] = row_hash(prev, row)
+            self.db.execute("INSERT INTO audit (seq, ts, work_item, actor, event, detail, policy, hash) VALUES (:seq, :ts, :work_item, :actor, :event, :detail, :policy, :hash)", row)
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+        rec |= {"seq": row["seq"], "policy": self.policy_sha, "hash": row["hash"]}
         with open(self.audit_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         print(f"[{rec['ts'][11:19]}] {work_item or '-':30} {actor:14} {event} {json.dumps(rec['detail'], ensure_ascii=False)[:220]}", flush=True)

@@ -15,7 +15,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import container, sessions
+from . import chain, container, sessions
 from .store import WorkItem
 
 ROLE, SLOT = "diagnostician", "diagnosis"     # SLOT: `_running` içindeki yeri; drain ve join onu da bekler
@@ -84,6 +84,8 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
                 hit("error_repeated", r, hashlib.sha256(k[1].encode()).hexdigest()[:12], f"Aynı hata {cfg.get('minutes', 10)} dakikada {len(errors[k])} kez tekrarlandı: {text[:300]}", cause=cause(text))
         elif e == "code.unchanged" and d.get("red"):
             hit("red_not_code", r, r["seq"], f"Kodu yazan agent sorunun kodda olmadığını söyledi, ama bu commit'in `ci`'ı kırmızı: {', '.join(d['red'])}.")
+        elif e == "chain.checked" and not d.get("ok"):
+            hit("chain_gap", r, r["seq"], "Karar zinciri eksik: " + "; ".join(d.get("gaps") or [])[:400])
         elif e == "transition" and d.get("to") == "parked/":
             near = [s for s in out if s["work_item"] == r["work_item"] and when(r["ts"]) - when(s["ts"]) <= timedelta(minutes=15)]
             if not near:   # nedeni zaten uyarı olduysa ikincisi yazılmaz
@@ -162,7 +164,7 @@ class Signals:
     def warn(self) -> None:
         o, now = self.o, datetime.now(timezone.utc)
         since = now - timedelta(minutes=self.cfg.get("window_minutes", 60))
-        q = """SELECT * FROM audit WHERE ts >= ? AND (event IN ('session.finished', 'error', 'code.unchanged')
+        q = """SELECT * FROM audit WHERE ts >= ? AND (event IN ('session.finished', 'error', 'code.unchanged', 'chain.checked')
                OR event = 'transition' AND json_extract(detail, '$.to') = 'parked/') ORDER BY seq"""
         rows = [dict(r) | {"detail": json.loads(r["detail"])} for r in o.store.db.execute(q, (since.isoformat(timespec="seconds"),))]
         waiting, queued = [], []
@@ -282,6 +284,7 @@ class Signals:
         else:
             why = plain(q.get("reason"), 800) if res.ok and q.get("type") == "blocked" and not HIDDEN.search(str(q.get("reason"))) else "teşhis tamamlanamadı"
             body = f"🔎 Uyarının (`{sig['detail']['rule']}`) nedeni bulunamadı: {why}"
-        o.store.audit(wi.id, ROLE, "diagnosis.finished", cost | {"ok": bool(good), "session": res.workspace.name if res.workspace else "", "error": res.error}
+        o.store.audit(wi.id, ROLE, "diagnosis.finished", cost | {"ok": bool(good), "session": res.workspace.name if res.workspace else "", "error": res.error,
+                       "model": o.policy.role(ROLE)["models"][0], "evidence": chain.evidence(res.workspace)}
                       | ({k: q.get(k) for k in ("cause", "where", "confidence", "fix")} if good else {}))
         o.comment(wi.repo, wi.issue, body)

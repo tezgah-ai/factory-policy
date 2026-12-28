@@ -27,11 +27,19 @@ Policy.projects = _pp
 """Testler Docker'a ve ağa dokunmaz; bunları sınayan test kendi sahtesini kurar."""
 import pytest
 
-from orchestrator import container, dependencies
+from orchestrator import container, dependencies, records
+
+ANCHOR_DUE = records.Records.anchor_due
+
+
+def no_network(*a, **k):
+    raise AssertionError("test gerçek GitHub istemcisi kurdu")
 
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
+    monkeypatch.setattr(records, "GitHub", no_network)   # kayıt reposuna operator'ın kimliği yazar: testten ulaşılmamalıdır
+    monkeypatch.setattr(records.Records, "anchor_due", lambda self, minutes: False)
     monkeypatch.setattr(container, "available", lambda: True)
     monkeypatch.setattr(dependencies, "npm_advisories", lambda *a: {})
     monkeypatch.setattr(dependencies, "pypi_advisories", lambda *a: [])

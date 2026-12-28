@@ -38,20 +38,22 @@ from checks import factory_yaml, tests_red
 from checks.ci_runner import failed_tests
 from checks.common.delta import Effect, independent, side_by_side, spec_effect
 from checks.common.github import GitHub, GitHubError
+from checks.common.identity import Identity
 from checks.common.paths import matches
 from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import container, dependencies, evidence, findings, interactions, merges, sessions
+from . import chain, container, dependencies, evidence, findings, interactions, merges, sessions
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
-from .records import Records
+from .records import Records, job_dir
 from .signals import DEPENDS, Signals
-from .store import Store, WorkItem
+from .store import Store, WorkItem, broken
 
 MARK = "<!-- factory:orchestrator -->"
+VIA = re.compile(r"<!-- factory:via ([\w.-]{1,40}) -->")   # onayı insanın hesabıyla bir araç verdiyse review'da bu işaret olur
 ASKED = "❓ **Intent agent'ın soruları var.**"
 SEVERITY = ["low", "medium", "high", "critical"]
 
@@ -103,6 +105,7 @@ class Orchestrator:
         self.board = Board(self)
         self.signals = Signals(self)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
+        self._foreign: set[int] = set()
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
         self._runner_down = False
@@ -118,6 +121,7 @@ class Orchestrator:
         self.gh.around = self.network
         self._running: dict[str, threading.Thread] = {}
         self.policy_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.policy.root, capture_output=True, text=True).stdout.strip()
+        self.store.policy_sha = self.policy_sha or None
 
     # --- yardımcılar ---------------------------------------------------------------------
     def repo(self, full: str) -> Repo:
@@ -224,9 +228,15 @@ class Orchestrator:
         return next((e for e in reversed(events) if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == name), {})
 
     def status(self, repo: str, sha: str, context: str) -> dict | None:
+        """En yeni status. gate-policy'nin sonucunu yalnızca GitHub Actions yazabilir: `statuses: write` taşıyan bir rol App'inin yazdığı sayılmaz."""
+        only_actions = self.as_app and context == self.policy.identity["status_contexts"]["gate_policy"]
         for s in self.gh.paginate(f"repos/{repo}/commits/{sha}/statuses"):
             if s["context"] == context:
-                return s
+                if not only_actions or Identity(self.policy).is_actions(s.get("creator")):
+                    return s
+                if s["id"] not in self._foreign:   # bir kez yazılır
+                    self._foreign.add(s["id"])
+                    self.store.audit(None, "orchestrator", "gate.foreign", {"repo": repo, "sha": sha, "by": (s.get("creator") or {}).get("login"), "state": s["state"]})
         return None
 
     def set_status(self, repo: str, sha: str, context: str, ok: bool, description: str, role: str | None = None) -> None:
@@ -300,14 +310,17 @@ class Orchestrator:
         self.store.save(wi)
         return True
 
-    def merge(self, wi: WorkItem, pr: int, title: str, role: str, full: str | None = None) -> str | None:
-        """PR'ı açan rolün kimliğiyle merge eder (apps modu; F3): orchestrator'ın App'i `contents:write` taşımaz."""
+    def merge(self, wi: WorkItem, pr: int, title: str, head: str, kind: str = "work", full: str | None = None) -> str | None:
+        """Merge'ü hiçbir agent rolünün kullanmadığı bir kimlik yapar (identity.yaml, `merge_identity`): yazan merge etmez. Orchestrator'ın App'i
+        `contents:write` taşımaz. Yalnızca kontrol edilen commit (`head`) merge olur; arada branch değiştiyse GitHub reddeder.
+        kind: spec | work | archive. Satır, dayandığı kayıtları (`basis`) ve gate-policy sonucunu taşır."""
         if self.kill_switch():
             return None
         full = full or wi.repo
+        role = self.policy.identity.get("merge_identity", "archive")
         gh = self.role_gh(role, full)
         try:
-            r = gh.put(f"repos/{full}/pulls/{pr}/merge", {"merge_method": "merge", "commit_title": f"{title} (#{pr})",
+            r = gh.put(f"repos/{full}/pulls/{pr}/merge", {"merge_method": "merge", "sha": head, "commit_title": f"{title} (#{pr})",
                                                                   "commit_message": f"Factory-Work-Item: {wi.id}"})
         except GitHubError as e:
             self.store.audit(wi.id, "orchestrator", "merge.refused", {"repo": full, "pr": pr, "error": str(e)[:300]})
@@ -319,7 +332,7 @@ class Orchestrator:
                 self.store.save(wi)
             return None
         wi.data.pop("merge_refused", None)
-        self.store.audit(wi.id, "orchestrator", "pr.merged", {"repo": full, "pr": pr, "sha": r["sha"]})
+        self.store.audit(wi.id, "orchestrator", "pr.merged", {"repo": full, "pr": pr, "sha": r["sha"]} | self.merge_basis(wi, kind, full, head, role))
         self.observed(wi, full, pr)
         try:
             ref = self.gh.get(f"repos/{full}/pulls/{pr}")["head"]["ref"]
@@ -327,6 +340,29 @@ class Orchestrator:
         except GitHubError:
             pass
         return r["sha"]
+
+    def merge_basis(self, wi: WorkItem, kind: str, full: str, head: str, role: str) -> dict:
+        """Merge satırının dayanakları. PR merge olmuştur: okunamayan bilgi eksik kalır, zincir denetimi onu gösterir."""
+        out = {"kind": kind, "head": head, "by": self.policy.role(role).get("actor") if self.policy.identity.get("mode") == "apps" else "operator"}
+        try:
+            out["basis"] = chain.basis(self.store.audit_rows(wi.id, 1_000_000), kind, full, head, wi.repo)
+            st = self.status(full, head, self.policy.identity["status_contexts"]["gate_policy"]) or {}
+            out["gate"] = {"state": st.get("state"), "by": (st.get("creator") or {}).get("login"), "at": st.get("created_at"), "url": st.get("target_url")}
+            out["factory_yaml"] = self.repo(wi.repo).sha("origin/main:factory.yaml")
+        except Exception as e:
+            out["error"] = f"{type(e).__name__}: {e}"[:200]
+        return out
+
+    def check_chain(self, wi: WorkItem) -> None:
+        """Biten işin karar zinciri tam mı: sonuç audit log'a yazılır, eksik varsa uyarı çıkar (`signals`, chain_gap). İşi tutmaz."""
+        try:
+            gaps = chain.check(self.store.audit_rows(wi.id, 1_000_000), wi, self.approvers()) + [f"hash zinciri: {x}" for x in broken(self.store.db)[:5]]
+            self.store.audit(wi.id, "orchestrator", "chain.checked", {"ok": not gaps, "gaps": gaps[:20]})
+        except Exception as e:
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "check_chain", "error": f"{type(e).__name__}: {e}"[:300]})
+
+    def approvers(self) -> set[str]:
+        return {m["login"] for m in self.policy.humans["roles"]["product"]["members"] if m.get("decides")}
 
     def merged_elsewhere(self, wi: WorkItem, pr: int, full: str | None = None) -> str | None:
         """PR merge olmuşsa merge commit'inin SHA'sı; değilse ya da okunamadıysa None."""
@@ -635,7 +671,7 @@ class Orchestrator:
                 self.comment(wi.repo, wi.issue, f"⚠️ `openspec/changes/{change_id}/` kaldırılamadı: #{pr_no} kontrolleri geçmedi. Bir insan PR'ıyla silinmeden aynı konudaki işler ilerlemez.")
                 self.label(wi.repo, wi.issue, add=["needs:technical"])
                 return self.store.transition(wi, "cancelled", "", "change kaldırılamadı")
-            if not self.merge(wi, pr_no, f"withdraw: {change_id}", "archive"):
+            if not self.merge(wi, pr_no, f"withdraw: {change_id}", sha, "withdraw"):
                 return
         self.store.transition(wi, "cancelled", "", "onaylı change main'den kaldırıldı")
 
@@ -769,8 +805,9 @@ class Orchestrator:
         self._runner_down = False
         if not optional:
             task += wi.data.get("resume_note", "")
+        ref = f"origin/{branch}" if branch and self.policy.role(role)["sees"].get("ref") == "branch" and repo.has_branch(branch) else "origin/main"
         self.store.audit(wi.id, role, "session.started", ({"repo": target} if target else {}) | {
-            "branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"), "runner": lim["runner"], "auth": self.auth_kind()})
+            "commit": repo.sha(ref), "factory_yaml": hub.sha("origin/main:factory.yaml"), "branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"), "runner": lim["runner"], "auth": self.auth_kind()})
         return dict(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role, work_item=wi.id, task=task,
                     inputs=inputs, branch=branch, context=context or [], tests=self.agent_tests(wi, fy, repo.full_name))
 
@@ -780,7 +817,8 @@ class Orchestrator:
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
-                                                           "seconds": res.seconds, "error": res.error, "session": res.workspace.name if res.workspace else "", "total_cost_usd": round(wi.cost_usd, 4)})
+                                                           "seconds": res.seconds, "error": res.error, "session": res.workspace.name if res.workspace else "", "total_cost_usd": round(wi.cost_usd, 4),
+                                                           "model": self.policy.role(role)["models"][0], "evidence": chain.evidence(res.workspace)})
         if res.infra:   # agent hiç çalışamadı ya da çıktısı alınamadı: iş hata saymadan bekler ve yeniden dener
             self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
             self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
@@ -852,6 +890,8 @@ class Orchestrator:
                 if not self.policy.human_roles(user_id=issue["user"]["id"]):
                     continue  # yalnızca rol dosyasındaki insanlar intent açar
                 wi = self.store.create(project_name, full, issue["number"], self.policy_sha)
+                self.store.audit(wi.id, f"human:{issue['user'].get('login')}", "intent.received", {   # issue sonradan düzenlenebilir: işin neyle başladığı kalır
+                    "title": issue.get("title"), "url": issue.get("html_url"), "at": issue.get("created_at"), "body_sha256": hashlib.sha256((issue.get("body") or "").encode()).hexdigest(), "body": (issue.get("body") or "")[:20_000]})
                 self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. " + ("Issue yeniden açıldığı için iş baştan başlıyor; iptalden sonra yazdıklarınız da okunur. " if last else "")
                              + "Intent agent spec'i hazırlıyor.")
 
@@ -1638,10 +1678,10 @@ class Orchestrator:
             self.clear_wait(wi)
             if ok and green:
                 if wi.data.get("approval_audited") != sha:   # merge yeniden denenirse onay bir kez yazılır
-                    self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha})
+                    self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha} | wi.data.get("approval", {}))
                     wi.data["approval_audited"] = sha
                 with self.exclusive():   # aynı capability'deki iki spec art arda merge olmaz
-                    if not self.queued(wi, "spec") and self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", "intent-agent"):
+                    if not self.queued(wi, "spec") and self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", sha, "spec"):
                         self.store.save(wi)
                 return
             lint = self.status(wi.repo, sha, self.policy.identity["status_contexts"]["intent_lint"])
@@ -1666,6 +1706,8 @@ class Orchestrator:
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"], wi.data["approved_sha"] = when, ev["user"]["login"], sha
+                via = VIA.search(body)
+                wi.data["approval"] = {"review": ev.get("id"), "url": ev.get("html_url"), "at": when} | ({"via": via[1]} if via else {})
                 wi.data.setdefault("first_approved", when)
                 wi.data.pop("regate", None)
                 if self.queued(wi, "spec"):
@@ -2436,7 +2478,7 @@ class Orchestrator:
             with self.exclusive():   # güncellik kontrolü ile merge arasına başka işin merge'ü giremez
                 if len(left) == len(order) and (self.notes_due(wi) or self.others_merging(wi) or self.yields(wi) or self.refresh(wi)):
                     return
-                merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
+                merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", head, "work", full)
                 if merged:
                     self.set_pr_field(wi, full, "merge_sha", merged)
                     self.store.save(wi)
@@ -2601,7 +2643,7 @@ class Orchestrator:
             self.comment(wi.repo, pr_no, f"### {'✅' if passed else '❌'} {role}: {v['summary']}\n\n" + (
                 "| Seviye | Kategori | Hedef | Yer | Bulgu |\n| :-- | :-- | :-- | :-- | :-- |\n" + rows if rows else "Bulgu yok.") + f"\n\n<sub>commit `{sha[:7]}`</sub>")
             items = [{k: f[k] for k in ("severity", "category", "target", "path", "line", "summary") if f.get(k) is not None} for f in v["findings"]]
-            self.store.audit(wi.id, role, "verdict", {"sha": sha, "pass": passed, "summary": v["summary"], "findings": len(items), "items": items})
+            self.store.audit(wi.id, role, "verdict", {"sha": sha, "heads": {r: self.pr_field(wi, r, "work_head") for r in order}, "session": res.workspace.name if res.workspace else "", "pass": passed, "summary": v["summary"], "findings": len(items), "items": items})
             wi.data.setdefault("findings", {})[role] = items   # son verdict; iş kapanırken takip issue'suna yazılır
             self.store.save(wi)
             if not passed:
@@ -2734,7 +2776,7 @@ class Orchestrator:
                 if (green and self.retry_gate(wi, pr_no, sha)) or (not green and self.rerun_ci(wi, wi.repo, sha)):
                     return
                 return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.", resume_at="archive_ci")
-            if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", "archive"):
+            if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", sha, "archive"):
                 self.finish(wi)
 
     def archiving(self, wi: WorkItem, repo: Repo) -> bool:
@@ -2781,11 +2823,13 @@ class Orchestrator:
         if self.policy.limits["orchestrator"]["evidence"]:
             wi.data["evidence"] = "pending"
         self.store.transition(wi, "deployed_test", "done", "arşivlendi")
+        self.check_chain(wi)
         self.backup()
         self.label(wi.repo, wi.issue, remove=["needs:product", "needs:technical"])
         self.comment(wi.repo, wi.issue, f"✅ **İş tamamlandı** (`deployed_test`).\n\n- Spec: #{wi.data.get('spec_pr')}\n- Kod ve testler: {self.pr_refs(wi)}\n"
                      f"- Archive: #{wi.data.get('archive_pr')}\n- Test deploy'u: {wi.data.get('deploy_run')}\n"
                      + (f"- Açık reviewer bulguları: #{wi.data['findings_issue']}\n" if wi.data.get("findings_issue") else "") +
+                     (f"- Karar zinciri: [audit kaydı](https://github.com/{self.org}/{rec}/blob/main/{job_dir(wi)}/trace.md) (private; birkaç dakika içinde yazılır)\n" if (rec := self.policy.limits["orchestrator"]["records_repo"]) else "") +
                      f"- Maliyet: {wi.cost_usd:.2f} USD\n\n"
                      "Geri alma yolu: work item PR'ının merge commit'ini revert eden insan PR'ı.")
         self.gh.patch(f"repos/{wi.repo}/issues/{wi.issue}", {"state": "closed", "state_reason": "completed"})
