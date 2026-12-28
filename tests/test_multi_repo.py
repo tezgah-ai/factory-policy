@@ -472,6 +472,30 @@ def test_red_that_is_not_in_the_code_is_retried_once(world, monkeypatch):
     assert len(rows) == 1 and all("zamanlama" in n for n in rows[0]["notes"]) and "no_change" not in wi.data
 
 
+@pytest.mark.parametrize("values,state,accepted", [
+    ({HUB: "green", API: "valid_red", WEB: "valid_red"}, "build", [HUB]),      # korunan davranışın acceptance test'i
+    ({HUB: "green", API: "green", WEB: "green"}, "tests_red", []),             # işin hiç kırmızı testi yok
+    ({HUB: "no_tests", API: "valid_red", WEB: "valid_red"}, "tests_red", []),  # eksik test kabul edilmez
+    ({HUB: "invalid_red", API: "valid_red", WEB: "green"}, "tests_red", [WEB]),
+])
+def test_red_is_required_once_per_work_item(world, monkeypatch, values, state, accepted):
+    o, gh, wi, seen = world
+    wi.step = "ci"
+    heads = {r: f"{i}" * 40 for i, r in enumerate(values)}
+    said = []
+    monkeypatch.setattr(o, "results", lambda *a: {r: (None, None) for r in values})
+    monkeypatch.setattr(o, "classify_repo", lambda w, r, d, fy: {"value": values[r], "reason": "", "tests": []})
+    monkeypatch.setattr(o, "pr_field", lambda w, r, k: heads[r])
+    monkeypatch.setattr(o, "digest", lambda *a: "")
+    monkeypatch.setattr(o, "set_status", lambda r, sha, ctx, ok, d, role=None: said.append((r, sha, ctx, ok)))
+    wi.data["work_head"] = heads[HUB]
+    o.s_tests_red(wi, {})
+    got = o.store.get(wi.id)
+    assert (got.state, got.step) == (state, "")
+    assert said == [(r, heads[r], "tests-red", True) for r in accepted]
+    assert got.data.get("todo", []) == ([] if state == "build" else [r for r in values if values[r] != "valid_red" and r not in accepted])
+
+
 def test_repeated_red_goes_to_test_writer_with_the_coders_reasons(world, monkeypatch):
     o, gh, wi, seen = world
     tasks = idle_coders(monkeypatch)
