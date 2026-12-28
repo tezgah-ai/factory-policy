@@ -16,7 +16,7 @@ from urllib.parse import unquote
 import yaml
 
 from .. import archive_replay
-from ..common.delta import OPS, Effect, main_requirements, scenario_key, spec_effect
+from ..common.delta import independent, OPS, Effect, main_requirements, scenario_key, spec_effect
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
 from ..common.spec import (BRANCH, SCENARIO_ID, SCENARIO_ID_ANY, Change, all_ids_elsewhere, list_changes, main_spec_scenarios,
@@ -162,9 +162,10 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
             if not s.then_lines:
                 add("scenario-then", False, "senaryoda en az bir THEN satırı olmalı", file=f, ref=s.id)
             ids_here.append(s.id)
-        # capability başına tek change; main'deki change'in düzeltmesi bundan muaftır: iki süren iş birbirinin konusuna girerse ikisi de
+        # capability başına tek change; yalnızca ayrı gereksinimler ekleyen iki change yan yana yürür. main'deki change'in düzeltmesi bundan muaftır: iki süren iş birbirinin konusuna girerse ikisi de
         # geçemezdi. Onların sırasını orchestrator tutar.
         others = [] if change_id in list_changes(base_dir) else [c for c in list_changes(base_dir) if c != change_id and (base_dir / "openspec" / "changes" / c / "specs" / cap).is_dir()]
+        others = [c for c in others if not independent((pr_dir / f).read_text(encoding="utf-8"), Change(base_dir, c).read(f"specs/{cap}/spec.md") or "")]
         add("one-change-per-capability", not others, f"`{cap}` capability'sine dokunan arşivlenmemiş başka change var: {others}", file=f)
     _behavior_suspects(res, policy, base_dir, ch, caps, effect)
     dups = sorted({i for i in ids_here if ids_here.count(i) > 1})

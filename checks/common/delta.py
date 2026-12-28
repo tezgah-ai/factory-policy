@@ -69,6 +69,20 @@ def renames(text: str) -> list[tuple[str, str]]:
     return out
 
 
+def independent(a: str, b: str) -> bool:
+    """İki change'in aynı capability'deki delta'ları birbirini beklemeden yürüyebilir mi? Yalnızca ikisi de mevcut capability'ye yeni
+    gereksinim ekliyorsa ve ne ad ne senaryo ID'si kesişiyorsa. Mevcut bir cümleye dokunan ya da capability'yi açan delta sıraya girer."""
+    names, ids = [], []
+    for text in (a, b):
+        d = parse(text)
+        reqs = d.get("ADDED Requirements", {})
+        if set(d) != {"ADDED Requirements"} or not reqs:
+            return False
+        names.append({norm(n) for n in reqs})
+        ids.append({s.id for r in reqs.values() for s in r.scenarios})
+    return not (names[0] & names[1] or ids[0] & ids[1])
+
+
 @dataclass
 class Effect:
     added: list[str] = field(default_factory=list)

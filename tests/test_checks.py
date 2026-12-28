@@ -87,6 +87,15 @@ def test_one_change_per_capability_only_binds_new_changes(tmp_path, running):
     assert ("one-change-per-capability" in failed_rules(res)) is not running
 
 
+def test_separate_additions_to_one_capability_pass_lint(tmp_path):
+    base = H.base_tree(tmp_path / "base")
+    H.write(base, {"openspec/changes/other/specs/greeting/spec.md": "## ADDED Requirements\n\n### Requirement: Uzak kural\nSistem x yapmalıdır (SHALL).\n\n#### Scenario: AC-greeting-900 Uzak\n- **THEN** y\n"})
+    ours = "## ADDED Requirements\n\n### Requirement: Yakın kural\nSistem z yapmalıdır (SHALL).\n\n#### Scenario: AC-greeting-901 Yakın\n- **THEN** z\n"
+    pr = H.spec_pr_tree(tmp_path / "pr")
+    H.write(pr, {f"openspec/changes/{H.CHANGE}/specs/greeting/spec.md": ours})
+    assert "one-change-per-capability" not in failed_rules(intent_lint.run(pr, base, H.CHANGE, BRANCH, P, skip_openspec=True))
+
+
 def test_intent_lint_reused_id(tmp_path):
     res = lint(tmp_path, **{"specs/notes/spec.md": "## ADDED Requirements\n\n### Requirement: Yeni\nX (SHALL).\n\n#### Scenario: AC-notes-001 Tekrar\n- **WHEN** a\n- **THEN** b\n"})
     assert "id-unique" in failed_rules(res)
