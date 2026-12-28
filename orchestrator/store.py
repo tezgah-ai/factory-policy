@@ -81,8 +81,9 @@ class Store:
         return WorkItem(row) if row else None
 
     def project_cost(self, project: str) -> float:
-        """Projenin bütün işlerinin toplam maliyeti (iptal edilenler dahil)."""
-        return self.db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM work_items WHERE project = ?", (project,)).fetchone()[0]
+        """Projenin bütün işlerinin (iptal edilenler dahil) ve teşhislerin toplam maliyeti. Teşhis işin kendi bütçesinden düşmez."""
+        return self.db.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM work_items WHERE project = ?", (project,)).fetchone()[0] + self.db.execute(
+            "SELECT COALESCE(SUM(json_extract(detail, '$.cost_usd')), 0) FROM audit WHERE event IN ('diagnosis.finished', 'diagnosis.failed') AND json_extract(detail, '$.project') = ?", (project,)).fetchone()[0]
 
     def all(self, active_only: bool = False) -> list[WorkItem]:
         q = "SELECT * FROM work_items" + (" WHERE NOT (state = 'cancelled' AND step = '') AND NOT (state = 'deployed_test' AND step = 'done')" if active_only else "") + " ORDER BY created"

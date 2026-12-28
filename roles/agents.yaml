@@ -70,6 +70,14 @@ roles:
     request_types: [done, blocked]
     tools: [Read, Write, Edit, Glob, Grep]
     sees: {ref: main, classes: [spec, archive], main_paths: ["docs/**"]}
+  diagnostician:                     # uyarının nedenini araştırır; App'i yoktur, GitHub'a hiç yazmaz (yorumu orchestrator yazar)
+    app_id: 0
+    actor: "factory-diagnostician[none]"
+    path_class: null
+    gateway: [model, requests, telemetry]
+    request_types: [done, blocked]
+    tools: [Read, Glob, Grep, Write]
+    sees: {ref: branch, classes: [spec, archive, test, code, human], history: false}
 # Agent olmayan fabrika kimlikleri
 components:
   archive:
