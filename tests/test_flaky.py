@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -151,3 +152,33 @@ def test_red_run_repeats_only_the_failed_tests(project, monkeypatch, limit, agai
     s = ci_runner.run_ci(fy, "WI", "c", reports, "b")
     assert Path("kosan.txt").read_text(encoding="utf-8").split() == ["a::b/[c]", "d", "ok", *again]
     assert not s["ok"] and s["acceptance"]["flaky"] == []
+
+
+def test_machines_share_the_tests_and_their_reports_merge(project, monkeypatch, tmp_path):
+    """Her makine kendi payını, içindeki environment'lara bölerek koşar; birleşen rapor bütün testleri bir kez içerir."""
+    fy, reports = project
+    fy["acceptance"]["parallel"] = 2
+    Path("acceptance/test_x.py").write_text(SHARDED, encoding="utf-8")
+    monkeypatch.setattr(ci_runner, "adapter", lambda fy, step, env, *a: {"ok": True, "url": str(tmp_path / "iz.txt")})
+    parts = tmp_path / "parts"
+    for k in (1, 2):
+        s = ci_runner.run_ci(fy, "WI", "c", reports, "b", shard=(k, 2))
+        (reports / "ci-summary.json").write_text(json.dumps(s), encoding="utf-8")
+        shutil.copytree(reports, parts / f"factory-part-{k}")
+        shutil.rmtree(reports)
+        reports.mkdir()
+    assert sorted((tmp_path / "iz.txt").read_text().split()) == [str(n) for n in range(7)]
+    out = tmp_path / "out"
+    s = ci_runner.merge_parts(parts, 2, "acceptance.xml", out)
+    assert s["ok"] and s["preview"]["health"] and len(list(ET.parse(out / "acceptance.xml").getroot().iter("testcase"))) == 7
+    missing = ci_runner.merge_parts(parts, 3, "acceptance.xml", tmp_path / "eksik")
+    assert not missing["ok"] and not missing["preview"]["health"] and not (tmp_path / "eksik" / "acceptance.xml").exists()
+
+
+def test_run_before_the_code_loads_only_the_files_of_the_work_item(project, monkeypatch):
+    fy, reports = project
+    Path("acceptance/test_x.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    Path("acceptance/test_y.py").write_text("def test_b(): pass\n", encoding="utf-8")
+    monkeypatch.setattr(ci_runner, "own_files", lambda acc, wi: ["acceptance/test_y.py"])
+    s = ci_runner.run_ci(fy, "WI", "c", reports, "b", own_only=True)
+    assert s["ok"] and [c.get("name") for c in ET.parse(reports / "acceptance.xml").getroot().iter("testcase")] == ["test_b"]

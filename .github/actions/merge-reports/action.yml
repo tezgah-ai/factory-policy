@@ -1,0 +1,35 @@
+# Testleri makinelere (job'lara) bölünmüş bir koşunun son adımı: `factory-part-*` artifact'lerini tek `factory-reports`'ta birleştirir.
+# Bir parça eksikse ya da başarısızsa bu adım da başarısız olur.
+name: factory-merge-reports
+description: Bölünmüş test koşusunun raporlarını birleştirir
+inputs:
+  count:
+    description: Beklenen parça sayısı
+    required: true
+  require:
+    description: Her parçada bulunması gereken rapor
+    required: false
+    default: acceptance.xml
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: factory-part-*
+        path: .factory-parts
+    - shell: bash
+      env:
+        FACTORY_POLICY_DIR: ${{ github.action_path }}/../../..
+        COUNT: ${{ inputs.count }}
+        REQUIRE: ${{ inputs.require }}
+      run: |
+        python3 -m venv "$RUNNER_TEMP/merge" && "$RUNNER_TEMP/merge/bin/pip" install -q --disable-pip-version-check PyYAML jsonschema
+        PYTHONPATH="$FACTORY_POLICY_DIR" "$RUNNER_TEMP/merge/bin/python" -m checks.ci_runner merge --parts .factory-parts --count "$COUNT" --require "$REQUIRE"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: factory-reports
+        overwrite: true
+        path: reports/
+        if-no-files-found: warn
+        retention-days: 14

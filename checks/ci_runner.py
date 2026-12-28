@@ -7,6 +7,9 @@ Fabrika projenin altyapısını bilmez: test komutları ve deploy adapter'ı fac
 Çıktı: reports/ci-summary.json. Test raporları factory.yaml'daki yollara yazılır; tests-red ilk koşunun
 raporunu okur.
 
+  python -m checks.ci_runner merge   --parts <klasör> --count <n>       # makinelere bölünmüş koşunun raporlarını birleştirir
+
+`--shard k/n` testleri n makineye böler; her makine kendi payını koşar, raporları `merge` modu birleştirir.
 `acceptance.parallel: <n>` verilirse acceptance test'ler n parçaya bölünür; her parça kendi preview environment'ında
 (`<env>`, `<env>-p2`, …) sıralı koşar, yani testler birbirinin verisini görmez. Raporlar tek raporda birleşir.
 
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -83,12 +87,14 @@ def bring_up(fy: dict, env_name: str, work_item: str, commit: str, out_dir: Path
     return True, url, done
 
 
-def acceptance(acc: dict, env: dict, urls: list[str]) -> int:
-    """Acceptance komutunu koşar; birden çok environment varsa testleri aralarında böler ve raporları birleştirir. Çıkış kodu: hepsi başarılıysa 0."""
-    if len(urls) == 1:
+def acceptance(acc: dict, env: dict, urls: list[str], shard: tuple[int, int] = (1, 1)) -> int:
+    """Acceptance komutunu koşar; birden çok environment varsa testleri aralarında böler ve raporları birleştirir. Çıkış kodu: hepsi başarılıysa 0.
+    `shard`: (k, n) testlerin n makineye bölünmüş k'ıncı payı; pay bu makinedeki environment'lara yeniden bölünür."""
+    if len(urls) == 1 and shard[1] == 1:
         return sh(acc["command"], env)
     report, n = Path(acc["report"]), len(urls)
-    parts = [Path(f"{report}.p{k}.xml") for k in range(1, n + 1)]
+    first, total = (shard[0] - 1) * n + 1, shard[1] * n
+    parts = [Path(f"{report}.p{k}.xml") for k in range(first, first + n)]
     logs = [p.with_suffix(".log") for p in parts]
     for p in (report, *parts):
         p.unlink(missing_ok=True)
@@ -96,10 +102,10 @@ def acceptance(acc: dict, env: dict, urls: list[str]) -> int:
     plugins = str((Path(__file__).parent / "evidence").resolve())
     opts = env.get("PYTEST_ADDOPTS", os.environ.get("PYTEST_ADDOPTS", ""))
     with ThreadPoolExecutor(n) as pool:
-        rcs = list(pool.map(lambda k: sh(acc["command"], env | {"PREVIEW_URL": urls[k], "FACTORY_SHARD": f"{k + 1}/{n}", "PYTHONPATH": plugins,
+        rcs = list(pool.map(lambda k: sh(acc["command"], env | {"PREVIEW_URL": urls[k], "FACTORY_SHARD": f"{first + k}/{total}", "PYTHONPATH": plugins,
                                                                 "PYTEST_ADDOPTS": f"{opts} -p factory_shard".strip()}, log=logs[k]), range(n)))
-    for k, log in enumerate(logs, 1):
-        print(f"--- parça {k}/{n} (çıkış kodu {rcs[k - 1]})\n" + log.read_text(encoding="utf-8", errors="replace"), flush=True)
+    for k, log in enumerate(logs):
+        print(f"--- parça {first + k}/{total} (çıkış kodu {rcs[k]})\n" + log.read_text(encoding="utf-8", errors="replace"), flush=True)
     merge_reports(parts, report)
     return next((rc for rc in rcs if rc), 0)   # bir parçada hiç test kalmaması (5) da hatadır: parça sayısı test sayısını aşmamalı
 
@@ -178,7 +184,16 @@ def evidence_env(acc: dict, work_item: str, reports: Path) -> dict[str, str]:
             "PYTEST_ADDOPTS": (os.environ.get("PYTEST_ADDOPTS", "") + " -p factory_evidence").strip()}
 
 
-def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, rerun: bool = True) -> dict:
+def own_files(acc: dict, work_item: str) -> list[str]:
+    """İşin senaryolarını ya da change adını taşıyan acceptance dosyaları. Boş: seçim yapılamaz, bütün testler koşar."""
+    ch = find_change_by_work_item(Path("."), work_item) if work_item and acc.get("tool") == "pytest" else None
+    if ch is None:
+        return []
+    tag = re.compile("|".join([rf"{re.escape(i)}(?!\d)" for i in ch.scenarios()] + [re.escape(ch.id) + "#"]))
+    return sorted(p.as_posix() for p in Path("acceptance").rglob("test_*.py") if tag.search(p.read_text(encoding="utf-8", errors="replace")))
+
+
+def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, rerun: bool = True, shard: tuple[int, int] = (1, 1), own_only: bool = False) -> dict:
     summary: dict = {"schema": "factory/ci-summary@1", "commit": commit, "work_item": work_item, "unit": {}, "preview": {}, "acceptance": {}, "ok": True}
     if branch.endswith("/archive"):
         # Archive PR'ı ürün koduna dokunmaz; preview kurulmaz ve acceptance çalışmaz (F1, R3-M8)
@@ -187,6 +202,8 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
     for name, svc in fy["services"].items():
         if svc.get("repo") and svc["repo"] != fy["spec_home"]:
             continue   # service repo'sunun unit test'leri kendi CI'ında koşar (multi-repo)
+        if shard[0] > 1:
+            continue   # unit test'ler bölünmez, ilk makinede koşar
         rc = sh(svc["test"]["command"])
         summary["unit"][name] = {"rc": rc, "report": svc["test"]["report"]}
         summary["ok"] &= rc == 0
@@ -209,7 +226,13 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
         report = Path(acc["report"])
         env = trace_env({"PREVIEW_URL": urls[0], **evidence_env(acc, work_item, reports)}, reports, 1)
         detail: list[dict] = []
-        rc = acceptance(acc, env, urls)
+        if own_only and (files := own_files(acc, work_item)):
+            names = (reports / "own-files.json").resolve()
+            names.write_text(json.dumps(files), encoding="utf-8")
+            env = env | {"FACTORY_FILES": str(names), "PYTHONPATH": str((Path(__file__).parent / "evidence").resolve()),
+                         "PYTEST_ADDOPTS": f"{env.get('PYTEST_ADDOPTS', os.environ.get('PYTEST_ADDOPTS', ''))} -p factory_files".strip()}
+            summary["selected"] = files
+        rc = acceptance(acc, env, urls, shard)
         flaky: list[str] = []
         if rc != 0 and rerun and report.is_file():
             first = failed_tests(report)
@@ -217,7 +240,7 @@ def run_ci(fy: dict, work_item: str, commit: str, reports: Path, branch: str, re
             shutil.copy(report, keep)
             env = trace_env(env, reports, 2)
             some = only_failed(acc, env, first, reports)
-            rc2 = acceptance(acc, some or env, urls[:1] if some else urls)
+            rc2 = acceptance(acc, some, urls[:1]) if some else acceptance(acc, env, urls, shard)
             second = failed_tests(report)
             shutil.copy(report, report.with_suffix(".rerun.xml"))
             if first is not None and second is not None:
@@ -284,28 +307,77 @@ def run_deploy(fy: dict, env_name: str, commit: str, reports: Path, kill_switch:
     return summary
 
 
+def merge_parts(parts: Path, count: int, require: str, reports: Path) -> dict:
+    """Testleri makinelere bölünmüş bir koşunun raporlarını tek klasörde birleştirir. Her makinenin raporu `parts` altında bir klasördür.
+
+    Aynı adlı XML raporları birleşir, `ci-summary.json` özetlenir, adı çakışan öteki dosyalar klasörünün adını alır.
+    Eksik parça varsa `require` raporu yazılmaz ve environment sağlıksız sayılır: yarım koşu bütün testler koşmuş gibi okunmaz."""
+    dirs = sorted(d for d in parts.iterdir() if d.is_dir()) if parts.is_dir() else []
+    if count == 1 and (parts / require).is_file():
+        dirs = [parts]   # tek artifact alt klasör açılmadan inebilir
+    whole = len(dirs) == count and all((d / require).is_file() for d in dirs)
+    files: dict[str, list[Path]] = {}
+    for d in dirs:
+        for f in sorted(p for p in d.rglob("*") if p.is_file()):
+            files.setdefault(f.relative_to(d).as_posix(), []).append(f)
+    for name, found in files.items():
+        out = reports / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if name == "ci-summary.json" or (name == require and not whole):
+            continue
+        if len(found) == 1:
+            shutil.copy(found[0], out)
+        elif name.endswith(".xml"):
+            merge_reports(found, out)
+        else:
+            for f in found:
+                shutil.copy(f, out.with_name(f"{f.relative_to(parts).parts[0]}-{out.name}"))
+    rows = [json.loads(f.read_text(encoding="utf-8")) for f in files.get("ci-summary.json", [])]
+    summary: dict = {"schema": "factory/ci-summary@1", "parts": count, "ok": whole}
+    if rows:
+        acc = [r.get("acceptance", {}) for r in rows]
+        sick = next((r["preview"] for r in rows if not r.get("preview", {}).get("health")), None)
+        summary = rows[0] | {"parts": count, "ok": whole and all(r["ok"] for r in rows), "unit": {k: v for r in rows for k, v in r.get("unit", {}).items()},
+                             "preview": sick or (rows[0]["preview"] | {"health": whole}),
+                             "acceptance": {"rc": next((a["rc"] for a in acc if a.get("rc")), 0), "report": acc[0].get("report", ""),
+                                            "flaky": sorted({t for a in acc for t in a.get("flaky", [])}), "flaky_detail": [x for a in acc for x in a.get("flaky_detail", [])]}
+                             if not sick else {"skipped": "environment_unavailable"}}
+    return summary
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="ci-runner")
-    ap.add_argument("mode", choices=["ci", "deploy", "holdout"])
+    ap.add_argument("mode", choices=["ci", "deploy", "holdout", "merge"])
     ap.add_argument("--tests", default="", help="holdout modunda testlerin klasörü")
     ap.add_argument("--work-item", default="")
     ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""))
     ap.add_argument("--branch", default=os.environ.get("GITHUB_HEAD_REF", ""))
     ap.add_argument("--no-rerun", action="store_true", help="başarısız acceptance koşusu yeniden çalıştırılmaz")
+    ap.add_argument("--shard", default="1/1", help="testlerin bu makinede koşan payı: <k>/<n>")
+    ap.add_argument("--own-only", action="store_true", help="yalnızca işin senaryolarını taşıyan acceptance dosyaları koşar (kod yazılmadan önceki koşu)")
+    ap.add_argument("--parts", default="", help="merge modunda parça raporlarının klasörü")
+    ap.add_argument("--count", type=int, default=1, help="merge modunda beklenen parça sayısı")
+    ap.add_argument("--require", default="acceptance.xml", help="merge modunda her parçada bulunması gereken rapor")
     ap.add_argument("--env", default="test")
     ap.add_argument("--kill-switch", default=os.environ.get("FACTORY_KILL_SWITCH"))
     a = ap.parse_args(argv)
-    fy = yaml.safe_load(Path("factory.yaml").read_text(encoding="utf-8"))
     reports = Path("reports")
     reports.mkdir(exist_ok=True)
+    if a.mode == "merge":
+        summary = merge_parts(Path(a.parts), a.count, a.require, reports)
+        (reports / "ci-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0 if summary["ok"] else 1
+    fy = yaml.safe_load(Path("factory.yaml").read_text(encoding="utf-8"))
     if a.mode == "ci":
         wi = a.work_item
         if not wi and a.branch.startswith("wi/"):
             wi = a.branch.split("/")[1]
-        summary = run_ci(fy, wi, a.commit, reports, a.branch, not a.no_rerun)
+        k, n = (int(x) for x in a.shard.split("/"))
+        summary = run_ci(fy, wi, a.commit, reports, a.branch, not a.no_rerun, (k, n), a.own_only)
         (reports / "ci-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     elif a.mode == "holdout":
         summary = run_holdout(fy, a.tests, a.work_item, a.commit, reports)
