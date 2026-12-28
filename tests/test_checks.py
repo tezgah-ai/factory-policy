@@ -287,6 +287,19 @@ def test_coverage_missing_line_tag(tmp_path):
     assert failed_rules(res) == ["acceptance-coverage"]
 
 
+@pytest.mark.parametrize("line, ok", [
+    ("+    # dar ekranda kısalır (AC-eski-001)", True),           # mevcut senaryoya atıf
+    ("+    # dar ekranda kısalır (AC-yok-001)", False),           # böyle bir senaryo yok
+    ("+    assert x  # AC-eski-001/1", False),                    # başka senaryonun satır etiketi
+    ('+    record_property("wi", "AC-eski-001")', False)])
+def test_mentioning_an_existing_scenario_is_not_a_tag(tmp_path, line, ok):
+    """conduit-hub#416: test writer'ın yorumdaki atfı sahte etiket sayıldı ve iş park oldu."""
+    cs = [commit("a" * 40, TESTS, role="test-writer")]
+    pr = work_pr(tmp_path, cs, statuses={"factory/verifier": OK()}, patches={"acceptance/greeting/test_greeting.py": line})
+    H.write(pr.base_dir, {"openspec/specs/eski/spec.md": "## Requirements\n\n### Requirement: Eski\nX (SHALL).\n\n#### Scenario: AC-eski-001 Eski\n- **THEN** y\n"})
+    assert ("acceptance-coverage" not in failed_rules(evaluate(pr, P))) is ok
+
+
 def test_acceptance_skip_marker(tmp_path):
     cs = [commit("a" * 40, TESTS, role="test-writer")]
     res = evaluate(work_pr(tmp_path, cs, statuses={"factory/verifier": OK()},

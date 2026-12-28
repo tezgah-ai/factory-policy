@@ -83,7 +83,9 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
                 add(t["test"] in text, f"bağlanan test dosyada bulunamadı: {t['test']}", file=t["file"], ref=tag)
 
     # PR'ın eklediği etiketlerde change'de olmayan ID / görev olamaz
+    # mevcut bir senaryoya yorumda atıf etiket değildir: etiket satır numarası taşır (`AC-x-001/2`) ya da tırnak ya da köşeli ayraç içindedir
     if added_lines:
+        existing = main_spec_scenarios(base_dir)
         tasks = set(change.task_numbers())
         for path, text in added_lines.items():
             for sid in set(re.findall(r"AC-[a-z0-9]+(?:-[a-z0-9]+)*-\d{3}", text)):
@@ -92,7 +94,8 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
                 # main'deki testin satırı değiştiyse etiket yeni değildir; onu `existing-test-changed` gösterir (conduit-hub#97)
                 old = base_dir / path
                 known = old.is_file() and count_tag(old.read_text(encoding="utf-8", errors="replace"), sid) > 0
-                add(sid in scenarios or sid in effect.carried or known, "eklenen etiket change'de olmayan bir senaryo ID'si taşıyor", file=path, ref=sid)
+                mention = sid in existing and not re.search(rf"{re.escape(sid)}/\d|[\"'\[]{re.escape(sid)}(?!\d)", text)
+                add(sid in scenarios or sid in effect.carried or known or mention, "eklenen etiket change'de olmayan bir senaryo ID'si taşıyor", file=path, ref=sid)
             for num in set(re.findall(re.escape(change.id) + r"#(\d+(?:\.\d+)+)", text)):
                 add(num in tasks, "eklenen etiket tasks.md'de olmayan bir görev numarası taşıyor", file=path, ref=f"{change.id}#{num}")
 
