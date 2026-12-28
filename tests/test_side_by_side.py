@@ -5,6 +5,8 @@ import threading
 import time
 from contextlib import nullcontext
 
+import pytest
+
 from orchestrator import sessions
 from orchestrator.__main__ import cmd_drain, cmd_run
 
@@ -82,11 +84,11 @@ def test_failing_job_releases_the_turn(tmp_path, monkeypatch):
     assert not o.turn.locked() and "koptu" in o.store.audit_rows(wi.id)[-1]["detail"]["error"]
 
 
-def spec_branch(tmp_path, wi, cap: str) -> None:
+def spec_branch(tmp_path, wi, cap: str, text: str = "x\n") -> None:
     src = tmp_path / "src" / "conduit-hub"
     git("fetch", "-q", str(tmp_path / "remotes" / f"{HUB}.git"), "main", cwd=src)
     git("checkout", "-q", "-B", "s", "FETCH_HEAD", cwd=src)
-    write(src, {f"openspec/changes/mine/specs/{cap}/spec.md": "x\n"})
+    write(src, {f"openspec/changes/mine/specs/{cap}/spec.md": text})
     git("add", "-A", cwd=src)
     git("commit", "-q", "-m", "spec", cwd=src)
     git("push", "-q", "-f", str(tmp_path / "remotes" / f"{HUB}.git"), f"HEAD:refs/heads/wi/{wi.id}/spec", cwd=src)
@@ -293,6 +295,8 @@ def test_specs_written_at_the_same_time_get_different_scenario_numbers(world, tm
     repo.git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
     wi.data["change_id"] = "add-mine"
     d = "openspec/changes/add-mine"
+    git("checkout", "-q", "main", cwd=src)
+    advance_main(o, tmp_path, HUB, {"openspec/specs/version/spec.md": "#### Scenario: AC-version-001 eski\n"})   # mevcut davranış: numarası korunur
     ws = write(tmp_path / "ws", {f"repo/{d}/specs/version/spec.md": "#### Scenario: AC-version-001 eski\n#### Scenario: AC-version-002 x\n#### Scenario: AC-version-003 y\n#### Scenario: AC-version-004 z\n",
                                  f"repo/{d}/tasks.md": "- [ ] 1.1 (AC-version-002, 004)\n"})
     res = sessions.SessionResult("intent-agent", True, changed=[f"{d}/specs/version/spec.md"], workspace=ws, pr_body="`AC-version-002`–`004` yeni, `AC-version-001` aynı; 200 karakter")
@@ -348,6 +352,7 @@ def refs(o, monkeypatch, main: dict[str, list[str]], branches: dict[str, tuple[s
     monkeypatch.setattr(repo, "sync", lambda: None)
     monkeypatch.setattr(repo, "has_branch", lambda b: b.split("/")[1] in branches)
     monkeypatch.setattr(repo, "files", lambda ref: on_main if ref == "origin/main" else [*on_main, *paths(*branches[ref.split("/")[2]])])
+    monkeypatch.setattr(repo, "git", lambda *a, **k: "")
 
 
 def jobs(o, monkeypatch, *rows):
@@ -447,3 +452,68 @@ def test_yielding_job_neither_merges_nor_reruns_its_tests(world, tmp_path, monke
     o.store.transition(lead, "parked")
     wi = drive(o, wi, {"merged_test"})                        # öncelikli iş yoldan çekilince main bir kez alınır ve iş merge olur
     assert len([r for r in o.store.audit_rows(wi.id) if r["event"] == "branch.refreshed"]) == 1
+
+
+def added(name: str, sid: str, op: str = "ADDED", head: str = "") -> str:
+    return f"{head}## {op} Requirements\n\n### Requirement: {name}\nSistem {name} yapmalıdır (SHALL).\n\n#### Scenario: {sid} {name}\n- **WHEN** x\n- **THEN** y\n"
+
+
+@pytest.mark.parametrize("text, free", [
+    (added("Başka alan", "AC-version-011"), True),
+    (added("Bir alan", "AC-version-011"), False),                                       # aynı ad
+    (added("Başka alan", "AC-version-010"), False),                                     # aynı numara
+    (added("Başka alan", "AC-version-011", "MODIFIED"), False),                         # mevcut kural değişiyor
+    (added("Başka alan", "AC-version-011", head="## Purpose\n\nyeni\n\n"), False),      # capability'yi ikisi de açıyor
+    ("x\n", False)])
+def test_only_separate_additions_to_one_spec_run_side_by_side(world, tmp_path, monkeypatch, text, free):  # noqa: F811
+    """conduit-hub#414, #415, #416: yalnızca veri indirme dosyasına birer alan ekledikleri için sırayla koşuyorlardı."""
+    o, gh, first, seen = world
+    repo = o.repo(HUB)
+    repo.sync()
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{first.data['change_id']}/specs/version/spec.md": added("Bir alan", "AC-version-010")})
+    wi = o.store.create("conduit", HUB, 2, "sha")
+    wi.data["change_id"] = "mine"
+    spec_branch(tmp_path, wi, "version", text)
+    repo.git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+    monkeypatch.setattr(repo, "sync", lambda: None)
+    assert (o.ahead(wi) == {}) is free
+    o.policy.limits["orchestrator"]["parallel_additions"] = False
+    assert o.ahead(wi)
+
+
+def test_archives_that_write_the_same_spec_do_not_overlap(world, tmp_path):  # noqa: F811
+    o, gh, first, seen = world
+    repo = o.repo(HUB)
+    repo.sync()
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{c}/specs/{cap}/spec.md": "x\n" for c, cap in (("mine", "version"), ("far", "baska"))})
+    mine, far = (o.store.create("conduit", HUB, n, "sha") for n in (2, 3))
+    mine.data["change_id"], far.data["change_id"] = "mine", "far"
+    first.state, first.step = "deployed_test", "archive_ci"
+    o.store.save(first)
+    assert o.archiving(mine, repo) and not o.archiving(far, repo)
+    first.step = "done"
+    o.store.save(first)
+    assert not o.archiving(mine, repo)
+    for w in (first, mine):              # ikisi birden hazır: yalnızca biri bekler
+        w.state, w.step = "deployed_test", "archive"
+        o.store.save(w)
+    assert sorted([o.archiving(first, repo), o.archiving(mine, repo)]) == [False, True]
+
+
+def test_number_chosen_but_not_pushed_yet_is_taken(world, tmp_path):  # noqa: F811
+    """conduit-hub#414 ile #416 bir saniye arayla yazıldı, ikisi de AC-data-export-020'yi aldı."""
+    o, gh, first, seen = world
+    repo = o.repo(HUB)
+    repo.sync()
+
+    def write_spec(n: int, change: str, sid: str) -> str:
+        wi = o.store.create("conduit", HUB, n, "sha")
+        wi.data["change_id"] = change
+        f = f"openspec/changes/{change}/specs/notes/spec.md"
+        ws = write(tmp_path / change, {f"repo/{f}": added(change, sid)})
+        o.free_numbers(wi, repo, sessions.SessionResult("intent-agent", True, changed=[f], workspace=ws))
+        return (ws / "repo" / f).read_text(encoding="utf-8")
+    assert "AC-notes-020" in write_spec(2, "bir", "AC-notes-020")
+    assert "AC-notes-021" in write_spec(3, "iki", "AC-notes-020")
+    advance_main(o, tmp_path, HUB, {"openspec/changes/uc/specs/notes/spec.md": added("uc", "AC-notes-030")})   # main'deki başka change
+    assert "AC-notes-031" in write_spec(4, "dort", "AC-notes-030")

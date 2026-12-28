@@ -36,7 +36,7 @@ import yaml
 
 from checks import factory_yaml, tests_red
 from checks.ci_runner import failed_tests
-from checks.common.delta import Effect, side_by_side, spec_effect
+from checks.common.delta import Effect, independent, side_by_side, spec_effect
 from checks.common.github import GitHub, GitHubError
 from checks.common.paths import matches
 from checks.common.policy import Policy
@@ -1083,12 +1083,25 @@ class Orchestrator:
         return out
 
     def ahead(self, wi: WorkItem) -> dict[str, str]:
-        """Bu işin spec'iyle aynı capability'ye dokunan, main'deki arşivlenmemiş change'ler: {change: capability}."""
+        """Bu işin beklemesi gereken change'ler: {change: capability}. Aynı capability'ye dokunan, main'deki arşivlenmemiş change'ler ve sırada önde
+        olan işler; ikisi de yalnızca ayrı gereksinimler ekliyorsa beklenmez (conduit-hub#414)."""
         repo = self.repo(wi.repo)
         repo.sync()
         touched = re.compile(r"openspec/changes/([^/]+)/specs/([^/]+)/")
         mine = {m[2] for f in repo.files(f"origin/wi/{wi.id}/spec") if (m := touched.match(f)) and m[1] == wi.data["change_id"]}
-        out = {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
+        additions = self.policy.limits["orchestrator"].get("parallel_additions", False)
+
+        def clash(ref: str, change: str, caps: set[str]) -> str:
+            """Bu işin beklemesini gerektiren ilk ortak capability; yoksa boş."""
+            def delta(r: str, c: str, cap: str) -> str:
+                return repo.git("show", f"{r}:openspec/changes/{c}/specs/{cap}/spec.md", check=False)
+            return next((cap for cap in sorted(caps & mine) if not (additions and independent(
+                delta(f"origin/wi/{wi.id}/spec", wi.data["change_id"], cap), delta(ref, change, cap)))), "")
+        there: dict[str, set[str]] = {}
+        for f in repo.files("origin/main"):
+            if (m := touched.match(f)) and m[1] != wi.data["change_id"]:
+                there.setdefault(m[1], set()).add(m[2])
+        out = {c: cap for c, caps in there.items() if (cap := clash("origin/main", c, caps))}
         # sıraya girmiş ya da onaylanmış iş, spec'i eskise ya da düzeltme istense de sırasını kaybetmez (conduit-hub#246); onayı uzun süre gelmezse sıra geçer
         hold = self.policy.limits["orchestrator"]["queue_hold_minutes"] * 60
         for w in self.siblings(wi):
@@ -1101,8 +1114,8 @@ class Orchestrator:
                 continue
             if w.step == "waiting_answer" or ((w.state, w.step) == ("spec", "") and time.time() - w.data.get("spec_ready", 0) > hold):
                 continue
-            if both := sorted({m[2] for f in repo.files(f"origin/{branch}") if (m := touched.match(f)) and m[1] == w.data.get("change_id")} & mine):
-                out.setdefault(w.data["change_id"], both[0])
+            if cap := clash(f"origin/{branch}", w.data.get("change_id"), {m[2] for f in repo.files(f"origin/{branch}") if (m := touched.match(f)) and m[1] == w.data.get("change_id")}):
+                out.setdefault(w.data["change_id"], cap)
         return out
 
     # --- depends_on: agent önerir, insan spec onayıyla karar verir, burası yalnızca uygular ---
@@ -1397,7 +1410,8 @@ class Orchestrator:
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()
-        self.free_numbers(wi, repo, res)
+        with self.exclusive():
+            self.free_numbers(wi, repo, res)
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
@@ -1473,12 +1487,15 @@ class Orchestrator:
     def free_numbers(self, wi: WorkItem, repo: Repo, res: sessions.SessionResult) -> None:
         """Aynı anda yazılan iki spec aynı senaryo numarasını seçebilir; ilki merge olunca ötekinin onayı yalnızca numara yüzünden düşerdi.
         Çakışan capability'de bu change'in yeni senaryoları, süren işlerin ve main'in son numarasından sonrasına kaydırılır."""
-        def at(ref: str, path: str) -> set[str]:
-            return set(re.findall(r"AC-[a-z0-9-]+-\d{3}(?!\d)", repo.git("grep", "-hE", "AC-[a-z0-9-]+-[0-9]{3}", ref, "--", path, check=False)))
+        def at(ref: str, *paths: str) -> set[str]:
+            return set(re.findall(r"AC-[a-z0-9-]+-\d{3}(?!\d)", repo.git("grep", "-hE", "AC-[a-z0-9-]+-[0-9]{3}", ref, "--", *paths, check=False)))
         root = res.workspace / "repo" / "openspec" / "changes" / wi.data["change_id"]
         files = [p for p in root.rglob("*") if p.is_file()]
-        main, held = at("origin/main", "openspec/"), set()
+        own = f"openspec/changes/{wi.data['change_id']}"
+        main = at("origin/main", "openspec/specs", "openspec/changes/archive", own)   # kendi onaylı numaraları değişmez
+        held = at("origin/main", "openspec/changes", ":(exclude)openspec/changes/archive", f":(exclude){own}")
         for w in self.siblings(wi):
+            held |= set(w.data.get("new_ids", []))   # seçilmiş ama henüz push edilmemiş numaralar
             if w.data.get("change_id") and repo.has_branch(f"wi/{w.id}/spec"):
                 held |= at(f"origin/wi/{w.id}/spec", f"openspec/changes/{w.data['change_id']}/specs/")
         held -= main
@@ -1487,6 +1504,8 @@ class Orchestrator:
         for cap in {i[:-4] for i in mine & held}:
             start = max(int(i[-3:]) for i in main | held if i[:-4] == cap)
             new |= {i: f"{cap}-{start + n:03d}" for n, i in enumerate(sorted(i for i in mine if i[:-4] == cap), 1)}
+        wi.data["new_ids"] = sorted(new.get(i, i) for i in mine)
+        self.store.save(wi)
         if not new:
             return
 
@@ -2597,6 +2616,8 @@ class Orchestrator:
             change_id = wi.data["change_id"]
             if change_id not in list_changes(self.change(wi)[0]):
                 return self.finish(wi)
+            if self.archiving(wi, repo):
+                return self.store.save(wi)
             e = self.effect(wi)   # arşivden sonra change'in main'deki spec'e etkisi okunamaz
             wi.data["own_scenarios"] = {i: e.new[i].title for i in e.own}
             cli = self.policy.versions["openspec"]
@@ -2641,6 +2662,15 @@ class Orchestrator:
                 return self.park(wi, f"archive PR'ı kontrolleri geçemedi (#{pr_no}). Ürün test environment'ta çalışıyor; yalnızca arşiv adımı kaldı.", resume_at="archive_ci")
             if self.merge(wi, pr_no, f"archive: {wi.data['change_id']}", "archive"):
                 self.finish(wi)
+
+    def archiving(self, wi: WorkItem, repo: Repo) -> bool:
+        """Aynı capability'ye yazan başka bir archive PR'ı sürüyor mu? İkisi aynı spec dosyasını değiştirir; ikincisi güncel main'den üretilir."""
+        def caps(change: str) -> set[str]:
+            root = f"openspec/changes/{change}/specs/"
+            return {f[len(root):].split("/")[0] for f in repo.files("origin/main") if f.startswith(root)}
+        mine = caps(wi.data["change_id"])
+        return any(w.state == "deployed_test" and (w.step == "archive_ci" or (w.step == "archive" and w.id < wi.id)) and caps(w.data.get("change_id", "")) & mine
+                   for w in self.siblings(wi))
 
     def track_findings(self, wi: WorkItem) -> None:
         """Son verdict'lerin işi tutmayan bulgularını hub'da iş başına bir issue'ya yazar. Hata işin kapanmasını tutmaz."""
