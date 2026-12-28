@@ -950,6 +950,36 @@ def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(wo
     assert not {"rejected", "after_tests", "objection"} & set(wi.data)
 
 
+@pytest.mark.parametrize("severity", ["low", "medium"])
+def test_test_finding_is_fixed_in_its_own_repo(world, monkeypatch, severity):
+    """conduit-hub#341: hub'daki zayıf test için `low` notun geçtiği web'e session açıldı; "burada iş yok" cevabı hub'ın düzeltmesini iptal etti."""
+    o, gh, wi, seen = world
+    real, reviews, fixes = sessions.run_agent, [], []
+    bad = {"schema": "factory/review-findings@1", "verdict": "fail", "summary": "zayıf", "findings": [
+        {"id": "V1", "severity": "high", "category": "fidelity", "target": "test", "path": "acceptance/version/test_version.py", "summary": "zayıf test"},
+        {"id": "V2", "severity": severity, "category": "green_on_main", "target": "test", "path": "conduit-api/tests/test_v.py", "summary": "kabul edildi"}]}
+
+    def agent(ws, prompt, r, pol, home):
+        out = real(ws, prompt, r, pol, home)
+        if prompt.startswith("# Rol: verifier"):
+            reviews.append(prompt)
+            if len(reviews) == 1:
+                (ws / "outbox" / "verdict.json").write_text(json.dumps(bad), encoding="utf-8")
+        elif "Verifier ya da code reviewer testleri" in prompt:
+            hub = (ws / "repo" / "acceptance").is_dir()
+            fixes.append(hub)
+            if hub:
+                (ws / "repo" / "acceptance" / "version" / "test_version.py").write_text('def test_v(page): record_property("wi", "AC-version-001")  # güçlü\n', encoding="utf-8")
+            else:
+                (ws / "outbox" / "request.json").write_text(json.dumps({"type": "blocked", "reason": "burada iş yok"}), encoding="utf-8")
+        return out
+    monkeypatch.setattr(sessions, "run_agent", agent)
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert sorted(fixes) == ([True] if severity == "low" else [False, True]) and len(reviews) == 2
+    assert "güçlü" in o.repo(HUB).git("show", o.pr_field(wi, HUB, "work_head") + ":acceptance/version/test_version.py") and "tests_fixed" not in wi.data
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_code_reviewer_gets_the_screens_and_a_broken_report_does_not_stop_the_review(world, monkeypatch, broken):
     o, gh, wi, seen = world

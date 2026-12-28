@@ -2216,11 +2216,17 @@ class Orchestrator:
                 # test writer bulguya katılmıyor: gerekçesi reviewer'a bir kez gider; yine reddederse `verify_test_fix` sınırı işi park eder
                 why = str(res.request.get("reason") or res.request.get("summary") or "(neden yazılmadı)")
                 self.store.audit(wi.id, "test-writer", "finding.disputed", {"repo": full, "reason": why[:600]})
+                if len(todo) > 1:   # "bu repoda iş yok" öteki reponun düzeltmesini iptal etmez
+                    wi.data["objection"] = why
+                    todo.pop(0)
+                    return self.store.save(wi)
                 self.clear_wait(wi)
                 if then := wi.data.pop("after_tests", None):   # aynı ret kodu da hedefliyordu: önce kod düzelir, itiraz sonraki incelemeye kalır
                     wi.data.update(then, objection=why)
                     return self.store.transition(wi, "build", "", "test writer test bulgusuna katılmadı, kod coder'da")
                 wi.data.update(objection=why, feedback="", todo=[])
+                if wi.data.pop("tests_fixed", None):   # öteki reponun testi bu turda değişti: önce CI
+                    return self.store.transition(wi, "build", "ci", "testlerin bir bölümü düzeltildi, kalan bulguya itiraz var")
                 return self.store.transition(wi, "verify", "", "test writer bulguya katılmadı, gerekçesiyle yeniden inceleniyor")
             if res.request["type"] != "done" or res.violations or (unchanged and not wi.data.get("spec_amended")):
                 return self.park(wi, "test düzeltme turu sonuçsuz: " + (", ".join(res.violations) or json.dumps(res.request, ensure_ascii=False)[:600] or "değişiklik yok"))
@@ -2232,7 +2238,9 @@ class Orchestrator:
                 wi.data["tests_moved"] = isinstance(wi.data.get("spec_amended"), str)
             todo.pop(0)
             if todo:
+                wi.data["tests_fixed"] = wi.data.get("tests_fixed") or not unchanged
                 return self.store.save(wi)
+            wi.data.pop("tests_fixed", None)
             wi.data["feedback"] = ""
             amended = wi.data.pop("spec_amended", None)
             changed = wi.data.pop("test_change", None)
@@ -2334,6 +2342,10 @@ class Orchestrator:
             return "\n\n".join(f"### {role} reddetti: {v['summary']}\n" + "\n".join(
                 f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in rows)
                 for role, v in failures if (rows := [f for f in v["findings"] if target in ("", f.get("target", "code"))]) or not target)
+
+        def blocking(findings) -> list[str]:   # `low` bulgu düzeltme istemez: yalnızca onun geçtiği repoya session açılmaz (conduit-hub#341)
+            rows = list(findings)
+            return [f.get("path", "") for f in rows if f["severity"] != "low"] or [f.get("path", "") for f in rows]
         fb = wi.data["rejected"] = told()
         targets = {f.get("target", "code") for _, v in failures for f in v["findings"]}
         if targets == {"test"}:
@@ -2342,7 +2354,7 @@ class Orchestrator:
                 return self.park(wi, "bulgular yalnızca testleri hedefliyor ve test düzeltme turu sınırı doldu (`rounds.verify_test_fix`):\n\n" + fb)
             rounds["verify_test_fix"] = rounds.get("verify_test_fix", 0) + 1
             wi.data["feedback"] = fb
-            wi.data["todo"] = self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"]])
+            wi.data["todo"] = self.targets(wi, blocking(f for _, v in failures for f in v["findings"]))
             return self.store.transition(wi, "verify", "test_fix", "verify reddi yalnızca testleri hedefliyor")
         hit = self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "code"])
         wi.data["todo"] = [r for r in hit if r in self.code_repos(wi)] or list(self.code_repos(wi))
@@ -2350,7 +2362,7 @@ class Orchestrator:
             return
         if "test" in targets:   # test bulgusunu coder gideremez: önce test writer, sonra coder (conduit-hub#203'te zayıf test böyle merge oldu)
             wi.data["after_tests"] = {"todo": list(wi.data["todo"]), "feedback": told("code") + "\n\nTest bulguları ayrıca test writer'a gitti; testler bu turda değişmiş olabilir."}
-            wi.data.update(feedback=told("test"), todo=self.targets(wi, [f.get("path", "") for _, v in failures for f in v["findings"] if f.get("target", "code") == "test"]))
+            wi.data.update(feedback=told("test"), todo=self.targets(wi, blocking(f for _, v in failures for f in v["findings"] if f.get("target", "code") == "test")))
             return self.store.transition(wi, "verify", "test_fix", "verify reddi testleri ve kodu hedefliyor, önce testler")
         self.store.transition(wi, "build", "", "verify reddi")
 
