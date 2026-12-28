@@ -1010,6 +1010,8 @@ class Orchestrator:
             step = "archive_ci" if wi.data.get("archive_pr") else "archive"
         if state == "build" and not step and "only_acceptance" in wi.data and "<<<<<<<" not in wi.data.get("feedback", ""):   # kod yazılmıştı: önce güncel main ile yeniden koşulur, eski geri bildirimle coder çalışmaz
             step = "ci"
+        if state == "tests_red" and not step and wi.data.get("pr_set") and all(self.pr_field(wi, r, "work_head") for r in wi.data["pr_set"]):
+            step = "ci"   # bütün repoların testleri yazılmıştı: önce yeniden ölçülür, eski geri bildirimle test writer çalışmaz (conduit-hub#444)
         if step in ("lint", "gate", "archive_ci"):
             wi.data["regate"] = True
         # spec'te önce park sırasında yazılmış `/revise` okunur; yoksa s_spec kontrolü yeniden ister
