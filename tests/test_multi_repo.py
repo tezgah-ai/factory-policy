@@ -1158,3 +1158,34 @@ def test_gate_rejecting_only_test_labels_goes_to_the_test_writer(world, failed, 
         assert wi.data["todo"] == [HUB] and "acceptance-coverage" in wi.data["feedback"] and "merge-order" not in wi.data["feedback"]
         wi.data["rounds"]["verify_test_fix"] = o.policy.limits["rounds"]["verify_test_fix"]
         assert not o.gate_to_tests(wi, HUB, report)      # tur sınırı dolunca park
+
+
+def test_settled_conflicts_skip_the_agents(world, tmp_path):
+    """Koşu 5: yan yana koşan işler her merge'den sonra coder'a dönüyordu. Çözülen satırlar ayrı commit'tir ve sahibi olan rolü taşır."""
+    o, gh, wi, seen = world
+    m = lambda rev, down: f'revision = "{rev}"\ndown_revision = "{down}"\n'  # noqa: E731
+    first = 'revision = "0001"\ndown_revision = None\n'
+    wi = drive(o, wi, {"verify"})
+    advance_main(o, tmp_path, API, {"src/m.py": "import a, c\n", "tests/liste.py": "X = [\n]\n", "migrations/versions/0001_a.py": first})
+    o.refresh(wi)
+    wi = drive(o, o.store.get(wi.id), {"verify"})
+    repo, branch = o.repo(API), f"wi/{wi.id}/work"
+    who = ("factory coder", "x@x")
+
+    def mine(wt):
+        for f, text in {"src/m.py": "import a, c, d\n", "tests/liste.py": 'X = [\n    "is",\n]\n', "migrations/versions/0002_is.py": m("0002", "0001")}.items():
+            (wt / f).parent.mkdir(parents=True, exist_ok=True)
+            (wt / f).write_text(text, encoding="utf-8")   # `advance_main` ile aynı satır sonu
+    o.set_pr_field(wi, API, "work_head", repo.commit_and_push(branch, "origin/main", mine, "iş", who))
+    advance_main(o, tmp_path, API, {"src/m.py": "import a, b, c\n", "tests/liste.py": 'X = [\n    "main",\n]\n', "migrations/versions/0002_main.py": m("0002", "0001")})
+    before = len(seen)
+    assert o.refresh(wi) is True and (wi.state, wi.step) == ("build", "ci") and len(seen) == before
+    head = o.pr_field(wi, API, "work_head")
+    show = lambda f: repo.git("show", f"{head}:{f}")  # noqa: E731
+    assert show("src/m.py") == "import a, b, c, d\n" and show("tests/liste.py") == 'X = [\n    "main",\n    "is",\n]\n'
+    assert show("migrations/versions/0003_is.py") == m("0003", "0002") and "migrations/versions/0002_is.py" not in repo.files(head)
+    log = [(repo.git("log", "-1", "--format=%(trailers:key=Factory-Role,valueonly)", c).strip(), sorted(repo.git("diff", "--name-only", "--no-renames", f"{c}^", c).split()))
+           for c in (f"{head}^", head)]
+    assert log == [("coder", ["migrations/versions/0002_is.py", "migrations/versions/0003_is.py", "src/m.py"]), ("test-writer", ["tests/liste.py"])]
+    row = [r for r in o.store.audit_rows(wi.id, 500) if r["event"] == "branch.refreshed"][-1]
+    assert "renumbered" in str(row["detail"]) and "0003_is.py" in str(row["detail"])
