@@ -11,7 +11,7 @@ from orchestrator.__main__ import cmd_drain, cmd_run
 from orchestrator.machine import ASKED, MARK
 
 from .helpers import OPERATOR, write
-from .test_multi_repo import API, HUB, advance_main, git, world  # noqa: F401
+from .test_multi_repo import API, HUB, advance_main, drive, git, world  # noqa: F401
 from .test_orchestrator import FakeGH, orch
 from .test_resume import SHA, start
 
@@ -337,3 +337,106 @@ def test_approved_spec_is_rewritten_only_if_the_awaited_job_changed_a_rule(world
         advance_main(o, tmp_path, HUB, files)
         fetch()
         assert o.rules_changed(wi, repo) is expected
+
+
+def refs(o, monkeypatch, main: dict[str, list[str]], branches: dict[str, tuple[str, list[str]]]) -> None:
+    """Hub'ın git'i yerine geçer: `main` {change: capability'ler}, `branches` {iş: (change, capability'ler)}."""
+    def paths(change, caps):
+        return [f"openspec/changes/{change}/specs/{c}/spec.md" for c in caps]
+    repo = o.repo(HUB)
+    on_main = [f for ch, caps in main.items() for f in paths(ch, caps)]
+    monkeypatch.setattr(repo, "sync", lambda: None)
+    monkeypatch.setattr(repo, "has_branch", lambda b: b.split("/")[1] in branches)
+    monkeypatch.setattr(repo, "files", lambda ref: on_main if ref == "origin/main" else [*on_main, *paths(*branches[ref.split("/")[2]])])
+
+
+def jobs(o, monkeypatch, *rows):
+    said = []
+    monkeypatch.setattr(o, "comment", lambda repo, n, body: said.append((n, body)))
+    monkeypatch.setattr(o, "label", lambda *a, **k: None)
+    out = []
+    for n, state, step, data in rows:
+        w = o.store.create("conduit", HUB, n, "sha")
+        w.data.update(change_id=f"c{n}", **data)
+        o.store.transition(w, state, step)
+        out.append(w)
+    return out, said
+
+
+def test_running_jobs_that_wait_for_each_other_are_ordered_by_approval(world, monkeypatch):  # noqa: F811
+    """Koşu 3: süren iki işin spec düzeltmesi birbirinin konusuna girerse ikisi de süresiz beklerdi. Üçlü döngü de çözülür."""
+    o = world[0]
+    (a, b, c), said = jobs(o, monkeypatch, *((n, "spec", "queued", {"first_approved": f"2026-01-0{n}T00:00:00Z", "amend": {}}) for n in (2, 3, 4)))
+    main = {"c2": ["menu"], "c3": ["makale"], "c4": ["profil"]}
+    refs(o, monkeypatch, main, {a.id: ("c2", ["menu", "makale"]), b.id: ("c3", ["makale", "profil"]), c.id: ("c4", ["profil", "menu"])})
+    assert o.queued(b, "spec") and o.queued(c, "spec")
+    assert not said                                   # sırada bekleyen iki iş yeni bir şey öğrenmedi
+    for _ in range(2):
+        assert not o.queued(a, "spec")
+    assert len(said) == 1 and said[0][0] == 2 and "#3" in said[0][1]
+    assert [r["detail"]["changes"] for r in o.store.audit_rows(a.id) if r["event"] == "queue.loop_broken"] == [["c3", "c4"]]
+    # döngü dışındaki bir iş de önündeyse öndeki iş onu yine bekler
+    refs(o, monkeypatch, main | {"baska": ["makale"]}, {a.id: ("c2", ["menu", "makale"]), b.id: ("c3", ["makale", "profil"]), c.id: ("c4", ["profil", "menu"])})
+    assert o.queued(a, "spec") and a.data["waits_for"] == ["baska"]
+
+
+def test_queued_job_keeps_its_place_when_a_fix_is_requested(world, monkeypatch):  # noqa: F811
+    """conduit-hub#246: 160 dakika bekleyen işin spec'ine düzeltme istendi, o sırada onaylanan küçük iş öne geçti."""
+    o = world[0]
+    (big, small), _ = jobs(o, monkeypatch, (2, "intent", "lint", {}), (3, "intent", "lint", {}))
+    both = {big.id: ("c2", ["makale"]), small.id: ("c3", ["makale"])}
+    refs(o, monkeypatch, {"suren": ["makale"]}, both)
+    assert o.queued(big, "intent")
+    big.data["queued_at"] = "2026-01-01T00:00:00Z"
+    o.store.save(big)
+    assert o.queued(small, "intent") and set(small.data["waits_for"]) == {"suren", "c2"}
+    refs(o, monkeypatch, {}, both)                    # süren iş bitti
+    assert not o.queued(big, "intent")
+    o.store.transition(big, "intent", "", "düzeltme istendi")
+    small.data["first_approved"] = "2026-01-02T00:00:00Z"
+    assert o.queued(small, "spec")
+    big.data["spec_ready"] = time.time() - 121 * 60   # onayı uzun süre gelmedi: sıra geçer
+    o.store.transition(big, "spec", "")
+    assert not o.queued(small, "spec")
+
+
+def test_running_job_does_not_wait_for_one_that_has_not_started(world, monkeypatch):  # noqa: F811
+    o = world[0]
+    (new, running), _ = jobs(o, monkeypatch, (2, "intent", "queued", {"queued_at": "2026-01-01T00:00:00Z"}), (3, "spec", "", {"first_approved": "2026-01-02T00:00:00Z", "amend": {}}))
+    refs(o, monkeypatch, {"c3": ["menu"]}, {new.id: ("c2", ["menu", "makale"]), running.id: ("c3", ["menu", "makale"])})
+    assert o.queued(new, "intent") and not o.queued(running, "spec")
+
+
+def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F811
+    """conduit-hub#250: üç işi bekletiyordu; öteki işler merge oldukça sekiz kez main aldı."""
+    o = world[0]
+    (lead, plain, q1, q2), said = jobs(o, monkeypatch, (2, "build", "ci", {}), (3, "verify", "gate", {}), (4, "intent", "queued", {"waits_for": ["c2"]}), (5, "intent", "queued", {"waits_for": ["c4"]}))
+    assert (o.holding(lead), o.holding(plain)) == (2, 0)      # dolaylı bekleyen de sayılır
+    assert o.yields(plain) and o.yields(plain) and not o.yields(lead)
+    assert len(said) == 1 and said[0][0] == 3 and "#2" in said[0][1]
+    o.store.transition(lead, "build", "")                     # kodu yeniden yazılıyor: bitmeye yakın değil
+    assert not o.yields(plain)
+    o.store.transition(lead, "verify", "holdout")
+    assert o.yields(plain)
+    plain.data["yielded"][lead.id] -= 31 * 60
+    assert not o.yields(plain)
+    plain.data.pop("yielded")
+    o.policy.limits["orchestrator"]["merge_yield_minutes"] = 0
+    assert not o.yields(plain)
+    o.policy.limits["orchestrator"]["merge_yield_minutes"] = 30
+    q1.data["waits_for"] = ["c3"]                             # eşit ya da daha çok bekleten iş beklemez
+    o.store.save(q1)
+    assert not o.yields(plain)
+
+
+def test_yielding_job_neither_merges_nor_reruns_its_tests(world, tmp_path, monkeypatch):  # noqa: F811
+    o, gh, wi, _ = world
+    wi = drive(o, wi, {"verify"})
+    (lead, _), _ = jobs(o, monkeypatch, (2, "verify", "gate", {}), (3, "intent", "queued", {"waits_for": ["c2"]}))
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    head = o.pr_field(wi, API, "work_head")
+    o.advance(wi)
+    assert o.store.get(wi.id).state == "verify" and o.pr_field(wi, API, "work_head") == head
+    o.store.transition(lead, "parked")
+    wi = drive(o, wi, {"merged_test"})                        # öncelikli iş yoldan çekilince main bir kez alınır ve iş merge olur
+    assert len([r for r in o.store.audit_rows(wi.id) if r["event"] == "branch.refreshed"]) == 1

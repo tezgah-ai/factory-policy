@@ -78,6 +78,15 @@ def test_intent_lint_unknown_section_rejected(tmp_path):
     assert failed_rules(res) == ["delta-sections"]
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_one_change_per_capability_only_binds_new_changes(tmp_path, running):
+    """Main'deki change'in düzeltmesi öteki süren işin konusuna girebilir: yoksa birbirini bekleyen iki iş hiç bitmez (koşu 3)."""
+    base = H.base_tree(tmp_path / "base")
+    H.write(base, {"openspec/changes/other/specs/greeting/spec.md": H.DELTA} | (H.change_files() if running else {}))
+    res = intent_lint.run(H.spec_pr_tree(tmp_path / "pr"), base, H.CHANGE, BRANCH, P, skip_openspec=True)
+    assert ("one-change-per-capability" in failed_rules(res)) is not running
+
+
 def test_intent_lint_reused_id(tmp_path):
     res = lint(tmp_path, **{"specs/notes/spec.md": "## ADDED Requirements\n\n### Requirement: Yeni\nX (SHALL).\n\n#### Scenario: AC-notes-001 Tekrar\n- **WHEN** a\n- **THEN** b\n"})
     assert "id-unique" in failed_rules(res)

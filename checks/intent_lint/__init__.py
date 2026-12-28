@@ -162,8 +162,9 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
             if not s.then_lines:
                 add("scenario-then", False, "senaryoda en az bir THEN satırı olmalı", file=f, ref=s.id)
             ids_here.append(s.id)
-        # capability başına tek change
-        others = [c for c in list_changes(base_dir) if c != change_id and (base_dir / "openspec" / "changes" / c / "specs" / cap).is_dir()]
+        # capability başına tek change; main'deki change'in düzeltmesi bundan muaftır: iki süren iş birbirinin konusuna girerse ikisi de
+        # geçemezdi. Onların sırasını orchestrator tutar.
+        others = [] if change_id in list_changes(base_dir) else [c for c in list_changes(base_dir) if c != change_id and (base_dir / "openspec" / "changes" / c / "specs" / cap).is_dir()]
         add("one-change-per-capability", not others, f"`{cap}` capability'sine dokunan arşivlenmemiş başka change var: {others}", file=f)
     _behavior_suspects(res, policy, base_dir, ch, caps, effect)
     dups = sorted({i for i in ids_here if ids_here.count(i) > 1})
