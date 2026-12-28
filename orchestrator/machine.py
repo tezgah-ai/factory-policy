@@ -2163,21 +2163,28 @@ class Orchestrator:
         self.store.transition(wi, "verify", "test_fix", "coder bir testin change ile çeliştiğini söyledi, test writer bakıyor")
 
     def not_the_code(self, wi: WorkItem, notes: list[str]) -> None:
-        """Yalnızca acceptance kırmızı ve coder'ların hepsi "sorun kodda değil" dedi: önce koşu bir kez yinelenir (geçici hata olabilir),
-        yine kırmızıysa coder'ların notlarıyla test writer bakar; o da çözemezse iş nedeniyle park edilir."""
+        """CI kırmızı ve coder'ların hepsi "sorun kodda değil" dedi: önce koşu bir kez yinelenir (geçici hata olabilir), yine kırmızıysa coder'ların
+        notlarıyla test writer bakar; o da çözemezse iş nedeniyle park edilir. Kırmızı olan bir servisin kendi `ci`'ıysa yinelenen ve test writer'a verilen
+        o repodur: yalnızca acceptance yinelenirse eski kırmızı sonuç yeniden okunurdu (conduit-hub#376)."""
+        red = {} if wi.data.get("only_acceptance") else {
+            r: run["id"] for r in self.code_repos(wi) if r != wi.repo and (run := self.ci_run(r, self.pr_field(wi, r, "work_head"))) and run["conclusion"] == "failure"}
         n = wi.data["no_change"] = wi.data.get("no_change", 0) + 1
         self.store.audit(wi.id, "orchestrator", "code.unchanged", {"times": n, "notes": [x[:600] for x in notes]})
         wi.data["round_changed"] = False
         wi.data.pop("todo", None)
         self.clear_wait(wi)
         said = "### Kodu yazan agent'lar sorunun kodda olmadığını söylüyor\n\n" + "\n".join(notes)
+        where = ", ".join(r.split("/")[1] for r in red)
         if n == 1:
+            for r, run in red.items():
+                self.gh.post(f"repos/{r}/actions/runs/{run}/rerun-failed-jobs")
+                self.store.audit(wi.id, "orchestrator", "ci.rerun", {"repo": r, "sha": self.pr_field(wi, r, "work_head"), "run": run})
             wi.data.pop("acceptance", None)
-            return self.store.transition(wi, "build", "ci", "kod değişmedi, acceptance koşusu yineleniyor")
+            return self.store.transition(wi, "build", "ci", f"kod değişmedi, {f'ci ({where}) ve ' if red else ''}acceptance koşusu yineleniyor")
         if n == 2:
-            wi.data.update(todo=[wi.repo], feedback=said + "\n\n" + wi.data.get("feedback", ""))
-            return self.store.transition(wi, "verify", "test_fix", "acceptance yine kırmızı, kodda sorun görülmedi: test writer bakıyor")
-        self.park(wi, "acceptance kırmızı; ne coder ne test writer sorunu kendi tarafında buluyor.\n\n" + said + "\n\n" + wi.data.get("feedback", "")[:2500])
+            wi.data.update(todo=list(red) or [wi.repo], feedback=said + "\n\n" + wi.data.get("feedback", ""))
+            return self.store.transition(wi, "verify", "test_fix", f"{f'ci ({where})' if red else 'acceptance'} yine kırmızı, kodda sorun görülmedi: test writer bakıyor")
+        self.park(wi, f"{f'ci ({where})' if red else 'acceptance'} kırmızı; ne coder ne test writer sorunu kendi tarafında buluyor.\n\n" + said + "\n\n" + wi.data.get("feedback", "")[:2500])
 
     def dependencies(self, wi: WorkItem, ch: Change, full: str, res: sessions.SessionResult, branch: str) -> list[str]:
         """Coder'ın manifest değişikliğini denetler, npm lockfile'ını üretir. Coder'a dönecek sorunları döndürür."""

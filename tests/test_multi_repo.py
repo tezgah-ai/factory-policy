@@ -481,6 +481,30 @@ def test_repeated_red_goes_to_test_writer_with_the_coders_reasons(world, monkeyp
     assert "zamanlama olabilir" in tasks[-1] and "nedenin kodda olmadığını" in tasks[-1]
 
 
+@pytest.mark.parametrize("stays_red", [False, True])
+def test_flaky_unit_test_of_a_service_is_rerun_in_its_own_repo(world, monkeypatch, stays_red):
+    """conduit-hub#376: coder iki kez "CI yeniden koşulmalı" dedi; yalnızca acceptance yinelendi, servisin eski kırmızı sonucu okundu ve iş park edildi."""
+    o, gh, wi, seen = world
+    idle_coders(monkeypatch)
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    ci, post, head, reruns = gh.ci, gh.post, o.pr_field(wi, API, "work_head"), []
+    monkeypatch.setattr(gh, "ci", lambda repo, sha: "failure" if (repo, sha) == (API, head) and (stays_red or not reruns) else ci(repo, sha))
+    monkeypatch.setattr(gh, "post", lambda path, body=None, **kw: reruns.append(path) if path.endswith("/rerun-failed-jobs") else post(path, body, **kw))
+    if stays_red:
+        while wi.step != "test_fix":
+            assert wi.state in ("build", "verify"), wi.parked_reason
+            o.advance(wi)
+            wi = o.store.get(wi.id)
+        assert wi.data["todo"] == [API] and "zamanlama olabilir" in wi.data["feedback"]     # testi yazabilen repo, hub değil
+    else:
+        wi = drive(o, wi, {"merged_test", "parked"})
+        assert wi.state == "merged_test", wi.parked_reason
+    assert len(reruns) == 1 and API in reruns[0]
+
+
 def test_red_after_main_moved_is_retested_before_any_coder_runs(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"build"})
