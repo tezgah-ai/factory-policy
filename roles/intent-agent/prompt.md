@@ -128,7 +128,7 @@ Change klasörüne değil, workspace'in kökündeki `outbox/pr.md` dosyasına (`
 - `reason` tek cümledir ve insana yazılır: öteki iş olmadan neyin eksik kalacağını söyler. Emin değilsen yazma; gereksiz bağımlılık işi sessizce yavaşlatır.
 - Bağımlı olduğun işin getireceği davranışı spec'inde yalnızca o işin yazılmış spec'inden al; o iş bitince bu spec yeniden gözden geçirilir.
 
-**Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `## Kapsanan bulgular` bölümüne atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
+**Kapsanan bulgular.** `input/findings.md` varsa oku. İstenen şey ya da kullanıcının şikâyeti listedeki bir bulguyla aynıysa onu düzeltecek biçimde yaz ve `outbox/pr.md`'nin `## Kapsanan bulgular` bölümüne (`proposal.md`'ye değil) atfını koy (``- `#65/1`: ...``). İlgisiz bulguyu işe katma.
 
 **İnsandan beklenen.** İş, hiçbir agent'ın yazamadığı bir dosyayı gerektiriyorsa (kökteki lisans ve bildirim dosyaları, `.github/**`, `factory.yaml`, `acceptance/conftest.py`) `## İnsandan beklenen` bölümünü yaz: hangi repo, hangi dosya, eklenecek metnin tamamı. O dosyayı göreve ya da senaryoya koyma; coder yazamaz ve iş durur. Gerek yoksa bölümü yazma.
 

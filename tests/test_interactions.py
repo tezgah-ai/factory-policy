@@ -163,5 +163,5 @@ def test_pr_sections_are_taken_out_of_the_proposal(world, tmp_path):  # noqa: F8
     f = write(tmp_path / "ws", {"repo/openspec/changes/x/proposal.md": "## Neden\n\na\n\n## Davranış değişiklikleri\n\nYok\n\n## Kapsanan bulgular\n\n- `#1/1`\n\n## Agent'ın kararları\n\n- k\n"}) / "repo/openspec/changes/x/proposal.md"
     o.tidy_proposal(wi, NS(workspace=tmp_path / "ws", pr_body="## Kapsanan bulgular\n\n- `#1/1`\n"))
     assert f.read_text(encoding="utf-8") == "## Neden\n\na\n\n## Davranış değişiklikleri\n\nYok\n\n## Agent'ın kararları\n\n- k\n"   # PR açıklamasında olmayan bölüm silinmez
-    o.tidy_proposal(wi, NS(workspace=tmp_path / "ws", pr_body="## Agent'ın kararları\n\n- k\n"))
+    o.tidy_proposal(wi, NS(workspace=tmp_path / "ws", pr_body="**Agent'ın kararları:** k\n"))
     assert f.read_text(encoding="utf-8").endswith("Yok\n")

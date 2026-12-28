@@ -1582,7 +1582,7 @@ class Orchestrator:
         text, gone = f.read_text(encoding="utf-8"), []
         for head in self.PR_ONLY:
             mark = rf"^## {re.escape(head)}[ \t]*$"
-            if re.search(mark, res.pr_body or "", re.M) and (new := re.sub(mark + r"\n(?:(?!## ).*(?:\n|\Z))*", "", text, flags=re.M)) != text:
+            if head in (res.pr_body or "") and (new := re.sub(mark + r"\n(?:(?!## ).*(?:\n|\Z))*", "", text, flags=re.M)) != text:
                 text, gone = new, [*gone, head]
         if gone:
             f.write_text(text.rstrip() + "\n", encoding="utf-8", newline="\n")
