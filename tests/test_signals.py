@@ -22,8 +22,8 @@ def row(seq: int, event: str, minute: float = 0, actor: str = "coder", **detail)
     return {"seq": seq, "ts": (T0 + timedelta(minutes=minute)).isoformat(), "work_item": WID, "actor": actor, "event": event, "detail": detail}
 
 
-def rules(rows, waiting=(), cfg=RULES, now=T0):
-    return [(s["rule"], s["text"]) for s in find(rows, list(waiting), cfg, now, 30)]
+def rules(rows, waiting=(), cfg=RULES, now=T0, queued=()):
+    return [(s["rule"], s["text"]) for s in find(rows, list(waiting), cfg, now, 30, list(queued))]
 
 
 @pytest.mark.parametrize("detail, rule", [
@@ -204,3 +204,36 @@ def test_transcript_is_kept_when_the_session_times_out(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     ws.mkdir()
     assert container.run(ws, "p", [], Policy(), tests=False)[0] is None and kept == ["/state"]
+
+
+def test_parked_job_is_a_signal_unless_its_cause_already_was():
+    """conduit-hub#416: bitmiş iş yanlış alarmla durdu ve hiçbir uyarı bunu söylemedi."""
+    park = row(9, "transition", 5, actor="orchestrator", to="parked/", reason="gate-policy başarısız")
+    assert rules([park]) == [("parked", "İş park edildi: gate-policy başarısız")]
+    failed = row(1, "session.finished", 0, ok=False, error="ECONNRESET", session=f"{WID}-coder-1")
+    assert [r for r, _ in rules([failed, park])] == ["session_failed"]
+    assert not rules([row(9, "transition", 5, to="verify/gate", reason="x")])
+
+
+def test_long_queue_is_a_signal_but_an_approved_dependency_is_not(tmp_path, monkeypatch):
+    o, wi, said, calls = world(tmp_path, monkeypatch, DONE)
+    for reason, n in (("önce bitmesi gereken iş: #5", 0), ("aynı capability'de süren iş: x", 1)):
+        o.store.transition(wi, "spec", "queued", reason)
+        o.store.db.execute("UPDATE audit SET ts = ? WHERE seq = (SELECT MAX(seq) FROM audit)", ((datetime.now(timezone.utc) - timedelta(minutes=31)).isoformat(timespec="seconds"),))
+        for _ in range(2):
+            tick(o)
+        assert len(said) == n
+    assert "queue_waiting" in said[0][1] and "31 dakikadır" in said[0][1] and not calls
+
+
+def test_one_cause_is_written_once_per_job_and_studied_once(tmp_path, monkeypatch):
+    """Koşu 5: aynı neden dört işte yedi uyarı ve yedi teşhis çıkardı."""
+    o, wi, said, calls = world(tmp_path, monkeypatch, DONE)
+    other = o.store.create("factory-drill-fixture", "tezgah-ai/factory-drill-fixture", 8, "sha")
+    for w in (wi, other):
+        for role in ("coder", "verifier"):
+            o.store.audit(w.id, role, "session.finished", {"ok": False, "error": "API Error 529 overloaded", "seconds": 5, "session": f"{w.id}-{role}-1"})
+    for _ in range(3):
+        tick(o)
+    assert [n for n, b in said if "Fabrika uyarısı" in b] == [7, 8] and len(calls) == 1
+    assert "#7" in next(b for n, b in said if n == 8)

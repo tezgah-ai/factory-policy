@@ -21,6 +21,7 @@ from .store import WorkItem
 ROLE, SLOT = "diagnostician", "diagnosis"     # SLOT: `_running` içindeki yeri; drain ve join onu da bekler
 WHERE = {"factory": "fabrika", "project": "proje (kod, test ya da spec)", "external": "dış etken (ağ, servis)", "expected": "sorun değil, beklenen durum"}
 SURE = {"high": "yüksek", "medium": "orta", "low": "düşük"}
+DEPENDS = "önce bitmesi gereken iş"           # `depends_on` beklemesinin nedeni (machine.py): insanın onayladığı bekleme uyarı değildir
 HIDDEN = re.compile(r"holdout", re.I)         # holdout senaryoları hiçbir agent'a ve public issue'ya geçmez
 DIGEST, OTHERS = 60_000, 20_000               # uyarının session'ının ve öteki session'ların özet sınırı (karakter)
 
@@ -32,6 +33,11 @@ def when(ts: str) -> datetime:
 def same(text: str) -> str:
     """Aynı hatanın değişen parçaları (SHA, sayı) atılmış hâli."""
     return re.sub(r"\b[0-9a-f]{7,}\b|\d+", "#", text)[:200]
+
+
+def cause(text: str) -> str:
+    """Aynı nedenli uyarıları tanıyan özet: hangi işte, hangi agent'ta çıktığı önemsizdir."""
+    return hashlib.sha256(same(text).encode()).hexdigest()[:12]
 
 
 def plain(text, limit: int) -> str:
@@ -47,8 +53,8 @@ def where_from(session: str, wi: str, role: str) -> str:
     return m[1] or "" if m else ""
 
 
-def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, now: datetime, timeout_minutes: float) -> list[dict]:
-    """Audit satırlarından (seq sırasıyla) ve onay bekleyen işlerden uyarılar. `key` aynı uyarının ikinci kez yazılmasını önler."""
+def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, now: datetime, timeout_minutes: float, queued: list[tuple[WorkItem, dict]] = ()) -> list[dict]:
+    """Audit satırlarından (seq sırasıyla) ve onayda ya da sırada bekleyen işlerden uyarılar. `key` aynı uyarının ikinci kez yazılmasını önler."""
     out, errors = [], defaultdict(list)
 
     def hit(rule: str, r: dict, key, text: str, **more) -> None:
@@ -67,7 +73,7 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
             elif sessions.usage_limited(err):   # hesap sınırı: orchestrator bekler ve işe kendisi yazar (`usage.limited`)
                 continue
             elif not d.get("ok"):
-                hit("session_failed", r, hashlib.sha256(f"{r['actor']}{repo}{same(err)}".encode()).hexdigest()[:12], f"{who} hatayla bitti: {err[:300]}", session=session)
+                hit("session_failed", r, hashlib.sha256(f"{r['actor']}{repo}{same(err)}".encode()).hexdigest()[:12], f"{who} hatayla bitti: {err[:300]}", session=session, cause=cause(err))
             elif minutes > rules.get("session_near_limit", {}).get("minutes", 25):
                 hit("session_near_limit", r, r["seq"], f"{who} {minutes:.0f} dakika sürdü; sınır {timeout_minutes:g} dakika.", session=session)
         elif e == "error":
@@ -75,13 +81,21 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
             k = (r["work_item"], same(text))
             errors[k] = [t for t in errors[k] if when(r["ts"]) - t <= timedelta(minutes=cfg.get("minutes", 10))] + [when(r["ts"])]
             if len(errors[k]) >= cfg.get("times", 3):
-                hit("error_repeated", r, hashlib.sha256(k[1].encode()).hexdigest()[:12], f"Aynı hata {cfg.get('minutes', 10)} dakikada {len(errors[k])} kez tekrarlandı: {text[:300]}")
+                hit("error_repeated", r, hashlib.sha256(k[1].encode()).hexdigest()[:12], f"Aynı hata {cfg.get('minutes', 10)} dakikada {len(errors[k])} kez tekrarlandı: {text[:300]}", cause=cause(text))
         elif e == "code.unchanged" and d.get("red"):
             hit("red_not_code", r, r["seq"], f"Kodu yazan agent sorunun kodda olmadığını söyledi, ama bu commit'in `ci`'ı kırmızı: {', '.join(d['red'])}.")
+        elif e == "transition" and d.get("to") == "parked/":
+            near = [s for s in out if s["work_item"] == r["work_item"] and when(r["ts"]) - when(s["ts"]) <= timedelta(minutes=15)]
+            if not near:   # nedeni zaten uyarı olduysa ikincisi yazılmaz
+                hit("parked", r, r["seq"], f"İş park edildi: {str(d.get('reason') or '').strip()[:300]}")
     limit = rules.get("approval_waiting", {}).get("minutes", 60)
     for wi, r in waiting:
         if (m := (now - when(r["ts"])).total_seconds() / 60) > limit:
             hit("approval_waiting", {"work_item": wi.id, "ts": r["ts"]}, r["seq"], f"Spec {m:.0f} dakikadır onay bekliyor.")
+    limit = rules.get("queue_waiting", {}).get("minutes", 30)
+    for wi, r in queued:
+        if (m := (now - when(r["ts"])).total_seconds() / 60) > limit:
+            hit("queue_waiting", {"work_item": wi.id, "ts": r["ts"]}, r["seq"], f"İş {m:.0f} dakikadır sırada bekliyor: {r['reason'][:300]}")
     first: dict[tuple, dict] = {}
     for s in out:
         first.setdefault((s["work_item"], s["key"]), s)
@@ -148,22 +162,32 @@ class Signals:
     def warn(self) -> None:
         o, now = self.o, datetime.now(timezone.utc)
         since = now - timedelta(minutes=self.cfg.get("window_minutes", 60))
-        q = "SELECT * FROM audit WHERE ts >= ? AND event IN ('session.finished', 'error', 'code.unchanged') ORDER BY seq"
+        q = """SELECT * FROM audit WHERE ts >= ? AND (event IN ('session.finished', 'error', 'code.unchanged')
+               OR event = 'transition' AND json_extract(detail, '$.to') = 'parked/') ORDER BY seq"""
         rows = [dict(r) | {"detail": json.loads(r["detail"])} for r in o.store.db.execute(q, (since.isoformat(timespec="seconds"),))]
-        waiting = []
+        waiting, queued = [], []
         for w in o.store.all(active_only=True):
             if (w.state, w.step) == ("spec", ""):
                 r = o.store.db.execute("SELECT seq, ts FROM audit WHERE work_item = ? AND event = 'transition' AND json_extract(detail, '$.to') = 'spec/' ORDER BY seq DESC LIMIT 1", (w.id,)).fetchone()
                 waiting += [(w, dict(r))] if r else []
-        for s in find(rows, waiting, self.cfg.get("rules") or {}, now, o.policy.limits["session"]["timeout_minutes"]):
+            elif w.step == "queued":
+                r = o.store.db.execute("SELECT seq, ts, json_extract(detail, '$.reason') AS reason FROM audit WHERE work_item = ? AND event = 'transition' ORDER BY seq DESC LIMIT 1", (w.id,)).fetchone()
+                if r and not (r["reason"] or "").startswith(DEPENDS):
+                    queued.append((w, dict(r) | {"reason": r["reason"] or ""}))
+        for s in find(rows, waiting, self.cfg.get("rules") or {}, now, o.policy.limits["session"]["timeout_minutes"], queued):
             if HIDDEN.search(s["text"]) or o.store.db.execute("SELECT 1 FROM audit WHERE work_item = ? AND event = 'signal.raised' AND json_extract(detail, '$.key') = ? LIMIT 1",
                                                               (s["work_item"], s["key"])).fetchone():
                 continue
             wi = o.store.get(s["work_item"])
-            diagnose = bool((self.cfg.get("rules") or {}).get(s["rule"], {}).get("diagnose")) and self.room(wi)
+            twins = [r for r in self.events("signal.raised", since) if s.get("cause") and r["detail"].get("cause") == s["cause"]]
+            if any(r["work_item"] == wi.id for r in twins):   # aynı nedeni bu işe zaten yazdık
+                continue
+            twin = twins[0] if twins else None
+            diagnose = not twin and bool((self.cfg.get("rules") or {}).get(s["rule"], {}).get("diagnose")) and self.room(wi)
             o.comment(wi.repo, wi.issue, f"⚠️ **Fabrika uyarısı** (`{s['rule']}`): {plain(s['text'], 500)}\n\nBu yalnızca bir haberdir, iş durdurulmadı."
-                      + (" Nedeni araştırılıyor; sonuç buraya yazılacak." if diagnose else ""))
-            o.store.audit(wi.id, "orchestrator", "signal.raised", {k: s[k] for k in ("rule", "key", "text", "session") if s.get(k)} | {"diagnose": diagnose})
+                      + (" Nedeni araştırılıyor; sonuç buraya yazılacak." if diagnose else "")
+                      + (f" Aynı hata #{o.store.get(twin['work_item']).issue} işinde de çıktı; neden bir kez, orada araştırılır." if twin else ""))
+            o.store.audit(wi.id, "orchestrator", "signal.raised", {k: s[k] for k in ("rule", "key", "text", "session", "cause") if s.get(k)} | {"diagnose": diagnose})
 
     def room(self, wi: WorkItem) -> bool:
         """Teşhis sınırları: iş başına ve günde. Sınır dolunca uyarı yine yazılır, agent çalışmaz."""

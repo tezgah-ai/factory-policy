@@ -48,7 +48,7 @@ from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
 from .records import Records
-from .signals import Signals
+from .signals import DEPENDS, Signals
 from .store import Store, WorkItem
 
 MARK = "<!-- factory:orchestrator -->"
@@ -1227,7 +1227,7 @@ class Orchestrator:
             self.store.audit(wi.id, "orchestrator", "queue.depends", {"on": told, "by": {n: d["by"] for n, d, _ in rows}})
         wi.data["waits_for"] = ids
         if (wi.state, wi.step) != ("spec", "queued"):
-            return self.store.transition(wi, "spec", "queued", "önce bitmesi gereken iş: " + ", ".join(f"#{n}" for n in told))
+            return self.store.transition(wi, "spec", "queued", f"{DEPENDS}: " + ", ".join(f"#{n}" for n in told))
         self.store.save(wi)
 
     @staticmethod
