@@ -1128,15 +1128,33 @@ class Orchestrator:
         return ""
 
     def unmet(self, wi: WorkItem) -> list[tuple[str, dict, WorkItem]]:
-        """Bu işin beklediği, bitmemiş işler. Change'i main'e girmiş (başlamış) iş artık beklemez."""
-        if "amend" in wi.data:
-            return []
+        """Bu işin beklediği, bitmemiş işler. Başlamış iş de düzeltilen spec'inin bağımlılığını bekler (conduit-hub#375); yalnızca beklenen iş
+        zaten bu işin change'ini bekliyorsa beklemez: change'i main'de olan geçer, yoksa ikisi de kilitlenirdi."""
         rows = [(n, d, self.store.by_issue(wi.repo, int(n))) for n, d in (wi.data.get("depends_on") or {}).items()]
-        return [(n, d, w) for n, d, w in rows if w and (w.state, w.step) != ("deployed_test", "done")]
+        rows = [(n, d, w) for n, d, w in rows if w and (w.state, w.step) != ("deployed_test", "done")]
+        return rows if "amend" not in wi.data else [(n, d, w) for n, d, w in rows if not self.waits_on(w, wi)]
+
+    def waits_on(self, w: WorkItem, wi: WorkItem) -> bool:
+        """`w` sırada ve doğrudan ya da başka işler üzerinden `wi`'yi mi bekliyor?"""
+        waits = {j.data.get("change_id"): j.data.get("waits_for", []) for j in self.siblings(wi) if j.step == "queued"}
+        seen, todo = set(), [w.data.get("change_id")]
+        while todo:
+            if (c := todo.pop()) in seen:
+                continue
+            seen.add(c)
+            todo += waits.get(c, [])
+        return wi.data.get("change_id") in seen
+
+    def skipped(self, wi: WorkItem) -> str:
+        """Kilit olmasın diye uygulanmayan bağımlılık insana yazılır; sessizce yok sayılmaz."""
+        ids = [f"#{n}" for n in wi.data.get("depends_on") or {} if (w := self.store.by_issue(wi.repo, int(n))) and (w.state, w.step) != ("deployed_test", "done") and self.waits_on(w, wi)]
+        return f"**⚠️ {', '.join(ids)} beklenmeyecek:** o iş zaten bu işin bitmesini bekliyor. Onaylarsanız önce bu iş yapılır; istediğiniz bu değilse `/revise` yazın." if ids else ""
 
     def depends_text(self, wi: WorkItem) -> str:
         """Onaylayanın göreceği satır; agent'ın yazdığı açıklamaya bırakılmaz."""
         rows = self.unmet(wi)
+        if not rows and "amend" in wi.data and (skipped := self.skipped(wi)):
+            return skipped
         return "" if not rows else "\n".join(
             f"**⏸️ Önce #{n} bitmeli** ({'insan istedi' if d['by'] == 'human' else 'agent önerdi'}): {d['reason']}" for n, d, _ in rows) + (
             "\n\nOnaylarsanız bu iş o zamana kadar başlamaz. İstemiyorsanız `/revise bağımlılığı kaldır` yazın.")

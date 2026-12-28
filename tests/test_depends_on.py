@@ -107,8 +107,22 @@ def test_waiting_job_does_not_hold_others_on_the_same_capability(world, monkeypa
                               (3, "spec", "", {"first_approved": "2026-01-02T00:00:00Z"}))
     refs(o, monkeypatch, {}, {wait.id: ("c2", ["menu"]), awaited.id: ("c3", ["menu"])})
     assert not o.queued(awaited, "spec") and o.queued(wait, "spec")
-    wait.data["amend"] = {}                             # başlamış iş, sonradan yazılan bağımlılıkla durmaz
-    assert not o.unmet(wait)
+    wait.data["amend"] = {}                             # başlamış iş de düzeltilen spec'inin bağımlılığını bekler
+
+
+def test_amended_job_waits_unless_the_other_job_waits_for_it(world, monkeypatch):  # noqa: F811
+    """conduit-hub#375: düzeltilen spec "#376 bitince başlar" diyordu, bağımlılık sessizce yok sayılıyordu."""
+    o = world[0]
+    (wi, other, mid), said = jobs(o, monkeypatch, (2, "spec", "", {"amend": {"from": "tests_red"}, "depends_on": {"3": {"reason": WHY, "by": "agent"}}}),
+                                  (3, "build", "", {}), (4, "spec", "queued", {"waits_for": ["c2"]}))
+    assert "Önce #3 bitmeli" in o.depends_text(wi) and o.queued(wi, "spec") and (wi.state, wi.step) == ("spec", "queued")
+    assert "#3 bitince başlayacak" in said[-1][1] and o.holding(other) == 2
+    other.data["waits_for"] = ["c4"]                    # 3 → 4 → 2: change'i main'de olan geçer, kilit olmaz
+    o.store.transition(other, "spec", "queued")
+    assert not o.unmet(wi) and "#3 beklenmeyecek" in o.depends_text(wi)
+    other.data["waits_for"] = []
+    o.store.save(other)
+    assert o.unmet(wi)
 
 
 @pytest.mark.parametrize("rows, ok", [(None, True), ([], True), ([dep(9)], True), ([dep(9, "human")], True), ([dep(9, "coder")], False), ([{"issue": 9}], False)])
