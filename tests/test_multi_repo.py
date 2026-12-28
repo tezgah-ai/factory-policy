@@ -1141,3 +1141,20 @@ def test_reopened_issue_starts_a_new_job(tmp_path):
     o.store.transition(new, "cancelled", "", "spec PR'ı merge edilmeden kapatıldı")
     o.discover()
     assert len(o.store.all()) == 2      # issue'su kapanmadan iptal edilen iş kendiliğinden başlamaz
+
+
+ROW = "| ❌ | `{}` | açıklama | `acceptance/x.py` |"
+
+
+@pytest.mark.parametrize("failed, to", [
+    (("merge-order", "acceptance-coverage"), "test_fix"), (("acceptance-coverage", "secret-scan"), "gate"), (("merge-order",), "gate")])
+def test_gate_rejecting_only_test_labels_goes_to_the_test_writer(world, failed, to):
+    """conduit-hub#416: bir yorum satırı yüzünden bitmiş iş park oldu."""
+    o, gh, wi, seen = world
+    o.store.transition(wi, "verify", "gate")
+    report = "\n".join(ROW.format(r) for r in failed)
+    assert o.gate_to_tests(wi, HUB, report) is (to == "test_fix") and wi.step == to
+    if to == "test_fix":
+        assert wi.data["todo"] == [HUB] and "acceptance-coverage" in wi.data["feedback"] and "merge-order" not in wi.data["feedback"]
+        wi.data["rounds"]["verify_test_fix"] = o.policy.limits["rounds"]["verify_test_fix"]
+        assert not o.gate_to_tests(wi, HUB, report)      # tur sınırı dolunca park

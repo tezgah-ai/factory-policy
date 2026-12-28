@@ -1039,6 +1039,18 @@ class Orchestrator:
         self.store.save(wi)
         return True
 
+    def gate_to_tests(self, wi: WorkItem, full: str, report: str) -> bool:
+        """gate-policy yalnızca testlerin etiketlerinde kusur bulduysa test writer düzeltir, iş park edilmez (conduit-hub#416). Tur sınırı
+        `verify_test_fix`'tir; hiçbir PR merge olmamışken çağrılır. `merge-order` satırları set merge olurken kendiliğinden kapanır."""
+        rows = [ln for ln in report.splitlines() if ln.startswith("| ❌ |") and "`merge-order`" not in ln]
+        rounds = wi.data.setdefault("rounds", {})
+        if not rows or any("| `acceptance-coverage` |" not in ln for ln in rows) or rounds.get("verify_test_fix", 0) >= self.policy.limits["rounds"].get("verify_test_fix", 0):
+            return False
+        rounds["verify_test_fix"] = rounds.get("verify_test_fix", 0) + 1
+        wi.data.update(todo=[full], feedback="gate-policy testleri aşağıdaki nedenle reddetti. Yalnızca bu satırları düzelt; doğruladıkları davranış aynı kalsın:\n\n" + "\n".join(rows))
+        self.store.transition(wi, "verify", "test_fix", "gate-policy yalnızca test etiketlerinde kusur buldu, test writer düzeltiyor")
+        return True
+
     def retry_gate(self, wi: WorkItem, pr: int, sha: str, full: str | None = None) -> bool:
         """Başarısız gate-policy'yi aynı commit'te kendiliğinden yeniden ister: GitHub yeni yazılmış bir status'ü geç
         gösterebilir (Conduit intent 1). Sınır dolunca False döner ve iş park edilir."""
@@ -2375,6 +2387,8 @@ class Orchestrator:
                 if green and self.retry_gate(wi, n, head, full):
                     return
                 done = [self.pr_ref(wi, r) for r in order if r not in left]
+                if green and not done and self.gate_to_tests(wi, full, self.gate_comment(full, n)):
+                    return
                 # ilk `resume` yalnızca kontrolü yeniler; aynı commit'te yine kalırsa sonraki `resume` verify'ı baştan koşar
                 at = "" if wi.data.get("gate_resumed") == head else "gate"
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
