@@ -1086,17 +1086,72 @@ class Orchestrator:
         touched = re.compile(r"openspec/changes/([^/]+)/specs/([^/]+)/")
         mine = {m[2] for f in repo.files(f"origin/wi/{wi.id}/spec") if (m := touched.match(f)) and m[1] == wi.data["change_id"]}
         out = {m[1]: m[2] for f in repo.files("origin/main") if (m := touched.match(f)) and m[1] != wi.data["change_id"] and m[2] in mine}
-        # daha önce onaylanmış ama beklerken spec'i eskiyen iş sırasını kaybetmez; yeni onayı uzun süre gelmezse sıra geçer
+        # sıraya girmiş ya da onaylanmış iş, spec'i eskise ya da düzeltme istense de sırasını kaybetmez (conduit-hub#246); onayı uzun süre gelmezse sıra geçer
         hold = self.policy.limits["orchestrator"]["queue_hold_minutes"] * 60
         for w in self.siblings(wi):
-            first, branch = w.data.get("first_approved"), f"wi/{w.id}/spec"
-            if not first or w.state not in ("intent", "spec") or first >= (wi.data.get("first_approved") or "9") or not repo.has_branch(branch):
+            branch = f"wi/{w.id}/spec"
+            if w.state not in ("intent", "spec") or self.place(w) >= self.place(wi) or not repo.has_branch(branch):
+                continue
+            if "amend" in wi.data and "amend" not in w.data:   # change'i main'de olan iş, başlamamış işi beklemez: o zaten bunu bekler
                 continue
             if w.step == "waiting_answer" or ((w.state, w.step) == ("spec", "") and time.time() - w.data.get("spec_ready", 0) > hold):
                 continue
             if both := sorted({m[2] for f in repo.files(f"origin/{branch}") if (m := touched.match(f)) and m[1] == w.data.get("change_id")} & mine):
                 out.setdefault(w.data["change_id"], both[0])
         return out
+
+    @staticmethod
+    def place(wi: WorkItem) -> tuple[str, str]:
+        """Sıradaki yeri: sıraya ilk girdiği ya da ilk onaylandığı an, hangisi önceyse. İkisi de yoksa en sondadır."""
+        return min(wi.data.get("first_approved") or "9", wi.data.get("queued_at") or "9"), "" if not (wi.data.get("first_approved") or wi.data.get("queued_at")) else wi.id
+
+    def loop(self, wi: WorkItem, ahead: dict[str, str]) -> list[str]:
+        """Bu işi (dolaylı da olsa) bekleyen ve bu işin de beklediği change'ler. Yalnızca bu iş hepsinden öndeyse dolu döner: o geçer, ötekiler bekler."""
+        jobs = {w.data["change_id"]: w for w in self.siblings(wi) if w.step == "queued" and w.data.get("change_id")}
+        mine, edges = wi.data["change_id"], {}
+
+        def reach(start) -> set[str]:
+            seen, todo = set(), list(start)
+            while todo:
+                if (c := todo.pop()) in seen:
+                    continue
+                seen.add(c)
+                if c in jobs and c not in edges:
+                    edges[c] = set(self.ahead(jobs[c]))
+                todo += edges.get(c, ())
+            return seen
+        if not any(c in jobs for c in ahead):
+            return []
+        ring = sorted(c for c in reach(ahead) if c in jobs and mine in reach(edges[c]))
+        return ring if all(self.place(wi) < self.place(jobs[c]) for c in ring) else []
+
+    def holding(self, wi: WorkItem) -> int:
+        """Bu iş bitmeden başlayamayan işlerin sayısı; onları bekleyenler de sayılır."""
+        waits = {w.data.get("change_id"): set(w.data.get("waits_for", [])) for w in self.siblings(wi) if w.step == "queued"}
+        held: set[str] = set()
+        while new := {c for c, on in waits.items() if c not in held and on & (held | {wi.data.get("change_id")})}:
+            held |= new
+        return len(held)
+
+    def yields(self, wi: WorkItem) -> bool:
+        """Bitmeye yakın, daha çok iş bekleten bir iş varken bu iş merge olmaz ve main almaz: her merge ötekini yeniden test ettirir (conduit-hub#250).
+        En çok `merge_yield_minutes` sürer; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        limit = self.policy.limits["orchestrator"].get("merge_yield_minutes", 0) * 60
+        if not limit:
+            return False
+        near, mine = {("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "gate")}, self.holding(wi)
+        for w in self.siblings(wi):
+            if (w.state, w.step) not in near or (n := self.holding(w)) <= mine:
+                continue
+            seen = wi.data.setdefault("yielded", {})
+            if w.id not in seen:
+                seen[w.id] = time.time()
+                self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": w.issue, "holding": n, "mine": mine})
+                self.comment(wi.repo, wi.issue, f"⏳ #{w.issue} bitmeye yakın ve {n} işi bekletiyor; önce o merge olacak. Bu iş en çok {limit // 60} dakika bekler, sonra kendiliğinden sürer.")
+            if time.time() - seen[w.id] <= limit:
+                self.store.save(wi)
+                return True
+        return False
 
     def siblings(self, wi: WorkItem) -> list[WorkItem]:
         """Aynı hub'da süren öteki işler; park edilenler de sayılır."""
@@ -1110,8 +1165,19 @@ class Orchestrator:
     def queued(self, wi: WorkItem, state: str) -> bool:
         """Aynı capability'de tek change sürer: önce başlayan iş arşivlenene kadar bu iş agent harcamadan bekler. True: bekliyor."""
         ahead = self.ahead(wi)
+        if ring := self.loop(wi, ahead):
+            ahead = {c: cap for c, cap in ahead.items() if c not in ring}
+            if wi.data.get("loop_told") != ring:
+                wi.data["loop_told"] = ring
+                issues = [f"#{w.issue}" for w in self.siblings(wi) if w.data.get("change_id") in ring]
+                self.store.audit(wi.id, "orchestrator", "queue.loop_broken", {"changes": ring, "issues": issues})
+                self.comment(wi.repo, wi.issue, f"🔁 Bu iş ile {', '.join(issues)} birbirini bekliyordu. Sırada önce olan bu iş geçti; ötekiler bunun bitmesini bekler.")
         if not ahead:
             return False
+        wi.data.setdefault("queued_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if wi.data.get("waits_for") != sorted(ahead):
+            wi.data["waits_for"] = sorted(ahead)
+            self.store.save(wi)
         if (wi.state, wi.step) != (state, "queued"):
             jobs = {w.data.get("change_id"): w for w in self.store.all() if w.repo == wi.repo}
             names = ", ".join(f"`{cap}` ({f'#{jobs[c].issue}' if c in jobs else c})" for c, cap in ahead.items())
@@ -1576,7 +1642,7 @@ class Orchestrator:
             late = self.waited_too_long(wi, key)
             if run is None and wi.state == "build" and time.time() - wi.data["waits"][key] > 60 and self.conflicts_with_main(wi, full):
                 with self.exclusive():   # GitHub çakışan PR'da koşu başlatmaz: beklemek yerine main alınır
-                    if self.refresh(wi):
+                    if self.refresh(wi, polite=True):
                         return None
             if late:
                 self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})", resume_at=wi.step)
@@ -2042,9 +2108,10 @@ class Orchestrator:
         return wi.data.get("code_repos") or [wi.repo]
 
     # --- güncel main ----------------------------------------------------------------------------
-    def refresh(self, wi: WorkItem) -> bool:
+    def refresh(self, wi: WorkItem, polite: bool = False) -> bool:
         """İş yazılırken main'e başka bir işin kodu ya da testi girdiyse main'i işin branch'ine merge eder; CI ve birleşik acceptance
-        ikisini birlikte sınar. True: iş başka adıma geçti. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        ikisini birlikte sınar. True: iş başka adıma geçti ya da bekliyor. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır.
+        polite: öncelikli iş merge olmak üzereyse main şimdi değil, o girince bir kez alınır."""
         if self.others_merging(wi):   # başka işin PR set'i yarıda: kodu girmiş, testleri girmemiş bir main alınmaz
             self.store.save(wi)
             return True
@@ -2057,6 +2124,8 @@ class Orchestrator:
                 behind[full] = new
         if not behind:
             return False
+        if polite and self.yields(wi):
+            return True
         if not self.bump(wi, "refresh", "main iş sürerken yeniden değişti: " + ", ".join(behind)):
             return True
         done, conflicts = {}, {}
@@ -2159,7 +2228,7 @@ class Orchestrator:
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
                                  + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
             with self.exclusive():   # güncellik kontrolü ile merge arasına başka işin merge'ü giremez
-                if len(left) == len(order) and (self.notes_due(wi) or self.others_merging(wi) or self.refresh(wi)):
+                if len(left) == len(order) and (self.notes_due(wi) or self.others_merging(wi) or self.yields(wi) or self.refresh(wi)):
                     return
                 merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", "test-writer", full)
                 if merged:
@@ -2260,7 +2329,7 @@ class Orchestrator:
         repo.sync()
         fy = self.factory_yaml(repo)
         table = self.policy.path_table(fy)
-        if self.refresh(wi):   # reviewer'lar eskimiş bir branch'i incelemez
+        if self.refresh(wi, polite=True):   # reviewer'lar eskimiş bir branch'i incelemez
             return
         mark = self.fingerprint(wi)
         if wi.data.get("reviewed") == mark:   # main ile birleştirme işin değişikliğini değiştirmedi
