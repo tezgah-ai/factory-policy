@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import subprocess
 import tarfile
 
@@ -116,7 +117,10 @@ def test_test_command_comes_from_project_manifest(world):  # noqa: F811
     assert o.agent_tests(wi, fy, WEB) is None   # agent_tests yazılmamış repoda komut verilmez
     real = yaml.safe_load((P.root / "projects.yaml").read_text(encoding="utf-8"))["projects"]["conduit"]["agent_tests"]
     o.policy.projects["projects"][wi.project]["agent_tests"] = real
-    assert o.agent_tests(wi, fy, WEB) == {"command": "npm test", "after": ["npm run typecheck"]}
+    got = o.agent_tests(wi, fy, WEB)
+    assert got["command"] == "npm test" and got["after"] == ["npm run typecheck"]
+    out = " FAIL  tests/a.test.tsx > x\n FAIL  tests/a.test.tsx > y\n FAIL  tests/b.test.tsx > z\n"
+    assert set(re.findall(got["retry"]["failed"], out, re.M)) == {"tests/a.test.tsx", "tests/b.test.tsx"}
 
 
 def test_docker_trouble_is_not_the_agents_failure(world, monkeypatch, token):  # noqa: F811

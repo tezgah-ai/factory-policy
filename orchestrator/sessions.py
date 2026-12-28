@@ -32,6 +32,7 @@ TESTS_NOTE = """
 Bu session'da tek bir komut çalıştırabilirsin: `factory-test`. `repo/` klasörünün kopyasında bu reponun unit test'lerini ve kontrollerini koşar.
 
 - `factory-test`: hepsi. `factory-test <argüman>`: yalnızca test komutu, argüman eklenerek (örnek: `factory-test tests/test_x.py`).
+- Çalışırken yalnızca değişikliğinle ilgili test dosyalarını koş; hepsini sonda bir kez koşman yeter. Düşen dosyalar kendiliğinden tek başına yeniden koşulabilir; çıktının sonunda hangi hatanın gerçek olduğu yazar.
 - `done` göndermeden önce `factory-test`'i koş ve senin düzeltebileceğin hataları gider. Acceptance test'ler burada koşmaz; onları CI koşar.
 - Ağ kapalıdır: bu turda eklediğin yeni bir paket kurulu değildir ve onu import eden testler burada geçmez. Bunu düzeltmeye çalışma; CI kurar.
 """
