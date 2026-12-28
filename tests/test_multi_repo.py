@@ -472,6 +472,14 @@ def test_red_that_is_not_in_the_code_is_retried_once(world, monkeypatch):
     assert len(rows) == 1 and all("zamanlama" in n for n in rows[0]["notes"]) and "no_change" not in wi.data
 
 
+@pytest.mark.parametrize("written,step", [([HUB, API, WEB], "ci"), ([HUB, API], ""), ([], "")])
+def test_resume_in_tests_red_measures_first_when_all_tests_are_written(world, monkeypatch, written, step):
+    o, gh, wi, seen = world
+    wi.data["pr_set"] = [HUB, API, WEB] if written else []
+    monkeypatch.setattr(o, "pr_field", lambda w, r, k: "a" * 40 if r in written else None)
+    assert o.resume_step(wi, "tests_red") == step
+
+
 @pytest.mark.parametrize("values,state,accepted", [
     ({HUB: "green", API: "valid_red", WEB: "valid_red"}, "build", [HUB]),      # korunan davranışın acceptance test'i
     ({HUB: "green", API: "green", WEB: "green"}, "tests_red", []),             # işin hiç kırmızı testi yok
