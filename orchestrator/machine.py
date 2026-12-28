@@ -107,6 +107,7 @@ class Orchestrator:
         self._project_error: dict[str, str] = {}
         self._runner_down = False
         self._runner_retry = 0.0
+        self._limit_until = 0.0         # hesabın kullanım sınırı dolu: bu ana kadar session açılmaz
         self.draining = False   # güncelleme için duruluyor: yeni session başlatılmaz (`drain`)
         # İşler yan yana ilerler: kararlar ve veritabanı yalnızca sırayı tutan thread'indir; agent, GitHub ya da git ağı beklenirken
         # sıra bırakılır. Kontrol ile sonucu bölünmemesi gereken yerler (merge) `exclusive` içindedir.
@@ -756,6 +757,8 @@ class Orchestrator:
         lim = self.policy.limits["session"]
         if self.draining:   # güncelleme öncesi: iş olduğu adımda bekler, yeni süreç onu oradan sürdürür
             return None
+        if time.time() < self._limit_until:
+            return None
         if time.time() < self._runner_retry:   # az önce container hazırlanamadı; kısa bir ara verilir
             return None
         if lim["runner"] == "docker" and not container.available():
@@ -782,8 +785,17 @@ class Orchestrator:
             self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
             self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
             return None
+        if res.limited:   # hesap sınırı: hiçbir session çalışamaz; iş hata saymadan bekler (conduit-hub#414)
+            until = self.usage_limit(res.error, wi.id)
+            if not optional and not wi.data.get("limit_told"):
+                wi.data["limit_told"] = True
+                self.store.save(wi)
+                self.comment(wi.repo, wi.issue, f"⏳ Claude kullanım sınırı doldu ({res.error[:200]}). İş {until} UTC'de kendiliğinden yeniden denenecek; bir şey yapmanız gerekmiyor.")
+            return None
         if not res.ok and optional:
             return None
+        if res.ok:
+            wi.data.pop("limit_told", None)
         if res.ok and not optional:
             wi.data.pop("resume_note", None)   # ilk başarılı session'a kadar taşınır
         if not res.ok:
@@ -795,6 +807,14 @@ class Orchestrator:
             return None
         wi.data["session_failures"] = 0
         return res
+
+    def usage_limit(self, error: str, wid: str | None) -> str:
+        """Yeni session'ları sınırın yenileneceği ana kadar durdurur; o anı `SS:dd` olarak döndürür. Aynı bekleme audit log'a bir kez yazılır."""
+        now = time.time()
+        if now >= self._limit_until:
+            self._limit_until = sessions.limit_ends(error, now, self.policy.limits["session"].get("usage_limit_recheck_minutes", 60) * 60)
+            self.store.audit(wid, "orchestrator", "usage.limited", {"until": datetime.fromtimestamp(self._limit_until, timezone.utc).isoformat(timespec="seconds"), "error": error[:200]})
+        return f"{datetime.fromtimestamp(self._limit_until, timezone.utc):%H:%M}"
 
     def auth_kind(self) -> str:
         """Agent hangi kimlikle çalışır: API key (ödenen) ya da abonelik (plan sınırından düşer)."""
