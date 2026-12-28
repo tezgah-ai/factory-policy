@@ -77,6 +77,7 @@ orchestrator:
   fix_window_hours: 12            # `/fix` yorumları ne kadar geriye okunur (orchestrator kapalıyken yazılanlar)
   evidence: true                  # biten işin ekran görüntüleri ve API cevapları intent issue'suna yazılır
   findings_issue: true            # iş kapanırken tutmayan reviewer bulguları hub'da bir takip issue'suna yazılır
+  findings_skip: [green_on_main]  # takip issue'suna yazılmayan kategoriler: "test ürün kodundan önce de geçiyordu" notu bir iş istemez (audit log'da kalır)
   backup_keep: 30                 # biten her işten sonra alınan kayıt yedeklerinden kaçı saklanır (FACTORY_BACKUP_DIR)
   observe_to_issue: [existing-test-changed, unit-test-skip, acceptance-count, dependency-added, contract-break]   # merge olan PR'daki bu gözlemler issue'ya da yazılır
   records_repo: factory-records   # biten işlerin audit log'u, CI raporları ve kayıt yedeği bu private repoya yazılır; "" kapatır

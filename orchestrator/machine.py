@@ -1299,6 +1299,13 @@ class Orchestrator:
         ring = sorted(c for c in reach(ahead) if c in jobs and mine in reach(edges[c]))
         return ring if all(self.place(wi) < self.place(jobs[c]) for c in ring) else []
 
+    def unqueued(self, wi: WorkItem) -> str:
+        """İşin sıradan neden çıktığı: beklenen iş her zaman bitmiş olmaz (conduit-hub#415), kayıt gerçeği söyler."""
+        left = [w for w in self.siblings(wi) if w.data.get("change_id") in wi.data.get("waits_for", [])]
+        if not left:
+            return "beklenen iş bitti"
+        return "beklemeye gerek kalmadı; hâlâ süren: " + ", ".join(f"#{w.issue}" for w in left) + (" (karşılıklı bekleme çözüldü, bu iş önce geçti)" if wi.data.get("loop_told") else " (yalnızca ayrı gereksinimler ekliyor ya da insan bağımlılığı kaldırdı)")
+
     def holding(self, wi: WorkItem) -> int:
         """Bu iş bitmeden başlayamayan işlerin sayısı; onları bekleyenler de sayılır."""
         waits = {w.data.get("change_id"): set(w.data.get("waits_for", [])) for w in self.siblings(wi) if w.step == "queued"}
@@ -1383,7 +1390,7 @@ class Orchestrator:
                 return self.store.transition(wi, "intent", "", "beklenen iş bitti, spec güncel hâle göre yazılıyor")
             self.dispatch_gate(wi, wi.data["spec_pr"])
             self.clear_wait(wi)
-            return self.store.transition(wi, "intent", "lint", "beklenen iş bitti")
+            return self.store.transition(wi, "intent", "lint", self.unqueued(wi))
         if wi.step == "waiting_answer":
             new = self.human_comments(wi, wi.data.get("asked_after", 0))
             if new:
@@ -1665,7 +1672,7 @@ class Orchestrator:
                 return self.store.transition(wi, "intent", "", "beklenen iş bitti, spec güncel hâle göre yazılıyor")
             self.dispatch_gate(wi, pr_no)
             self.clear_wait(wi)
-            return self.store.transition(wi, "spec", "gate", "beklenen iş bitti")
+            return self.store.transition(wi, "spec", "gate", self.unqueued(wi))
         if wi.step == "gate":
             ok = self.gate_ok(wi, sha, pr_no)
             green = self.checks_green(wi.repo, sha)
@@ -2790,7 +2797,7 @@ class Orchestrator:
 
     def track_findings(self, wi: WorkItem) -> None:
         """Son verdict'lerin işi tutmayan bulgularını hub'da iş başına bir issue'ya yazar. Hata işin kapanmasını tutmaz."""
-        rows = [(role, f) for role, fs in wi.data.get("findings", {}).items() for f in fs]
+        rows = [(role, f) for role, fs in wi.data.get("findings", {}).items() for f in fs if f["category"] not in self.policy.limits["orchestrator"].get("findings_skip", [])]
         if not rows or wi.data.get("findings_issue") or not self.policy.limits["orchestrator"]["findings_issue"]:
             return
         rows.sort(key=lambda r: -SEVERITY.index(r[1]["severity"]))

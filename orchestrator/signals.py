@@ -23,6 +23,7 @@ WHERE = {"factory": "fabrika", "project": "proje (kod, test ya da spec)", "exter
 SURE = {"high": "yüksek", "medium": "orta", "low": "düşük"}
 DEPENDS = "önce bitmesi gereken iş"           # `depends_on` beklemesinin nedeni (machine.py): insanın onayladığı bekleme uyarı değildir
 HIDDEN = re.compile(r"holdout", re.I)         # holdout senaryoları hiçbir agent'a ve public issue'ya geçmez
+NEAR = 15                                    # park'ın nedenini söyleyen uyarı en çok bu kadar dakika önce çıkmıştır
 DIGEST, OTHERS = 60_000, 20_000               # uyarının session'ının ve öteki session'ların özet sınırı (karakter)
 
 
@@ -87,7 +88,7 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
         elif e == "chain.checked" and not d.get("ok"):
             hit("chain_gap", r, r["seq"], "Karar zinciri eksik: " + "; ".join(d.get("gaps") or [])[:400])
         elif e == "transition" and d.get("to") == "parked/":
-            near = [s for s in out if s["work_item"] == r["work_item"] and when(r["ts"]) - when(s["ts"]) <= timedelta(minutes=15)]
+            near = [s for s in out if s["work_item"] == r["work_item"] and when(r["ts"]) - when(s["ts"]) <= timedelta(minutes=NEAR)]
             if not near:   # nedeni zaten uyarı olduysa ikincisi yazılmaz
                 hit("parked", r, r["seq"], f"İş park edildi: {str(d.get('reason') or '').strip()[:300]}")
     limit = rules.get("approval_waiting", {}).get("minutes", 60)
@@ -164,9 +165,10 @@ class Signals:
     def warn(self) -> None:
         o, now = self.o, datetime.now(timezone.utc)
         since = now - timedelta(minutes=self.cfg.get("window_minutes", 60))
+        back = since - timedelta(minutes=NEAR)   # bir park'ı bastıran uyarı pencereden önce çıksa da görülür: eski park yeniden uyarı olmaz (conduit-hub#444)
         q = """SELECT * FROM audit WHERE ts >= ? AND (event IN ('session.finished', 'error', 'code.unchanged', 'chain.checked')
                OR event = 'transition' AND json_extract(detail, '$.to') = 'parked/') ORDER BY seq"""
-        rows = [dict(r) | {"detail": json.loads(r["detail"])} for r in o.store.db.execute(q, (since.isoformat(timespec="seconds"),))]
+        rows = [dict(r) | {"detail": json.loads(r["detail"])} for r in o.store.db.execute(q, (back.isoformat(timespec="seconds"),))]
         waiting, queued = [], []
         for w in o.store.all(active_only=True):
             if (w.state, w.step) == ("spec", ""):
@@ -177,6 +179,8 @@ class Signals:
                 if r and not (r["reason"] or "").startswith(DEPENDS):
                     queued.append((w, dict(r) | {"reason": r["reason"] or ""}))
         for s in find(rows, waiting, self.cfg.get("rules") or {}, now, o.policy.limits["session"]["timeout_minutes"], queued):
+            if s["rule"] not in ("approval_waiting", "queue_waiting") and when(s["ts"]) < since:
+                continue
             if HIDDEN.search(s["text"]) or o.store.db.execute("SELECT 1 FROM audit WHERE work_item = ? AND event = 'signal.raised' AND json_extract(detail, '$.key') = ? LIMIT 1",
                                                               (s["work_item"], s["key"])).fetchone():
                 continue
