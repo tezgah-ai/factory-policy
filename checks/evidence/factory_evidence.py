@@ -100,12 +100,49 @@ def pytest_runtest_call(item):
         except Exception:
             real = None
     item._factory_calls = calls
+    item._factory_closed = []
+    browser = item.funcargs.get("browser") if IDS else None
+    try:
+        keep_closing(browser, item._factory_closed)
+    except Exception:
+        pass
     yield
+    try:
+        del browser.new_context
+    except Exception:
+        pass
     if callable(real):
         try:
             del api.call   # sınıfın kendi işlevi geri gelir
         except Exception:
             pass
+
+
+def keep_closing(browser, kept: list[bytes]) -> None:
+    """Testin açıp kendisi kapattığı pencere (ikinci cihaz, ikinci kullanıcı) test bitince yoktur: son ekranı kapanırken alınır."""
+    real = getattr(browser, "new_context", None)
+    if not callable(real):
+        return
+
+    def new_context(*a, **k):
+        ctx = real(*a, **k)
+        try:
+            close = ctx.close
+
+            def closing(*x, **y):
+                for p in list(ctx.pages):
+                    try:
+                        if not p.is_closed() and p.url != "about:blank":
+                            kept.append(p.screenshot(type="jpeg", quality=70, timeout=5000))
+                            del kept[:-KEEP_PAGES]
+                    except Exception:
+                        pass
+                return close(*x, **y)
+            ctx.close = closing
+        except Exception:
+            pass
+        return ctx
+    browser.new_context = new_context
 
 
 def shots(item) -> list:
@@ -133,9 +170,13 @@ def pytest_runtest_makereport(item, call):
         out = Path(os.environ["FACTORY_EVIDENCE_DIR"])
         out.mkdir(parents=True, exist_ok=True)
         name, images = hashlib.sha256(item.nodeid.encode()).hexdigest()[:12], []
-        for n, p in enumerate(shots(item), 1):
+        closed = getattr(item, "_factory_closed", [])
+        for n, p in enumerate([*closed, *shots(item)][-KEEP_PAGES:], 1):
             try:
-                p.screenshot(path=str(out / f"{name}-{n}.jpg"), type="jpeg", quality=70, timeout=5000)
+                if isinstance(p, bytes):
+                    (out / f"{name}-{n}.jpg").write_bytes(p)
+                else:
+                    p.screenshot(path=str(out / f"{name}-{n}.jpg"), type="jpeg", quality=70, timeout=5000)
                 images.append(f"{name}-{n}.jpg")
             except Exception:
                 pass
