@@ -1225,6 +1225,8 @@ class Orchestrator:
         for w in self.siblings(wi):
             if (w.state, w.step) not in near or (n := self.holding(w)) <= mine:
                 continue
+            if self.behind(w):   # nasıl olsa main alıp yeniden koşacak: yol vermek kazandırmaz (conduit-hub#373, 16 dakika boşa bekledi)
+                continue
             seen = wi.data.setdefault("yielded", {})
             if w.id not in seen:
                 seen[w.id] = time.time()
@@ -2212,6 +2214,16 @@ class Orchestrator:
         return wi.data.get("code_repos") or [wi.repo]
 
     # --- güncel main ----------------------------------------------------------------------------
+    def behind(self, wi: WorkItem) -> dict[str, list[str]]:
+        """İşin branch'inde olmayan, main'e girmiş dosyalar: {repo: dosyalar}. Boş değilse iş merge'den önce main alır ve yeniden sınanır."""
+        table, skip, out = self.policy.path_table(self.factory_yaml(self.repo(wi.repo))), self.policy.limits["orchestrator"]["refresh_ignore"], {}
+        for full in self.pr_set(wi):
+            repo = self.repo(full)
+            repo.sync()
+            if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if not any(matches(g, f) for g in skip) and (table.classify(f) not in ("spec", "archive") or f.startswith(f"openspec/changes/{wi.data['change_id']}/"))]:
+                out[full] = new
+        return out
+
     def refresh(self, wi: WorkItem, polite: bool = False) -> bool:
         """İş yazılırken main'e başka bir işin kodu ya da testi girdiyse main'i işin branch'ine merge eder; CI ve birleşik acceptance
         ikisini birlikte sınar. True: iş başka adıma geçti ya da bekliyor. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır.
@@ -2220,13 +2232,7 @@ class Orchestrator:
             self.store.save(wi)
             return True
         branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
-        behind, skip = {}, self.policy.limits["orchestrator"]["refresh_ignore"]
-        for full in self.pr_set(wi):
-            repo = self.repo(full)
-            repo.sync()
-            if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if not any(matches(g, f) for g in skip) and (table.classify(f) not in ("spec", "archive") or f.startswith(f"openspec/changes/{wi.data['change_id']}/"))]:
-                behind[full] = new
-        if not behind:
+        if not (behind := self.behind(wi)):
             return False
         if polite and self.yields(wi):
             return True
