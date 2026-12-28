@@ -34,6 +34,7 @@ Bu session'da tek bir komut çalıştırabilirsin: `factory-test`. `repo/` klas�
 - `factory-test`: hepsi. `factory-test <argüman>`: yalnızca test komutu, argüman eklenerek (örnek: `factory-test tests/test_x.py`).
 - Çalışırken yalnızca değişikliğinle ilgili test dosyalarını koş; hepsini sonda bir kez koşman yeter. Düşen dosyalar kendiliğinden tek başına yeniden koşulabilir; çıktının sonunda hangi hatanın gerçek olduğu yazar.
 - `done` göndermeden önce `factory-test`'i koş ve senin düzeltebileceğin hataları gider. Acceptance test'ler burada koşmaz; onları CI koşar.
+- Bütün testler süre sınırında bitmezse (`… saniyede bitmedi`) onları parça parça koşup tamamlamaya çalışma. Yalnızca bu change'in testlerini ve değiştirdiğin dosyaların testlerini koş, geçince `done` gönder; bütün testleri push'tan sonra CI koşar ve düşen olursa sana döner. Session'ın süresi sınırlıdır; dolarsa yazdığın kod kaybolur.
 - Ağ kapalıdır: bu turda eklediğin yeni bir paket kurulu değildir ve onu import eden testler burada geçmez. Bunu düzeltmeye çalışma; CI kurar.
 """
 SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|^GH_|^GITHUB_|^AZURE_|^ARM_|^AWS_|^CLAUDE|^ANTHROPIC_|^FACTORY_", re.I)
