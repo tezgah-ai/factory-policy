@@ -7,10 +7,11 @@ import yaml
 from checks import intent_lint
 from checks.common.policy import Policy
 from orchestrator import interactions
+from orchestrator.sessions import SessionResult
 
 from . import helpers as H
 from .helpers import OPERATOR, write
-from .test_multi_repo import world  # noqa: F401
+from .test_multi_repo import CH, world  # noqa: F401
 from .test_resume import FlowGH, events, start
 from .test_side_by_side import jobs, refs
 
@@ -118,3 +119,38 @@ def test_intent_schema_accepts_depends_on(tmp_path, rows, ok):
     write(pr, {f"openspec/changes/{H.CHANGE}/intent.yaml": text})
     res = intent_lint.run(pr, H.base_tree(tmp_path / "base"), H.CHANGE, f"wi/{H.WI}/spec", Policy(), skip_openspec=True)
     assert ("intent-schema" not in {i.rule for i in res.failed}) is ok
+
+
+def test_waiting_job_is_reviewed_once_when_its_turn_comes(tmp_path, monkeypatch):
+    """conduit-hub#377 bitince bekleyen dört iş incelendi; üçü kendi beklediği iş bitince yeniden incelenecekti."""
+    o, wi, other, _ = pair(tmp_path, monkeypatch, interactions={"8": "ekranı uymalı"})
+    monkeypatch.setattr(o, "rules_changed", lambda *a: False)
+    third = o.store.create(wi.project, wi.repo, 8, "sha")
+    third.data["change_id"] = "bulunamadi"
+    o.store.transition(third, "deployed_test", "done")
+    o.s_spec(wi, {})                                   # onay okunur; ilgili iş bitmiş olsa da inceleme sırayı bekler
+    for _ in range(3):
+        o.s_spec(wi, {})
+    assert (wi.state, wi.step) == ("spec", "queued") and [w.issue for w, _ in interactions.due(o, wi)] == [8]
+    o.store.transition(other, "deployed_test", "done")
+    o.s_spec(wi, {})
+    assert (wi.state, wi.step) == ("intent", "") and sorted(w.issue for w, _ in interactions.due(o, wi)) == [8, 9]
+
+
+@pytest.mark.parametrize("rules, step, head", [(False, "queued", True), (True, "lint", False)])
+def test_approval_survives_when_only_main_moved(world, monkeypatch, rules, step, head):  # noqa: F811
+    """conduit-hub#373: agent hiçbir şeyi değiştirmedi, yalnızca main alındı diye onay düşmüştü."""
+    o, gh, wi, _ = world
+    sha = "s" * 40
+    wi.data.update(spec_head=sha, approved_sha=sha, spec_pr=99, change_id=CH, interactions={"50": "uymalı"})
+    o.store.transition(wi, "intent", "")
+    w = o.store.create(wi.project, wi.repo, 50, "sha")
+    w.data["change_id"] = "baska"
+    o.store.transition(w, "deployed_test", "done")
+    pushed = []
+    monkeypatch.setattr(o, "session", lambda wi, role, *a, **k: SessionResult(role, True, {"type": "done"}, changed=[]))
+    monkeypatch.setattr("orchestrator.sessions.push", lambda *a, **k: pushed.append(1) or "n" * 40)
+    for name, value in {"stale_spec": True, "rules_changed": rules, "queued": False, "read_depends": "", "free_numbers": None, "dispatch_gate": None}.items():
+        monkeypatch.setattr(o, name, lambda *a, v=value: v)
+    o.s_intent(wi, {"title": "Sürüm", "body": ""})
+    assert wi.step == step and (wi.data["spec_head"] == sha) is head and bool(pushed) is not head
