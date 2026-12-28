@@ -1495,6 +1495,7 @@ class Orchestrator:
         wi.data["change_id"] = ids.pop()
         with self.exclusive():
             self.free_numbers(wi, repo, res)
+        self.tidy_proposal(wi, res)
         sha = sessions.push(res, repo, branch=branch, base_ref="origin/main", work_item=wi.id, summary=f"spec: {wi.data['change_id']}", policy=self.policy, token=self.role_token(res.role, wi.repo), refresh=stale)
         if sha is None:
             sha = repo.sha(f"origin/{branch}")
@@ -1566,6 +1567,23 @@ class Orchestrator:
                      + why.replace("\n", "\n> "))
         self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
         return True
+
+    PR_ONLY = ("Kapsanan bulgular", "Agent'ın kararları", "Süren işlerle etkileşim", "İnsandan beklenen")
+
+    def tidy_proposal(self, wi: WorkItem, res: sessions.SessionResult) -> None:
+        """PR açıklamasının bölümü proposal.md'ye de yazıldıysa oradan çıkarılır; yoksa intent-lint spec'i yalnızca bu yüzden geri döndürür (conduit-hub#459).
+        Bölüm PR açıklamasında yoksa dokunulmaz: bilgi kaybolmaz, lint söyler."""
+        f = res.workspace / "repo" / "openspec" / "changes" / wi.data["change_id"] / "proposal.md"
+        if not f.is_file():
+            return
+        text, gone = f.read_text(encoding="utf-8"), []
+        for head in self.PR_ONLY:
+            mark = rf"^## {re.escape(head)}[ \t]*$"
+            if re.search(mark, res.pr_body or "", re.M) and (new := re.sub(mark + r"\n(?:(?!## ).*(?:\n|\Z))*", "", text, flags=re.M)) != text:
+                text, gone = new, [*gone, head]
+        if gone:
+            f.write_text(text.rstrip() + "\n", encoding="utf-8", newline="\n")
+            self.store.audit(wi.id, "orchestrator", "proposal.tidied", {"sections": gone})
 
     def free_numbers(self, wi: WorkItem, repo: Repo, res: sessions.SessionResult) -> None:
         """Aynı anda yazılan iki spec aynı senaryo numarasını seçebilir; ilki merge olunca ötekinin onayı yalnızca numara yüzünden düşerdi.

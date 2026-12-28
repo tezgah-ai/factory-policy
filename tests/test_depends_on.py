@@ -164,7 +164,7 @@ def test_approval_survives_when_only_main_moved(world, monkeypatch, rules, step,
     pushed = []
     monkeypatch.setattr(o, "session", lambda wi, role, *a, **k: SessionResult(role, True, {"type": "done"}, changed=[]))
     monkeypatch.setattr("orchestrator.sessions.push", lambda *a, **k: pushed.append(1) or "n" * 40)
-    for name, value in {"stale_spec": True, "rules_changed": rules, "queued": False, "read_depends": "", "free_numbers": None, "dispatch_gate": None}.items():
+    for name, value in {"stale_spec": True, "rules_changed": rules, "queued": False, "read_depends": "", "free_numbers": None, "tidy_proposal": None, "dispatch_gate": None}.items():
         monkeypatch.setattr(o, name, lambda *a, v=value: v)
     o.s_intent(wi, {"title": "Sürüm", "body": ""})
     assert wi.step == step and (wi.data["spec_head"] == sha) is head and bool(pushed) is not head

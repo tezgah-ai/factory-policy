@@ -6,6 +6,7 @@ import pytest
 from orchestrator import interactions, sessions
 from orchestrator.sessions import SessionResult
 from tests.test_multi_repo import API, CH, HUB, WEB, drive, fetch_once, world  # noqa: F401  (fixture'lar)
+from tests.helpers import write
 from tests.test_resume import SHA, FlowGH, start
 
 BODY = """Özet #97.
@@ -71,6 +72,7 @@ def test_changed_spec_goes_to_a_new_approval(world, monkeypatch):  # noqa: F811
     body = "Koyu tema eklendi\n\n## Süren işlerle etkileşim\n\nYok\n"
     monkeypatch.setattr(o, "session", lambda wi, role, *a, **k: SessionResult(role, True, {"type": "done"}, changed=[f"openspec/changes/{CH}/tasks.md"], pr_body=body))
     monkeypatch.setattr(o, "free_numbers", lambda *a: None)
+    monkeypatch.setattr(o, "tidy_proposal", lambda *a: None)
     monkeypatch.setattr("orchestrator.sessions.push", lambda *a, **k: "n" * 40)
     monkeypatch.setattr(o, "queued", lambda *a: False)
     monkeypatch.setattr(o, "dispatch_gate", lambda *a: None)
@@ -150,3 +152,16 @@ def test_red_ci_checks_the_spec_before_the_coder(world, monkeypatch):  # noqa: F
         o.advance(o.store.get(wi.id))
     assert prompts[0].startswith("# Rol: coder") and "Son koşuda düşen testler" in prompts[0] and "test_menu düştü" in prompts[0]
     assert "last_red" not in drive(o, o.store.get(wi.id), {"verify"}).data
+
+
+def test_pr_sections_are_taken_out_of_the_proposal(world, tmp_path):  # noqa: F811
+    """conduit-hub#459: PR açıklamasının iki bölümü proposal.md'ye de yazıldı, spec yalnızca bu yüzden bir tur geri döndü."""
+    from types import SimpleNamespace as NS
+    o = world[0]
+    wi = o.store.all()[0]
+    wi.data["change_id"] = "x"
+    f = write(tmp_path / "ws", {"repo/openspec/changes/x/proposal.md": "## Neden\n\na\n\n## Davranış değişiklikleri\n\nYok\n\n## Kapsanan bulgular\n\n- `#1/1`\n\n## Agent'ın kararları\n\n- k\n"}) / "repo/openspec/changes/x/proposal.md"
+    o.tidy_proposal(wi, NS(workspace=tmp_path / "ws", pr_body="## Kapsanan bulgular\n\n- `#1/1`\n"))
+    assert f.read_text(encoding="utf-8") == "## Neden\n\na\n\n## Davranış değişiklikleri\n\nYok\n\n## Agent'ın kararları\n\n- k\n"   # PR açıklamasında olmayan bölüm silinmez
+    o.tidy_proposal(wi, NS(workspace=tmp_path / "ws", pr_body="## Agent'ın kararları\n\n- k\n"))
+    assert f.read_text(encoding="utf-8").endswith("Yok\n")
