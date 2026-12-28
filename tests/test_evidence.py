@@ -19,9 +19,13 @@ import pytest
 class Page:
     url = "http://x/"
     def is_closed(self): return False
-    def screenshot(self, path, **k): open(path, "wb").write(b"jpg")
+    def screenshot(self, path=None, **k): return open(path, "wb").write(b"jpg") if path else b"kapanan"
+class Context:
+    def __init__(self, owner): self.owner, self.pages = owner, [Page()]
+    def close(self): self.owner.contexts.remove(self)
 class Browser:
-    def __init__(self): self.contexts = [type("C", (), {"pages": [Page()]})()]
+    def __init__(self): self.contexts = [Context(self)]
+    def new_context(self, **k): self.contexts.append(Context(self)); return self.contexts[-1]
 class Api:
     def call(self, method, path, body=None, token=None): return 200, {"user": {"token": "gizli", "name": "ada"}}
     def post(self, path, body=None): return self.call("POST", path, body)
@@ -41,6 +45,11 @@ def test_api(api, record_property):
 def test_red(page, record_property):
     record_property("wi", "AC-x-003")
     assert False
+def test_second_device(page, browser, record_property):
+    record_property("wi", "AC-x-004")
+    other = browser.new_context(viewport={})
+    other.close()
+    assert len(browser.contexts) == 1
 def test_other(page, record_property):
     record_property("wi", "AC-x-009")
 '''
@@ -49,11 +58,13 @@ def test_other(page, record_property):
 def test_plugin_records_only_the_jobs_scenarios_and_masks_secrets(tmp_path):
     (tmp_path / "conftest.py").write_text(CONFTEST, encoding="utf-8")
     (tmp_path / "test_x.py").write_text(TESTS, encoding="utf-8")
-    env = {**os.environ, "PYTHONPATH": str(PLUGIN), "PYTEST_ADDOPTS": "-p factory_evidence", "FACTORY_EVIDENCE_DIR": str(tmp_path / "e"), "FACTORY_EVIDENCE_IDS": "AC-x-001 AC-x-002 AC-x-003"}
+    env = {**os.environ, "PYTHONPATH": str(PLUGIN), "PYTEST_ADDOPTS": "-p factory_evidence", "FACTORY_EVIDENCE_DIR": str(tmp_path / "e"), "FACTORY_EVIDENCE_IDS": "AC-x-001 AC-x-002 AC-x-003 AC-x-004"}
     p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)], env=env, cwd=tmp_path, capture_output=True, text=True)
-    assert "1 failed, 3 passed" in p.stdout, p.stdout + p.stderr
+    assert "1 failed, 4 passed" in p.stdout, p.stdout + p.stderr
     rows = {r["scenarios"][0]: r for r in (json.loads(f.read_text(encoding="utf-8")) for f in (tmp_path / "e").glob("*.json"))}
-    assert set(rows) == {"AC-x-001", "AC-x-002", "AC-x-003"}
+    assert set(rows) == {"AC-x-001", "AC-x-002", "AC-x-003", "AC-x-004"}
+    first, last = rows["AC-x-004"]["images"]      # testin kapattığı pencere de kanıttadır (conduit-hub#248)
+    assert (tmp_path / "e" / first).read_bytes() == b"kapanan" and (tmp_path / "e" / last).read_bytes() == b"jpg"
     assert len(rows["AC-x-001"]["images"]) == 1 and rows["AC-x-003"]["outcome"] == "failed"
     call = rows["AC-x-002"]["calls"][0]
     assert call["status"] == 200 and call["body"] == {"password": "***", "name": "ada"} and call["path"] == "/api/users?token=***"
