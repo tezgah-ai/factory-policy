@@ -1865,10 +1865,12 @@ class Orchestrator:
             if not red:
                 wi.data["feedback"] = ""
                 wi.data.pop("red_before", None)
+                wi.data.pop("last_red", None)
                 wi.data["only_acceptance"] = False   # bundan sonraki geri bildirim reviewer'ındır
                 wi.data.pop("no_change", None)
                 self.dispatch_holdout(wi, wi.data["work_head"])
                 return self.store.transition(wi, "verify", "", "ci yeşil")
+            wi.data["last_red"] = self.digest(wi, res, self.factory_yaml(hub))[:8000]   # araya conflict ya da spec düzeltmesi girse de coder düşen testleri bilir (conduit-hub#246)
             # etkileşimi yazılmış bir iş bittiyse kırmızının sebebi eskiyen spec olabilir: coder'dan ve merge'den önce gözden geçirilir (conduit-hub#245)
             if not interactions.closing(self, wi) and self.notes_due(wi):
                 return
@@ -1883,6 +1885,7 @@ class Orchestrator:
             wi.data["only_acceptance"] = red == [wi.repo] and self.multi(wi)
             hub.sync()
             heads = ", ".join((f"{r.split('/')[1]} " if self.multi(wi) else "") + (self.pr_field(wi, r, "work_head") or "")[:7] for r in red)
+            wi.data.pop("last_red", None)
             fb = f"CI başarısız (commit {heads}).\n\n" + self.digest(wi, res, self.factory_yaml(hub))
             try:
                 s = json.loads((res[wi.repo][1] / "ci-summary.json").read_text(encoding="utf-8"))
@@ -1911,7 +1914,8 @@ class Orchestrator:
                     + ("Öteki servislerin kodu aynı anda yazılıyor olabilir; servisler arasındaki interface için onaylı change'i ve `docs/`'u esas al.\n" if len(batch) > 1 else "")
                     + ("Geri bildirimdeki sorun bu repodan kaynaklanmıyorsa hiçbir dosyayı değiştirmeden `done` gönder ve `summary`'ye nedenini yaz.\n" if self.multi(wi) and wi.data.get("feedback") else "")
                     + (f"\n## Geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else
-                       "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", []))))
+                       "\n## tests-red\n\n" + "\n".join(f"- `{t['file']}` {t['name']}: {t['reason']}" for t in wi.data.get("tests_red", {}).get("tests", [])))
+                    + (f"\n## Son koşuda düşen testler\n\nBu koşudan sonra main ya da spec değişti ve sonuç henüz yinelenmedi. Sebebi hâlâ kodda duruyorsa bu turda düzelt:\n\n{wi.data['last_red']}\n" if wi.data.get("last_red") else ""))
             jobs.append(dict(role="coder", task=task, inputs={}, branch=branch, **self.multi_args(wi, "coder", full)))
         idle, notes, trouble, asked, tests = [], [], [], None, {}
         for full, res in zip(batch, self.parallel(wi, jobs)):   # biten reponun kodu, ötekinin sorununu beklemeden push edilir

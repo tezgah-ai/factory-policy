@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from orchestrator import interactions
+from orchestrator import interactions, sessions
 from orchestrator.sessions import SessionResult
 from tests.test_multi_repo import API, CH, HUB, WEB, drive, fetch_once, world  # noqa: F401  (fixture'lar)
 from tests.test_resume import SHA, FlowGH, start
@@ -129,6 +129,7 @@ def test_red_ci_checks_the_spec_before_the_coder(world, monkeypatch):  # noqa: F
         wi = o.store.get(wi.id)
     other(o, wi, {})
     monkeypatch.setattr(o, "results", lambda *a: {HUB: ({"conclusion": "failure"}, "yok")})
+    monkeypatch.setattr(o, "digest", lambda *a: "test_menu düştü")
     coders = len([x for x in seen if x[0] == "coder"])
     o.s_build(wi, {})
     assert wi.state == "intent" and "menüye uymalı" in wi.data["amend"]["why"]
@@ -136,3 +137,16 @@ def test_red_ci_checks_the_spec_before_the_coder(world, monkeypatch):  # noqa: F
     o.s_intent(wi, {"title": "Sürüm", "body": ""})
     assert (wi.state, wi.step, wi.data["hub_ahead"], wi.data["notes_seen"]) == ("build", "ci", True, ["50"])
     assert len([x for x in seen if x[0] == "coder"]) == coders
+    # araya giren adım düşen testleri unutturmaz: sıradaki coder turu onları görür (conduit-hub#246: üç hata 40 dakika kimseye ulaşmadı)
+    for name in ("results", "digest", "session"):
+        monkeypatch.delattr(o, name)
+    real, prompts = sessions.run_agent, []
+    monkeypatch.setattr(sessions, "run_agent", lambda ws, prompt, *a: prompts.append(prompt) or real(ws, prompt, *a))
+    wi.data.update(coder_first="spec değişti", hub_ahead=False)
+    o.store.save(wi)
+    for _ in range(6):
+        if prompts:
+            break
+        o.advance(o.store.get(wi.id))
+    assert prompts[0].startswith("# Rol: coder") and "Son koşuda düşen testler" in prompts[0] and "test_menu düştü" in prompts[0]
+    assert "last_red" not in drive(o, o.store.get(wi.id), {"verify"}).data
