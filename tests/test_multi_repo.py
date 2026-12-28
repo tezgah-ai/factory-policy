@@ -578,6 +578,16 @@ def test_written_code_is_measured_again_before_the_coder_after_an_amendment(worl
     assert (wi.step, wi.data["todo"], wi.data["feedback"]) == ("ci", [], "") and "coder" not in [n for n, *_ in seen[before:]]
 
 
+def test_revision_before_the_first_test_still_gets_tests_in_every_repo(world):
+    """conduit-hub#375: `/revise` PR set kurulmadan geldi; yalnızca hub'ın testleri yazıldı ve iş olmayan bir commit'i arayıp durdu."""
+    o, gh, wi, seen = world
+    assert wi.state == "tests_red" and "pr_set" not in wi.data
+    wi.data.update(amend={"from": "tests_red", "why": "w", "pr": 99, "after": {}, "new": True}, spec_pr=98)
+    o.amended(wi)
+    wi = drive(o, wi, {"build"})
+    assert all(o.pr_field(wi, r, "work_head") for r in (API, WEB, HUB)) and [n for n, *_ in seen].count("test writer") == 3
+
+
 def test_code_repos_take_main_before_ci_after_an_amendment(world, tmp_path):
     """conduit-hub#188: hub biten işin testlerini aldı, web kodunu almadı; koşu 13 dakika boşa kırmızı koştu."""
     o, gh, wi, seen = world

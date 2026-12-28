@@ -1693,7 +1693,7 @@ class Orchestrator:
             self.holdout_skipped(wi, "orchestrator", "onaylı spec sonradan düzeltildi")
         wi.data.update(feedback=fb, spec_amended=a["why"] if a.get("new") else True)
         if a["from"] == "tests_red":
-            wi.data["todo"] = list(self.pr_set(wi))
+            wi.data["todo"] = list(wi.data.get("pr_set", []))   # `/revise` ilk testten önce geldiyse PR set henüz yok: boş liste, s_tests_red'de bütün repolar demektir (conduit-hub#375)
             return self.store.transition(wi, "tests_red", "", "düzeltilen spec merge oldu")
         wi.data.update(todo=list(dict.fromkeys([wi.repo, *self.code_repos(wi)])), after_tests=a["after"])
         self.store.transition(wi, "verify", "test_fix", "düzeltilen spec merge oldu, testler güncelleniyor")
