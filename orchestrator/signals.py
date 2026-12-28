@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,6 +64,8 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
             who = f"`{r['actor']}`" + (f" ({repo})" if repo else "")
             if err == "session timeout":
                 hit("session_timeout", r, r["seq"], f"{who} {timeout_minutes:g} dakikalık süre sınırına takıldı; bu session'da yazdığı kayboldu.", session=session)
+            elif sessions.usage_limited(err):   # hesap sınırı: orchestrator bekler ve işe kendisi yazar (`usage.limited`)
+                continue
             elif not d.get("ok"):
                 hit("session_failed", r, hashlib.sha256(f"{r['actor']}{repo}{same(err)}".encode()).hexdigest()[:12], f"{who} hatayla bitti: {err[:300]}", session=session)
             elif minutes > rules.get("session_near_limit", {}).get("minutes", 25):
@@ -179,7 +182,7 @@ class Signals:
 
     def diagnose(self) -> None:
         o = self.o
-        if SLOT in o._running or o.draining or not (sig := self.next()) or o.kill_switch():
+        if SLOT in o._running or o.draining or time.time() < o._limit_until or not (sig := self.next()) or o.kill_switch():
             return
         if o.policy.limits["session"]["runner"] == "docker" and not container.available():
             return
@@ -242,7 +245,9 @@ class Signals:
     def answer(self, wi: WorkItem, sig: dict, res: sessions.SessionResult) -> None:
         o, q = self.o, res.request
         cost = {"signal": sig["seq"], "rule": sig["detail"]["rule"], "project": wi.project, "cost_usd": round(res.cost_usd, 4), "seconds": res.seconds}
-        if res.infra:   # container hazırlanamadı: `next` bir kez daha dener
+        if res.limited:
+            o.usage_limit(res.error, wi.id)
+        if res.infra or res.limited:   # agent çalışamadı: `next` bir kez daha dener
             return o.store.audit(wi.id, ROLE, "diagnosis.failed", cost | {"error": res.error})
         good = res.ok and q.get("type") == "done" and q.get("cause") and q.get("where") in WHERE and not HIDDEN.search(json.dumps(q, ensure_ascii=False))
         if good:

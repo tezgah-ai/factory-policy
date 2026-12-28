@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from checks.common.paths import any_match
@@ -76,6 +77,35 @@ class SessionResult:
     workspace: Path | None = None
     seconds: float = 0.0
     infra: bool = False   # container hazırlanamadı ya da çıktısı alınamadı; agent'ın hatası değil
+
+    @property
+    def limited(self) -> bool:
+        return not self.ok and usage_limited(self.error)
+
+
+USAGE_LIMIT = re.compile(r"hit your [\w -]*limit", re.I)
+RESETS = re.compile(r"resets (?:([A-Z][a-z]{2} \d{1,2})(?:,| at)? )?(\d{1,2})(?::(\d\d))? ?(am|pm) \(UTC\)", re.I)
+
+
+def usage_limited(error: str) -> bool:
+    """Hesabın kullanım sınırı doldu mu? Agent'ın ya da işin hatası değildir; bütün session'lar aynı nedenle düşer."""
+    return bool(USAGE_LIMIT.search(error or ""))
+
+
+def limit_ends(error: str, now: float, recheck: float) -> float:
+    """Yeni session'ın açılabileceği an. Mesajdaki saat okunur; en çok `recheck` saniye beklenir: saat okunamasa da, sınır erken
+    kalksa da iş uzun süre durmaz."""
+    if not (m := RESETS.search(error)):
+        return now + recheck
+    t = datetime.fromtimestamp(now, timezone.utc)
+    try:
+        day = datetime.strptime(f"{t.year} {m[1]}", "%Y %b %d") if m[1] else t
+        end = t.replace(month=day.month, day=day.day, hour=int(m[2]) % 12 + 12 * (m[4].lower() == "pm"), minute=int(m[3] or 0), second=0, microsecond=0)
+    except ValueError:
+        return now + recheck
+    if not m[1] and end < t - timedelta(hours=1):   # saat ertesi güne ait; az önce geçmiş saat ise sınır yeni kalkmıştır
+        end += timedelta(days=1)
+    return min(max(end.timestamp(), now) + 60, now + recheck)
 
 
 def snapshot(root: Path) -> dict[str, str]:
