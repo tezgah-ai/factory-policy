@@ -43,7 +43,7 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import container, dependencies, evidence, findings, interactions, sessions
+from . import container, dependencies, evidence, findings, interactions, merges, sessions
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
@@ -2303,8 +2303,10 @@ class Orchestrator:
                 self.park(wi, f"{full} main'i ile conflict var ve dosyalar agent'ların yazabildiği yollar değil: {', '.join(files[:8])}. "
                               f"`{branch}` branch'inde çözüp push edin, sonra `resume` verin.")
                 return True
+            fixed = self.settle_merge(wi, full, branch, previous, sha, files, table)
+            sha, files = fixed.pop("sha"), fixed.pop("left")
             self.set_pr_field(wi, full, "work_head", sha)
-            done[full] = {"sha": sha, "previous": previous, "from_main": new[:50], "conflicts": files}
+            done[full] = {"sha": sha, "previous": previous, "from_main": new[:50], "conflicts": files, **fixed}
             if files:
                 conflicts[full] = files
         self.store.audit(wi.id, "orchestrator", "branch.refreshed", {"repos": done})
@@ -2327,6 +2329,32 @@ class Orchestrator:
             wi.data["feedback"] = ""
             self.store.transition(wi, "build", "ci", "main ile birleştirildi")
         return True
+
+    def settle_merge(self, wi: WorkItem, full: str, branch: str, previous: str, sha: str, files: list[str], table) -> dict:
+        """Main alındıktan sonra karar istemeyen işleri yapar: yalnızca ekleme olan conflict'ler ve migration numarası (`merges`). Merge commit'i
+        git'in ürettiği gibi kalır; düzeltme, dosyanın sahibi olan rolün ayrı commit'idir (gate-policy, path-ownership). Kalan conflict agent'a gider."""
+        lim, repo = self.policy.limits["orchestrator"], self.repo(full)
+        try:
+            edits, solved, moved = merges.plan(repo.dir, previous, sha, files, lim["renumber_migrations"], lim["merge_additions"])
+        except Exception as e:   # bir kolaylıktır: olmazsa iş eskisi gibi agent'a gider
+            self.store.audit(wi.id, "orchestrator", "error", {"where": "settle_merge", "repo": full, "error": f"{type(e).__name__}: {e}"[:500]})
+            return {"sha": sha, "left": files}
+        roles = {self.policy.role(r)["path_class"]: r for r in (("coder", "test-writer") if full in self.code_repos(wi) else ("test-writer",))}
+        for cls, role in roles.items():
+            mine = {f: t for f, t in edits.items() if table.classify(f) == cls}
+            if not mine:
+                continue
+
+            def apply(wt: Path, mine=mine) -> None:
+                for f, text in mine.items():
+                    if text is None:
+                        (wt / f).unlink()
+                    else:
+                        (wt / f).write_bytes(text.encode("utf-8"))
+            sha = repo.commit_and_push(branch, "origin/main", apply, f"main ile uyum: {', '.join(sorted(f for f, t in mine.items() if t is not None))[:200]}\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
+                                       (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), token=self.role_token(role, full)) or sha
+        done = {f for f in edits if table.classify(f) in roles}
+        return {"sha": sha, "left": [f for f in files if f not in done], "solved": [f for f in solved if f in done], "renumbered": [f for f in moved if f in done]}
 
     def fingerprint(self, wi: WorkItem) -> dict[str, str]:
         """İşin main'e göre değişikliğinin özeti; satır numaraları sayılmaz. Aynı kaldıysa önceki inceleme geçerlidir."""
