@@ -472,6 +472,15 @@ def test_red_that_is_not_in_the_code_is_retried_once(world, monkeypatch):
     assert len(rows) == 1 and all("zamanlama" in n for n in rows[0]["notes"]) and "no_change" not in wi.data
 
 
+def test_resume_in_build_keeps_only_code_repos(world, monkeypatch):
+    o, gh, wi, seen = world
+    monkeypatch.setattr(o, "code_repos", lambda w: [API, WEB])
+    wi.data["todo"] = [HUB]
+    assert o.resume_step(wi, "build") == "" and wi.data["todo"] == []       # boş liste: bütün kod repoları
+    wi.data["todo"] = [WEB]
+    assert o.resume_step(wi, "build") == "" and wi.data["todo"] == [WEB]    # API bitmişti
+
+
 @pytest.mark.parametrize("written,step", [([HUB, API, WEB], "ci"), ([HUB, API], ""), ([], "")])
 def test_resume_in_tests_red_measures_first_when_all_tests_are_written(world, monkeypatch, written, step):
     o, gh, wi, seen = world
@@ -496,12 +505,12 @@ def test_red_is_required_once_per_work_item(world, monkeypatch, values, state, a
     monkeypatch.setattr(o, "pr_field", lambda w, r, k: heads[r])
     monkeypatch.setattr(o, "digest", lambda *a: "")
     monkeypatch.setattr(o, "set_status", lambda r, sha, ctx, ok, d, role=None: said.append((r, sha, ctx, ok)))
-    wi.data["work_head"] = heads[HUB]
+    wi.data.update(work_head=heads[HUB], todo=[HUB])   # önceki tur hub'ı geri çevirmişti
     o.s_tests_red(wi, {})
     got = o.store.get(wi.id)
     assert (got.state, got.step) == (state, "")
     assert said == [(r, heads[r], "tests-red", True) for r in accepted]
-    assert got.data.get("todo", []) == ([] if state == "build" else [r for r in values if values[r] != "valid_red" and r not in accepted])
+    assert (state != "build" or "todo" not in got.data) and got.data.get("todo", []) == ([] if state == "build" else [r for r in values if values[r] != "valid_red" and r not in accepted])
 
 
 def test_repeated_red_goes_to_test_writer_with_the_coders_reasons(world, monkeypatch):
