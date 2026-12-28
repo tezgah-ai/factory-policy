@@ -40,6 +40,19 @@ intent_lint:
 dependencies:
   advisories: enforce             # yeni ya da sürümü değişen paketin güvenlik uyarısı: off | observe | enforce (düzeltilmiş sürüm varsa coder'a döner)
   npm_level: high                 # npm'de bu seviye ve üstü döner; altı yalnızca kaydedilir (PyPI seviye vermez, hepsi döner)
+signals:                          # fabrikanın kendi aksamalarını fark etmesi; yalnızca issue'ya yazar, hiçbir işi durdurmaz
+  mode: observe                   # off: uyarı ve teşhis kapalı
+  window_minutes: 60              # uyarı bu kadar geriye bakar (orchestrator kapalıyken olanlar)
+  rules:                          # mode: off tek kuralı kapatır; diagnose: true ise nedeni bir agent araştırır
+    session_timeout: {mode: observe, diagnose: true}                        # agent süre sınırına takıldı
+    session_near_limit: {mode: observe, diagnose: true, minutes: 25}        # agent bu kadar dakikayı aştı
+    session_failed: {mode: observe, diagnose: true}                         # agent hatayla bitti
+    error_repeated: {mode: observe, diagnose: true, times: 3, minutes: 10}  # aynı işte aynı hata tekrarlanıyor
+    red_not_code: {mode: observe, diagnose: true}                           # agent "sorun kodda değil" dedi, o commit'in ci'ı kırmızı
+    approval_waiting: {mode: observe, diagnose: false, minutes: 60}         # spec onay bekliyor
+  diagnosis:                      # sınır dolunca uyarı yine yazılır, agent çalışmaz; 0: teşhis kapalı
+    per_work_item: 3
+    per_day: 10
 orchestrator:
   poll_seconds: 10                # değişmemiş cevaplar ETag ile okunur ve GitHub kotasından düşmez
   github_parallel: 4              # aynı anda yapılan en çok GitHub çağrısı; işler cevap beklerken birbirini tutmaz

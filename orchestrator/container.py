@@ -170,6 +170,14 @@ def copy_out(name: str, src: str, dest: Path) -> None:
     unpack(p.stdout, dest)
 
 
+def keep_state(name: str, state: Path) -> None:
+    """Session'ın transcript'i: yalnızca inceleme kaydıdır, alınamaması session'ı düşürmez."""
+    try:
+        copy_out(name, "/state", state)
+    except (InfraError, OSError, subprocess.TimeoutExpired, tarfile.TarError):
+        pass
+
+
 def run(ws: Path, prompt: str, args: list[str], policy: Policy, *, tests: bool) -> tuple[subprocess.CompletedProcess | None, float]:
     """`claude <args>` komutunu container'da çalıştırır. (süreç, saniye) döner; süre aşımında süreç None'dır."""
     lim = policy.limits["session"]
@@ -205,7 +213,9 @@ def run(ws: Path, prompt: str, args: list[str], policy: Policy, *, tests: bool) 
         try:
             p = subprocess.run([exe, "start", "-ai", name], input=prompt, timeout=lim["timeout_minutes"] * 60, **text)
         except subprocess.TimeoutExpired:
-            return None, time.time() - t0
+            seconds = time.time() - t0
+            keep_state(name, state)   # süre neye harcandı: teşhis bu kayda bakar
+            return None, seconds
         seconds = time.time() - t0
         if p.returncode and not p.stdout.strip() and "Error response from daemon" in p.stderr:
             raise InfraError(f"docker start: {p.stderr.strip()[-400:]}")
@@ -214,10 +224,7 @@ def run(ws: Path, prompt: str, args: list[str], policy: Policy, *, tests: bool) 
             copy_out(name, "/ws/outbox", ws)
         except subprocess.TimeoutExpired as e:
             raise InfraError(f"container'ın çıktısı {e.timeout} saniyede alınamadı")
-        try:
-            copy_out(name, "/state", state)   # yalnızca inceleme kaydı; alınamaması session'ı düşürmez
-        except (InfraError, OSError, subprocess.TimeoutExpired, tarfile.TarError):
-            pass
+        keep_state(name, state)
         return p, seconds
     finally:
         docker("rm", "-f", name, check=False)

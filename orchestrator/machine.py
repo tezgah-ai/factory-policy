@@ -48,6 +48,7 @@ from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
 from .records import Records
+from .signals import Signals
 from .store import Store, WorkItem
 
 MARK = "<!-- factory:orchestrator -->"
@@ -100,6 +101,7 @@ class Orchestrator:
         self.records = Records(self)
         self.evidence = Evidence(self)
         self.board = Board(self)
+        self.signals = Signals(self)
         self._untracked_gate: dict[str, float] = {}   # head SHA -> gate-policy'nin istendiği an
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
@@ -775,7 +777,7 @@ class Orchestrator:
         self.store.save(wi)
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
-                                                           "seconds": res.seconds, "error": res.error, "total_cost_usd": round(wi.cost_usd, 4)})
+                                                           "seconds": res.seconds, "error": res.error, "session": res.workspace.name if res.workspace else "", "total_cost_usd": round(wi.cost_usd, 4)})
         if res.infra:   # agent hiç çalışamadı ya da çıktısı alınamadı: iş hata saymadan bekler ve yeniden dener
             self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
             self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
@@ -886,6 +888,7 @@ class Orchestrator:
             self.board.sync()
             self.records.publish()   # kendi hatasını yakalar
             self.evidence.publish()
+            self.signals.tick()   # kendi hatasını yakalar
 
     def look_around(self) -> bool:
         """Yeni intent'ler ve işe ait olmayan PR'lar. False: GitHub'a erişilemedi, bu tick atlanır."""
@@ -2176,7 +2179,7 @@ class Orchestrator:
         red = {} if wi.data.get("only_acceptance") else {
             r: run["id"] for r in self.code_repos(wi) if r != wi.repo and (run := self.ci_run(r, self.pr_field(wi, r, "work_head"))) and run["conclusion"] == "failure"}
         n = wi.data["no_change"] = wi.data.get("no_change", 0) + 1
-        self.store.audit(wi.id, "orchestrator", "code.unchanged", {"times": n, "notes": [x[:600] for x in notes]})
+        self.store.audit(wi.id, "orchestrator", "code.unchanged", {"times": n, "notes": [x[:600] for x in notes], "red": [r.split("/")[1] for r in red]})
         wi.data["round_changed"] = False
         wi.data.pop("todo", None)
         self.clear_wait(wi)
