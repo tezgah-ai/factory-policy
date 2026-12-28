@@ -40,6 +40,20 @@
       }
     },
     "nondeterministic": {"type": "array", "items": {"type": "string", "pattern": "^AC-[a-z0-9]+(-[a-z0-9]+)*-[0-9]{3}$"}},
-    "open_questions": {"type": "array", "items": {"type": "string"}}
+    "open_questions": {"type": "array", "items": {"type": "string"}},
+    "depends_on": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["issue", "reason", "by"],
+        "properties": {
+          "issue": {"type": "integer", "minimum": 1},
+          "reason": {"type": "string", "minLength": 10, "maxLength": 300},
+          "by": {"enum": ["agent", "human"]}
+        }
+      }
+    }
   }
 }

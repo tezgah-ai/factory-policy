@@ -43,7 +43,7 @@ def related(o, wi) -> list[tuple[object, str]]:
     for w in o.store.all():
         if w.repo != wi.repo or w.id == wi.id or str(w.issue) in seen or w.state == "cancelled":
             continue
-        notes = [n for n in (mine.get(str(w.issue)), w.data.get("interactions", {}).get(str(wi.issue))) if n]
+        notes = [n for n in ((wi.data.get("depends_on") or {}).get(str(w.issue), {}).get("reason"), mine.get(str(w.issue)), w.data.get("interactions", {}).get(str(wi.issue))) if n]
         if notes or unseen(wi, w):
             out.append((w, " / ".join(dict.fromkeys(notes)) or UNSEEN))
     return out
