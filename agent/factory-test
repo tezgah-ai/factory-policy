@@ -23,7 +23,7 @@ shutil.copytree("/ws/repo", RUN, ignore=shutil.ignore_patterns("node_modules", "
 env = {"HOME": "/tmp", "LANG": "C.UTF-8", "CI": "1", "NO_COLOR": "1", "PATH": f"{DEPS}/venv/bin:/usr/local/bin:/usr/bin:/bin", **cfg.get("env", {})}
 
 
-def sh(cmd, quiet=False, timeout=240):
+def sh(cmd, quiet=False, timeout=420):   # agent'ın komut sınırı 600 saniyedir (container.py); hazırlık ve tekrar da ona sığmalı
     argv = shlex.split(cmd) if isinstance(cmd, str) else cmd
     try:
         p = subprocess.run(argv, cwd=RUN, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
