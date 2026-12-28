@@ -5,7 +5,8 @@
 Tekrar çalıştırılabilir. Reponun içeriği (factory.yaml, workflow'lar, issue formu) elle ya da şablondan eklenir;
 örnek: tezgah-ai/factory-drill-fixture.
 
---ruleset: main için PR zorunluluğu ve required check'ler (`ci`, `gate-policy`). Free planda yalnızca public
+--ruleset: main için PR zorunluluğu, yalnızca GitHub Actions'ın yazabildiği required check'ler (`ci`, `gate-policy`) ve merge'ü
+merge kimliğiyle (identity.yaml, `merge_identity`) repo yöneticisine bırakan ikinci bir ruleset. Free planda yalnızca public
 repoda kurulabilir; kurulamazsa uyarı yazılır ve devam edilir (eksik katman kabul edilir; merge'ü orchestrator tutar).
 """
 from __future__ import annotations
@@ -19,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from checks.common.github import GitHub, GitHubError  # noqa: E402
 from checks.common.policy import Policy  # noqa: E402
 
+ACTIONS_APP = 15368   # GitHub Actions'ın App ID'si: required check'i yalnızca o yazarsa sayılır, aynı adlı status'ü yazan başka bir App sayılmaz
+ADMIN_ROLE = 5        # RepositoryRole: admin
 LABELS = {
     "intent": ("1d76db", "Fabrikaya verilen iş"),
     "resume": ("0e8a16", "Park edilmiş işi devam ettir"),
@@ -72,16 +75,22 @@ def main() -> int:
                                                                   "require_code_owner_review": False, "require_last_push_approval": False,
                                                                   "required_review_thread_resolution": False, "allowed_merge_methods": ["merge"]}},
                           {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": False,
-                                                                            "required_status_checks": [{"context": "ci"}, {"context": sc["gate_policy"]}]}}]}
-        try:
-            existing = [r for r in gh.get(f"repos/{a.repo}/rulesets") if r["name"] == body["name"]]
-            if existing:
-                gh.put(f"repos/{a.repo}/rulesets/{existing[0]['id']}", body)
-            else:
-                gh.post(f"repos/{a.repo}/rulesets", body)
-            print("ruleset: factory-main")
-        except GitHubError as e:
-            print(f"UYARI: ruleset kurulamadı ({e.status}): {e.body[:200]}")
+                                                                            "required_status_checks": [{"context": c, "integration_id": ACTIONS_APP} for c in ("ci", sc["gate_policy"])]}}]}
+        # Merge'ü yalnızca merge kimliği ve repo yöneticisi yapabilir: yazan rollerin App'i `contents: write` taşısa da main'i ilerletemez.
+        # Ayrı ruleset'tir: buradaki istisna, factory-main'deki required check'leri atlatmaz.
+        who = {"name": "factory-merge", "target": "branch", "enforcement": "active", "conditions": body["conditions"], "rules": [{"type": "update"}],
+               "bypass_actors": [{"actor_id": policy.role(policy.identity["merge_identity"])["app_id"], "actor_type": "Integration", "bypass_mode": "always"},
+                                 {"actor_id": ADMIN_ROLE, "actor_type": "RepositoryRole", "bypass_mode": "always"}]}
+        for b in (body, who):
+            try:
+                existing = [r for r in gh.get(f"repos/{a.repo}/rulesets") if r["name"] == b["name"]]
+                if existing:
+                    gh.put(f"repos/{a.repo}/rulesets/{existing[0]['id']}", b)
+                else:
+                    gh.post(f"repos/{a.repo}/rulesets", b)
+                print(f"ruleset: {b['name']}")
+            except GitHubError as e:
+                print(f"UYARI: {b['name']} ruleset'i kurulamadı ({e.status}): {e.body[:200]}")
     return 0
 
 

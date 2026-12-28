@@ -7,9 +7,11 @@
 schema: factory/identity@1
 mode: apps
 # Orchestrator'ın kendi yazmaları (issue yorumu, label, workflow tetikleme, tests-red ve holdout status'leri):
-#   app:      `orchestrator` App'i. Merge'ü PR'ı açan rolün App'i yapar; operator token'ı gerekmez.
+#   app:      `orchestrator` App'i; operator token'ı gerekmez.
 #   operator: operator hesabının token'ı (gh auth).
 orchestrator_identity: app
+# Merge'ü yapan App. Hiçbir agent rolünün App'i değildir: kodu, testi ya da spec'i yazan merge etmez.
+merge_identity: archive
 bootstrap_operators:
   - login: sahinaksoy
     id: 34480726

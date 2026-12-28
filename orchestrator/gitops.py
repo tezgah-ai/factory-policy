@@ -49,10 +49,10 @@ class Repo:
     @staticmethod
     def _auth_args(token: str) -> list[str]:
         return ["-c", "http.extraheader=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode(),
-                "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "credential.helper="]
+                "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "credential.helper="]
 
     def git(self, *args, cwd: Path | None = None, check: bool = True, auth: bool = False, token: str | None = None) -> str:
-        cmd = ["git", *((self._auth_args(token) if token else self._auth) if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"]), *args]
+        cmd = ["git", *((self._auth_args(token) if token else self._auth) if auth else ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "core.longpaths=true"]), *args]
         p = subprocess.run(cmd, cwd=cwd or self.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args[:3])}: {p.stderr.strip()[-400:].replace(self.token, '***').replace(token or '***', '***')}")
