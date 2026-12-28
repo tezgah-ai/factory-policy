@@ -148,6 +148,7 @@ def test_names_in_behavior_section_need_no_backticks(tmp_path):
     assert "proposal-sections" not in bad(lint(tmp_path / "a", prop=proposal(body=body)))
     assert "proposal-sections" in bad(lint(tmp_path / "b", prop=proposal(body=body.split("\n")[0])))
     assert "proposal-sections" in bad(lint(tmp_path / "c", prop=proposal(body=body + "\n- AC-notes-001: bugün a → bu işten sonra b")))
+    assert "proposal-sections" not in bad(lint(tmp_path / "d", prop=proposal(body=body + "\n- Silme onayı: bugün kalıcı der → bu işten sonra 30 gün der")))   # conduit-hub#299: ek açıklama
 
 
 def test_carried_scenario_with_altered_text_is_a_silent_change(tmp_path):

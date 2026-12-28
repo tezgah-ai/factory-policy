@@ -340,7 +340,9 @@ def _proposal(res: Result, add, ch: Change, intent: dict, policy: Policy, rel: s
     else:
         names = {n for n, _, _ in effect.statements}
         ids = named(body, changed_ids | names)
-        ok = ids is not None and bool(ids) and changed_ids <= set(ids) <= changed_ids | names and (bool(changed_ids) or names <= set(ids))
+        # beklenen kalemlerin hepsi olmalı; onaycıya ek açıklama serbesttir, değişmeyen bir senaryoyu değişmiş göstermek değildir
+        wrong = {i for i in ids or () if re.fullmatch(r"AC-[a-z0-9-]+-\d{3}", i)} - changed_ids
+        ok = bool(ids) and not wrong and changed_ids <= set(ids) and (bool(changed_ids) or names <= set(ids))
         add("proposal-sections", ok, "\"Davranış değişiklikleri\" her değişen ya da kaldırılan senaryoyu (yalnızca gereksinim cümlesi değişiyorsa gereksinimin adını) "
             f"``- `<ID>`: bugün ... → bu işten sonra ...`` biçiminde yazar. Beklenen: {sorted(changed_ids or names)}", file=f)
     if list(sub) != IMPACT_SUBSECTIONS:
