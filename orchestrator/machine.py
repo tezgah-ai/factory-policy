@@ -950,6 +950,7 @@ class Orchestrator:
         with self.turn:
             self.board.sync()
             self.records.publish()   # kendi hatasını yakalar
+            self.records.watch_disk()
             self.evidence.publish()
             self.signals.tick()   # kendi hatasını yakalar
 
@@ -1582,7 +1583,7 @@ class Orchestrator:
         text, gone = f.read_text(encoding="utf-8"), []
         for head in self.PR_ONLY:
             mark = rf"^## {re.escape(head)}[ \t]*$"
-            if re.search(mark, res.pr_body or "", re.M) and (new := re.sub(mark + r"\n(?:(?!## ).*(?:\n|\Z))*", "", text, flags=re.M)) != text:
+            if head in (res.pr_body or "") and (new := re.sub(mark + r"\n(?:(?!## ).*(?:\n|\Z))*", "", text, flags=re.M)) != text:
                 text, gone = new, [*gone, head]
         if gone:
             f.write_text(text.rstrip() + "\n", encoding="utf-8", newline="\n")
@@ -2614,6 +2615,8 @@ class Orchestrator:
                     self.set_status(r, self.pr_field(wi, r, "work_head"), ctx[role], True, "değişiklik aynı; önceki inceleme geçerli", role=role)
             self.store.audit(wi.id, "orchestrator", "verdict.carried", {"heads": {r: self.pr_field(wi, r, "work_head") for r in order}})
             return self.verified(wi, left[0], sha)
+        if time.time() < self._limit_until and wi.data.get("limit_told"):   # kullanım sınırı beklenirken inceleme her turda yeniden hazırlanmaz (conduit-hub#456: 195 satır)
+            return
         results = self.results(wi, "verify")
         if results is None:
             return

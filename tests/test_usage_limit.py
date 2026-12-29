@@ -8,7 +8,7 @@ import pytest
 from orchestrator import sessions
 from orchestrator.signals import find
 
-from .test_multi_repo import world  # noqa: F401
+from .test_multi_repo import drive, world  # noqa: F401
 from .test_signals import RULES, T0, fail, row, tick
 from .test_signals import world as signal_world
 
@@ -58,3 +58,19 @@ def test_usage_limit_is_neither_a_signal_nor_a_lost_diagnosis(tmp_path, monkeypa
     o._limit_until = 0
     tick(o)
     assert len(calls) == 2
+
+
+def test_review_is_not_prepared_again_while_the_limit_is_waited(world, monkeypatch):  # noqa: F811
+    """conduit-hub#456: sınır iki saat doluyken ekran görüntüleri her dakika yeniden indirildi."""
+    o, gh, wi, seen = world
+    drive(o, wi, {"verify"})
+    asked, results = [], o.results
+    monkeypatch.setattr(o, "results", lambda *a: asked.append(1) or results(*a))
+    real = sessions.run_session
+    monkeypatch.setattr(sessions, "run_session", lambda **k: sessions.SessionResult(k["role_name"], False, error=MSG))
+    for _ in range(3):
+        o.advance(o.store.get(wi.id))
+    assert len(asked) == 1 and o.store.get(wi.id).state == "verify"
+    o._limit_until = 0
+    monkeypatch.setattr(sessions, "run_session", real)
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"

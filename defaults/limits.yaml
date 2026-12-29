@@ -83,4 +83,6 @@ orchestrator:
   records_repo: factory-records   # biten işlerin audit log'u, CI raporları ve kayıt yedeği bu private repoya yazılır; "" kapatır
   records_transcripts: true       # agent dökümleri de (sıkıştırılmış) kayıt reposuna yazılır; false: yalnızca özetleri audit log'da kalır
   records_anchor_minutes: 60      # audit log'un son hash'i, yeni satır varsa en çok bu aralıkla kayıt reposuna yazılır; 0: yalnızca iş bitince
+  drop_session_copies: true       # kaydı yayımlanan işin session'larındaki repo kopyaları silinir (aynı içerik git'tedir); döküm, girdi ve çıktı kalır
+  disk_free_gb: 5                 # kayıtların diskinde bundan az yer kalınca saatte bir `disk.low` yazılır, iş durmaz; 0: kapalı
   records_per_tick: 3             # bir tick'te en çok kaç işin kaydı aktarılır
