@@ -458,3 +458,70 @@ def test_secret_scan_reports_pattern_not_value(tmp_path):
     data = work_pr(tmp_path, [c], patches={"services/api/src/app/x.py": f"+TOKEN = '{token}'"})
     item = next(i for i in evaluate(data, P).items if i.rule == "secret-scan")
     assert item.status == "observe" and token not in item.message
+
+
+# --- main PR'dan sonra ilerlemiş (conduit-hub#490) ------------------------------------------
+
+def trace_of(*ids: str) -> str:
+    return "schema: factory/trace@1\nscenarios:\n" + "".join(
+        f"  {i}:\n    level: api\n    then:\n      - {{line: 1, kind: positive, test: t, file: acceptance/greeting/test_old.py}}\n" for i in ids)
+
+
+def coverage(tmp_path, *, fork=("AC-greeting-010",), main=("AC-greeting-010",), pr=("AC-greeting-010",), fork_spec=None, main_spec=None) -> list[str]:
+    """Önceki işlerin kayıtları: `fork` PR'ın ayrıldığı commit'te, `main` main'in ucunda, `pr` PR'da duranlar."""
+    from checks import acceptance_coverage
+    from checks.common.result import Result
+
+    def tree(name, ids, spec):
+        root = H.approved_base(tmp_path / name)
+        return H.write(root, {"acceptance/greeting/trace.yaml": trace_of(*ids), "openspec/specs/greeting/spec.md": "## Requirements\n\n### Requirement: X\nY (SHALL).\n"
+                              + "".join(f"\n#### Scenario: {i} Eski\n- **THEN** y\n" for i in (ids if spec is None else spec))})
+    f, m, p = tree("fork", fork, fork_spec), tree("main", main, main_spec), H.work_pr_tree(tmp_path / "pr")
+    H.write(p, {"acceptance/greeting/trace.yaml": H.TRACE + trace_of(*pr).split("scenarios:\n")[1]})
+    res = Result("t")
+    acceptance_coverage.run(p, m, Change(m, H.CHANGE), P, res, fork_dir=f)
+    return [i.message for i in res.failed if "ID" in i.message]
+
+
+def test_record_added_to_main_after_the_fork_is_not_removed_by_the_pr(tmp_path):
+    assert coverage(tmp_path, main=("AC-greeting-010", "AC-greeting-025")) == []
+
+
+def test_record_removed_by_the_pr_is_still_reported(tmp_path):
+    both = ("AC-greeting-010", "AC-greeting-025")
+    msgs = coverage(tmp_path, fork=both, main=both)
+    assert len(msgs) == 2 and all("AC-greeting-025" in m for m in msgs)
+
+
+def test_unknown_record_added_by_the_pr_is_still_reported(tmp_path):
+    assert any("fazla: ['AC-greeting-030']" in m for m in coverage(tmp_path, pr=("AC-greeting-010", "AC-greeting-030")))
+
+
+def test_record_whose_job_is_not_archived_yet_is_not_extra(tmp_path):
+    both = ("AC-greeting-010", "AC-greeting-025")
+    assert coverage(tmp_path, fork=both, main=both, pr=both, fork_spec=both[:1], main_spec=both[:1]) == []
+
+
+def test_fork_is_downloaded_only_if_main_moved_on(tmp_path, monkeypatch):
+    from checks.gate_policy import __main__ as gate
+    got = []
+
+    class GH:
+        token = "t"
+        fork = "main1"
+
+        def get(self, path, **k):
+            if "/compare/" in path:
+                assert path.endswith("/compare/main1...head1")
+                return {"merge_base_commit": {"sha": self.fork}}
+            if "/branches/" in path:
+                return {"commit": {"sha": "main1"}}
+            return {"head": {"sha": "head1", "ref": "b", "repo": {"full_name": "o/r"}}, "base": {"ref": "main"}}
+
+        def paginate(self, *a, **k):
+            return []
+    monkeypatch.setattr(gate, "checkout", lambda repo, sha, dest, token: got.append(sha) or dest)
+    gh = GH()
+    assert gate.collect(gh, "o/r", 1, tmp_path, None).fork_dir is None and got == ["head1", "main1"]
+    gh.fork = "old1"
+    assert gate.collect(gh, "o/r", 1, tmp_path, None).fork_dir == tmp_path / "fork-1" and got[-1] == "old1"

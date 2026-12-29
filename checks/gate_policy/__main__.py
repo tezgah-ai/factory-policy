@@ -143,6 +143,8 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     base_sha = gh.get(f"repos/{repo}/branches/{pr['base']['ref']}")["commit"]["sha"]
     base_dir = checkout(repo, base_sha, workdir / f"base-{number}", token)
     data = PRData(repo, number, pr, files, commits, reviews, statuses, pr_dir, base_dir, kill_switch)
+    if (fork := fork_sha(gh, repo, base_sha, pr["head"]["sha"])) != base_sha:   # main PR'dan sonra ilerlemiş
+        data.fork_dir = checkout(repo, fork, workdir / f"fork-{number}", token)
     owner, short = repo.split("/")
     hub = policy.hub_of(short) if policy else None
     if hub and hub != short:
@@ -153,10 +155,14 @@ def collect(gh: GitHub, repo: str, number: int, workdir: Path, kill_switch: str 
     return data
 
 
+def fork_sha(gh: GitHub, repo: str, base: str, head: str) -> str:
+    """PR'ın main'den ayrıldığı commit; branch main'i aldıysa aldığı commit."""
+    return gh.get(f"repos/{repo}/compare/{base}...{head}")["merge_base_commit"]["sha"]
+
+
 def contracts(gh: GitHub, repo: str, base: str, head: str, path: str) -> tuple[str | None, str | None]:
     """Karşılaştırma PR'ın main'den ayrıldığı commit'e göredir: main'e sonradan eklenen endpoint kaldırılmış sayılmaz."""
-    fork = gh.get(f"repos/{repo}/compare/{base}...{head}")["merge_base_commit"]["sha"]
-    return contract_text(gh, repo, fork, path), contract_text(gh, repo, head, path)
+    return contract_text(gh, repo, fork_sha(gh, repo, base, head), path), contract_text(gh, repo, head, path)
 
 
 def contract_text(gh: GitHub, repo: str, sha: str, path: str) -> str | None:

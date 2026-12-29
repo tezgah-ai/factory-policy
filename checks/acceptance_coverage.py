@@ -21,7 +21,10 @@ def count_tag(text: str, tag: str) -> int:
     return len(re.findall(re.escape(tag) + r"(?!\d)", text))
 
 
-def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Result, *, added_lines: dict[str, str] | None = None, tasks_repo: str | None = None) -> None:
+def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Result, *, added_lines: dict[str, str] | None = None, tasks_repo: str | None = None,
+        fork_dir: Path | None = None) -> None:
+    # fork_dir: PR'ın main'den ayrıldığı commit. Önceki işlerin kayıtları onunla karşılaştırılır: main'e sonradan giren işin kaydını bu PR silmiş sayılmaz (conduit-hub#490)
+    fork_dir = fork_dir or base_dir
     # tasks_repo: multi-repo'da hub'ın adı; görevlerin unit test'leri service repo'larındadır ve burada aranmaz
     mode = policy.mode("acceptance-coverage")
     add = lambda ok, msg, **kw: res.add("acceptance-coverage", ok, msg, mode=mode, **kw)  # noqa: E731
@@ -49,14 +52,17 @@ def run(pr_dir: Path, base_dir: Path, change: Change, policy: Policy, res: Resul
             add(False, "; ".join(errs[:5]), file=rel)
             continue
         entries = trace["scenarios"]
-        # Küme eşitliği: dosyadaki ID'ler = (main spec'teki ID'ler ∪ işin ID'leri) − işin kaldırdığı ID'ler
+        fork_f = fork_dir / rel
+        old = (yaml.safe_load(fork_f.read_text(encoding="utf-8")) or {}).get("scenarios", {}) if fork_f.is_file() else {}
+        # Küme eşitliği: dosyadaki ID'ler = (main spec'teki ID'ler ∪ işin ID'leri) − işin kaldırdığı ID'ler. PR ayrıldıktan sonra main spec'e
+        # giren ya da ondan çıkan ID'nin kaydı PR'da aranmaz; ayrıldığı main'de zaten duran kayıt (işi henüz arşivlenmemiş) fazla sayılmaz.
         gone = {i for i in effect.removed if SCENARIO_ID.match(i).group(1) == cap}
-        expected = ({i for i, c in main_spec_scenarios(base_dir, cap).items()} | set(ids)) - gone
-        add(set(entries) == expected, f"trace.yaml'daki ID'ler beklenen kümeyle aynı olmalı; eksik: {sorted(expected - set(entries))}, fazla: {sorted(set(entries) - expected)}", file=rel)
+        now, then = set(main_spec_scenarios(base_dir, cap)), set(main_spec_scenarios(fork_dir, cap))
+        missing = (((now & then) | set(ids)) - gone) - set(entries)
+        extra = set(entries) - ((now | then | set(old) | set(ids)) - gone)
+        add(not missing and not extra, f"trace.yaml'daki ID'ler beklenen kümeyle aynı olmalı; eksik: {sorted(missing)}, fazla: {sorted(extra)}", file=rel)
         # Önceki işlerin kayıtları değişmez
-        base_f = base_dir / rel
-        if base_f.is_file():
-            old = (yaml.safe_load(base_f.read_text(encoding="utf-8")) or {}).get("scenarios", {})
+        if fork_f.is_file():
             changed = sorted(i for i in old if i not in ids and i not in gone and entries.get(i) != old[i])
             add(not changed, f"işin change'inde olmayan ID'lerin kayıtları bu PR'da değişemez: {changed}", file=rel)
         for sid in sorted(gone):

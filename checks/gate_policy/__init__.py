@@ -55,6 +55,8 @@ class PRData:
     issue_closed: Callable[[int], bool] | None = None   # hub'daki intent issue'su kapalı mı (iptal edilen change'in kaldırılması)
     pr_merged: Callable[[str], bool] | None = None   # kısa repo adı -> aynı branch adlı PR merge olmuş mu (merge order)
 
+    fork_dir: Path | None = None   # PR'ın main'den ayrıldığı commit; None: main'in ucuyla aynı
+
     contracts: Callable[[str], tuple[str | None, str | None]] | None = None   # contract yolu -> (PR'ın main'den ayrıldığı commit'teki, PR'daki metin)
 
     @property
@@ -351,7 +353,7 @@ def evaluate(d: PRData, policy: Policy) -> Result:
         if d.hub_dir is not None:   # service repo'su: acceptance/ yoktur; yalnızca reponun görevlerine bakılır
             acceptance_coverage.task_unit_tests(d.pr_dir, change, change.tasks_by_repo().get(d.repo_name, []), policy, res)
         else:
-            acceptance_coverage.run(d.pr_dir, d.base_dir, change, policy, res, added_lines=plus, tasks_repo=d.repo_name if multi else None)
+            acceptance_coverage.run(d.pr_dir, d.base_dir, change, policy, res, added_lines=plus, tasks_repo=d.repo_name if multi else None, fork_dir=d.fork_dir)
 
     # manifest kapsamı (M2)
     for c in d.commits:
