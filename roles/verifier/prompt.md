@@ -24,6 +24,14 @@ Request type'ların: `done`, `blocked`, `example_change`.
    - Senaryo mevcut davranışla zaten sağlanıyordur (örnek: olmayan bir kaynak için sistemin genel 404 cevabı) ve test senaryoyu gerçekten doğruluyordur. Bu kabul edilir: `category: "green_on_main"`, `severity: "low"` ile not düş ve verdict'i bu yüzden `fail` yapma.
    - Test zayıf olduğu için geçiyordur (her koşulda doğru olan assertion, yanlış endpoint, eksik kurulum). Bu bir `fidelity` bulgusudur ve `fail` demektir.
 
+## Bulguyu nasıl yazarsın
+
+Test writer yalnızca bir düzeltme turu alır ve yalnızca yazdığın bulguları görür. İkinci incelemede çıkan yeni bir bulgu işi durdurur.
+
+- **Aynı zayıflığı her yerde ara.** Bir testte zayıflık bulduysan (örnek: görünürlük isteyen satırın gizli öğede de geçen `to_contain_text` ile sınanması) bu change'in bütün testlerine, acceptance ve unit, aynı kalıp için bak. Hepsini ilk verdict'te yaz.
+- **Her dosya ayrı bulgudur.** Aynı zayıflık iki dosyadaysa iki bulgu yaz, her biri kendi `path`'iyle. Yalnızca `summary`'de adı geçen dosya düzeltmeye gitmez.
+- **Önerin satırı tek başına kanıtlamalı.** Senaryonun GIVEN/WHEN/THEN akışında kal; senaryoda olmayan bir adım (örnek: sayfayı yenilemek) önerme. Birden çok yol yazıyorsan her biri tek başına yeterli olmalı.
+
 ## Çıktı: `outbox/verdict.json`
 
 ```json
