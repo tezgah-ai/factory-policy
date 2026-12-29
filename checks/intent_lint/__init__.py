@@ -17,6 +17,7 @@ import yaml
 
 from .. import archive_replay
 from ..common.delta import independent, OPS, Effect, main_requirements, scenario_key, spec_effect
+from ..common.paths import any_match
 from ..common.policy import Policy, schema_errors
 from ..common.result import Result
 from ..common.spec import (BRANCH, SCENARIO_ID, SCENARIO_ID_ANY, Change, all_ids_elsewhere, list_changes, main_spec_scenarios,
@@ -193,6 +194,10 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
                 add("tasks-repos", repos_in_tasks.index(there) < repos_in_tasks.index(here),
                     f"`{there}` (`{dep}`) `{here}` reposundan önce gelmeli: `{name}` ona bağlı (merge order)", file=f"{rel}/tasks.md")
     add("tasks-repos", bool(ch.task_numbers()), "tasks.md en az bir numaralı görev taşımalı (`- [ ] 1.1 ...`)", file=f"{rel}/tasks.md")
+    if (paths_mode := policy.mode("task-paths")) != "off":
+        bad = human_task_paths(ch.read("tasks.md") or "", policy, fy)
+        res.add("task-paths", not bad, "görev, hiçbir agent'ın yazamadığı dosyayı istiyor: " + ", ".join(f"{n} `{p}`" for n, p in bad)
+                + ". Dosyayı görevden çıkarın ve `outbox/pr.md`'nin `## İnsandan beklenen` bölümüne yazın", mode=paths_mode, file=f"{rel}/tasks.md")
 
     # --- proposal.md ---------------------------------------------------------------------
     _proposal(res, add, ch, intent, policy, rel, effect)
@@ -222,6 +227,26 @@ def run(pr_dir: Path, base_dir: Path, change_id: str, branch: str, policy: Polic
     res.data["scenarios"] = sorted(set(ids_here))
     res.data["behavior"] = {"modified": effect.modified, "removed": effect.removed, "carried": effect.carried, "statements": [n for n, _, _ in effect.statements]}
     return res
+
+
+def human_task_paths(tasks: str, policy: Policy, fy: dict | None = None) -> list[tuple[str, str]]:
+    """Görevlerde adı geçen, agent'ların yazamadığı dosyalar: (görev no, yol). Coder bu görevi yapamaz ve iş ancak kod aşamasında park edilir
+    (conduit-hub#531, `vite.config.ts`). Yalnızca bağlanamayan yollar, projenin human yolları ve `intent_lint.human_files` desenleri aranır: sınıfı belirsiz
+    her adı saymak (`api.ts`, `user.password`) 104 eski görev listesinde 25 yanlış uyarı veriyordu."""
+    table = policy.path_table(fy)
+    patterns = [*policy.ownership.get("unbindable", []), *(policy.limits.get("intent_lint", {}).get("human_files") or []),
+                *(x for p in table.project_human for x in (p, f"{p}/**"))]
+    out, repo = [], ""
+    for ln in tasks.splitlines():
+        if ln.startswith("## "):
+            repo = ln[3:].strip()
+        if not (m := re.match(r"^- \[[ xX]\] (\d+(?:\.\d+)+)\b", ln)):
+            continue
+        for name in re.findall(r"`([^`\s]+)`", ln):
+            path = re.sub(r":\d+(-\d+)?$", "", name).removeprefix("./").removeprefix(f"{repo}/")
+            if any_match(patterns, path) and table.classify(path) == "human" and (m[1], path) not in out:
+                out.append((m[1], path))
+    return out
 
 
 def _lines(p: Path) -> list[str]:

@@ -10,6 +10,7 @@ rules:
   acceptance-result: enforce   # multi-repo: birleşik preview'ın sonucu. Tek repoda aynı iş required `ci`'ın içindedir; bu yüzden enforce başlar
   manifest-scope: enforce
   intent-lint: enforce
+  task-paths: enforce          # görev, agent'ların yazamadığı bir dosyayı istiyor (conduit-hub#531 park oldu); spec onaya gitmeden intent agent'a döner
   point1-approval: enforce
   spec-integrity: enforce
   acceptance-coverage: enforce
