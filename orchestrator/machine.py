@@ -2614,6 +2614,8 @@ class Orchestrator:
                     self.set_status(r, self.pr_field(wi, r, "work_head"), ctx[role], True, "değişiklik aynı; önceki inceleme geçerli", role=role)
             self.store.audit(wi.id, "orchestrator", "verdict.carried", {"heads": {r: self.pr_field(wi, r, "work_head") for r in order}})
             return self.verified(wi, left[0], sha)
+        if time.time() < self._limit_until and wi.data.get("limit_told"):   # kullanım sınırı beklenirken inceleme her turda yeniden hazırlanmaz (conduit-hub#456: 195 satır)
+            return
         results = self.results(wi, "verify")
         if results is None:
             return
