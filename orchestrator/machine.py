@@ -1318,23 +1318,35 @@ class Orchestrator:
             held |= new
         return len(held)
 
+    NEAR = (("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "gate"))   # bitmeye yakın adımlar, sırasıyla
+
+    def turn_of(self, wi: WorkItem) -> tuple:
+        """Bitmeye yakın işin merge sırasındaki yeri; büyük olan önce geçer: çok iş bekleten, çok kez main almış, ileri adımda olan, önce onaylanan."""
+        when, wid = self.place(wi)
+        at = self.NEAR.index((wi.state, wi.step)) if (wi.state, wi.step) in self.NEAR else -1
+        return self.holding(wi), wi.data.get("rounds", {}).get("refresh", 0), at, tuple(-ord(c) for c in f"{when} {wid or wi.id}")
+
     def yields(self, wi: WorkItem) -> bool:
-        """Bitmeye yakın, daha çok iş bekleten bir iş varken bu iş merge olmaz ve main almaz: her merge ötekini yeniden test ettirir (conduit-hub#250).
-        En çok `merge_yield_minutes` sürer; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
-        limit = self.policy.limits["orchestrator"].get("merge_yield_minutes", 0) * 60
+        """Bu iş, bitmeye yakın başka bir işi bekler mi: her merge ötekileri yeniden test ettirir (conduit-hub#250, #494: altı kez main aldı).
+        Main'in gerisindeyse yalnızca sırası gelince main alır; o ana kadar önündekiler merge olur ve main bir kez alınır.
+        Günceldiyse hemen merge olur; daha çok iş bekleten ya da `merge_turns_after` kez main almış güncel bir iş varsa ona yol verir.
+        Bir işi en çok `merge_yield_minutes` bekler; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        lim = self.policy.limits["orchestrator"]
+        limit, tired = lim.get("merge_yield_minutes", 0) * 60, lim.get("merge_turns_after", 0)
         if not limit:
             return False
-        near, mine = {("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "gate")}, self.holding(wi)
-        for w in self.siblings(wi):
-            if (w.state, w.step) not in near or (n := self.holding(w)) <= mine:
-                continue
-            if self.behind(w):   # nasıl olsa main alıp yeniden koşacak: yol vermek kazandırmaz (conduit-hub#373, 16 dakika boşa bekledi)
-                continue
+        mine = self.turn_of(wi)
+        ahead = sorted(((t, w) for w in self.siblings(wi) if (w.state, w.step) in self.NEAR and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
+        late = bool(ahead and self.behind(wi))
+        for (n, rounds, *_), w in ahead:
+            if not late and (not (n > mine[0] or tired and rounds >= tired and rounds > mine[1]) or self.behind(w)):
+                continue   # bu iş güncel, öteki nasıl olsa main alıp yeniden koşacak: yol vermek kazandırmaz (conduit-hub#373, 16 dakika boşa bekledi)
             seen = wi.data.setdefault("yielded", {})
             if w.id not in seen:
                 seen[w.id] = time.time()
-                self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": w.issue, "holding": n, "mine": mine})
-                self.comment(wi.repo, wi.issue, f"⏳ #{w.issue} bitmeye yakın ve {n} işi bekletiyor; önce o merge olacak. Bu iş en çok {limit // 60} dakika bekler, sonra kendiliğinden sürer.")
+                self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": w.issue, "holding": n, "mine": mine[0], "behind": late, "refreshes": [rounds, mine[1]]})
+                why = f"{n} işi bekletiyor" if n > mine[0] else f"main'i {rounds} kez aldı" if rounds > mine[1] else "merge sırasında önde"
+                self.comment(wi.repo, wi.issue, f"⏳ #{w.issue} bitmeye yakın ve {why}; önce o merge olacak. Bu iş onu en çok {limit // 60} dakika bekler, sonra kendiliğinden sürer.")
             if time.time() - seen[w.id] <= limit:
                 self.store.save(wi)
                 return True

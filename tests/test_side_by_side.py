@@ -418,7 +418,7 @@ def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F
     (lead, plain, q1, q2), said = jobs(o, monkeypatch, (2, "build", "ci", {}), (3, "verify", "gate", {}), (4, "intent", "queued", {"waits_for": ["c2"]}), (5, "intent", "queued", {"waits_for": ["c4"]}))
     assert (o.holding(lead), o.holding(plain)) == (2, 0)      # dolaylı bekleyen de sayılır
     late: dict = {}
-    monkeypatch.setattr(o, "behind", lambda w: late)
+    monkeypatch.setattr(o, "behind", lambda w: late if w.id == lead.id else {})
     assert o.yields(plain) and o.yields(plain) and not o.yields(lead)
     assert len(said) == 1 and said[0][0] == 3 and "#2" in said[0][1]
     o.store.transition(lead, "build", "")                     # kodu yeniden yazılıyor: bitmeye yakın değil
@@ -437,6 +437,50 @@ def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F
     q1.data["waits_for"] = ["c3"]                             # eşit ya da daha çok bekleten iş beklemez
     o.store.save(q1)
     assert not o.yields(plain)
+
+
+def test_only_the_job_whose_turn_it_is_takes_main(world, monkeypatch):  # noqa: F811
+    """conduit-hub#494: kimseyi bekletmeyen işlerin sırası yoktu; her merge'de hepsi main aldı, bu iş altı kez yeniden koştu."""
+    o = world[0]
+    (a, b, c), said = jobs(o, monkeypatch, (2, "verify", "gate", {"first_approved": "2026-01-02"}), (3, "verify", "gate", {"first_approved": "2026-01-01"}), (4, "build", "ci", {"first_approved": "2026-01-01"}))
+    late = {w.id: {"web": ["x"]} for w in (a, b, c)}
+    monkeypatch.setattr(o, "behind", lambda w: late.get(w.id, {}))
+    assert [o.yields(w) for w in (a, b, c)] == [True, False, True]       # ileri adımdakilerden önce onaylanan
+    assert "merge sırasında önde" in said[0][1]
+    b.data["rounds"] = {"refresh": 1}
+    o.store.transition(b, "build", "ci")                                  # main aldı ve yeniden koşuyor: sırasını yitirmez
+    late.pop(b.id)
+    assert [o.yields(w) for w in (a, b, c)] == [True, False, True]
+    late.pop(a.id)                                                        # güncel ve hazır iş beklemez
+    assert not o.yields(a)
+    b.data["rounds"] = {"refresh": 2}                                     # ama iki kez geri kalmış iş artık öne geçer
+    o.store.save(b)
+    assert o.yields(a) and not o.yields(b)
+    late[b.id] = {"web": ["x"]}                                           # o da main'in gerisindeyse beklemek kazandırmaz
+    assert not o.yields(a)
+    late[a.id] = {"web": ["x"]}
+    a.data["yielded"][b.id] -= 31 * 60
+    assert not o.yields(a)                                                # süre dolunca iş kendiliğinden sürer
+
+
+def test_merge_turns_never_wait_in_a_circle(world, monkeypatch):  # noqa: F811
+    import itertools
+    o = world[0]
+    ws, _ = jobs(o, monkeypatch, (2, "verify", "gate", {}), (3, "verify", "gate", {}), (4, "verify", "gate", {}))
+    late: dict = {}
+    monkeypatch.setattr(o, "behind", lambda w: late.get(w.id, {}))
+    monkeypatch.setattr(o, "siblings", lambda wi: [w for w in ws if w is not wi])
+    monkeypatch.setattr(o.store, "save", lambda w: None)
+    monkeypatch.setattr(o.store, "audit", lambda *a: None)
+    for steps in itertools.product([("build", "ci"), ("verify", "gate")], repeat=3):
+        for rounds in itertools.product([0, 2, 3], repeat=3):
+            for old in itertools.product([False, True], repeat=3):
+                late.clear()
+                for w, (state, step), n, b in zip(ws, steps, rounds, old):
+                    w.state, w.step = state, step
+                    w.data.update(rounds={"refresh": n}, yielded={})
+                    late.update({w.id: {"web": ["x"]}} if b else {})
+                assert not all([o.yields(w) for w in ws]), (steps, rounds, old)
 
 
 def test_yielding_job_neither_merges_nor_reruns_its_tests(world, tmp_path, monkeypatch):  # noqa: F811
