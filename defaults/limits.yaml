@@ -38,6 +38,7 @@ code_reviewer:
   screens: 10                     # reviewer'a verilen en çok ekran görüntüsü (yeşil acceptance koşusundan); 0: kapalı
 intent_lint:
   stale_days: 14                  # etki analizi bu süreden eskiyse yeniden yazılır (F2-S6)
+  human_files: ["*.config.*", "**/*.config.*"]   # görevde adı geçerse `task-paths` bulgusu olur; path-ownership'teki `unbindable` yollara ektir
 dependencies:
   advisories: enforce             # yeni ya da sürümü değişen paketin güvenlik uyarısı: off | observe | enforce (düzeltilmiş sürüm varsa coder'a döner)
   npm_level: high                 # npm'de bu seviye ve üstü döner; altı yalnızca kaydedilir (PyPI seviye vermez, hepsi döner)

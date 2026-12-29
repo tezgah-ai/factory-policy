@@ -126,6 +126,25 @@ def test_intent_lint_unknown_repo_and_tasks(tmp_path):
     assert failed_rules(res) == ["repos", "tasks-repos"]
 
 
+def test_intent_lint_task_asks_for_a_file_no_agent_can_write(tmp_path):
+    """conduit-hub#531: görev `vite.config.ts` istedi; coder yazamadı ve iş testler yazıldıktan sonra park edildi."""
+    assert "task-paths" not in failed_rules(lint(tmp_path / "a"))
+    tasks = H.TASKS.rstrip() + "\n- [ ] 9.1 `vite.config.ts` içindeki `proxy`'ye kural ekle\n- [ ] 9.2 `.github/workflows/ci.yml:12` adımını değiştir\n"
+    d = f"openspec/changes/{H.CHANGE}"
+    pr, base = H.spec_pr_tree(tmp_path / "pr"), H.base_tree(tmp_path / "base")
+    (pr / d / "tasks.md").write_text(tasks, encoding="utf-8")
+    res = intent_lint.run(pr, base, H.CHANGE, BRANCH, P, skip_openspec=True)
+    assert "task-paths" in failed_rules(res)
+    assert intent_lint.human_task_paths(tasks, P) == [("9.1", "vite.config.ts"), ("9.2", ".github/workflows/ci.yml")]
+
+
+def test_ordinary_names_in_tasks_are_not_taken_for_human_files():
+    text = "## web\n\n- [ ] 1.1 `api.ts`'te `user.password` alanını oku, `src/App.tsx` ve `public/styles.css`'i değiştir\n- [ ] 1.2 `web/src/app.config.ts`'i değiştir\n"
+    assert intent_lint.human_task_paths(text, P) == []                    # src/ altındaki config'i coder yazabilir
+    fy = {"paths": {"human": ["src/legal"]}}
+    assert intent_lint.human_task_paths("- [ ] 2.1 `src/legal/kvkk.md`'yi güncelle\n", P, fy) == [("2.1", "src/legal/kvkk.md")]
+
+
 def test_intent_lint_extra_file(tmp_path):
     res = lint(tmp_path, **{"outbox/pr.md": "x"})
     assert failed_rules(res) == ["change-files"]
