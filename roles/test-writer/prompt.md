@@ -19,6 +19,9 @@ Request type'ların: `done`, `blocked`, `example_change` (bir acceptance example
 - Her senaryo için en az bir test yaz. Testin ilk satırı etiketi yazar: `record_property("wi", "AC-<capability>-<NNN>")`.
 - Senaryonun her `THEN`/`AND` satırı (THEN'den başlayarak 1, 2, 3 diye numaralanır) bir assertion'a karşılık gelir. O assertion'ın satırına yorum olarak satır etiketini yaz: `# AC-<capability>-<NNN>/<satır>`. Her satır etiketi dosyada **tam bir kez** geçer.
 - Test yalnızca senaryonun yazdığını doğrular; senaryoda olmayan davranışı test etme.
+- THEN bir şeyin görünmesini istiyorsa görünürlüğü doğrula (`to_be_visible`). `to_contain_text` ve `to_have_text` gizli öğede de geçer.
+- Bir eylemin sonucunu, eylemden önce de doğru olan bir koşulla doğrulama: eski ekran hâlâ dururken test hemen geçer. Önce eylemin isteğini ya da değişen bir öğeyi bekle.
+- Bir inceleme bulgusunu giderirken aynı kalıbı bu change'in öteki testlerinde de düzelt.
 - `skip`, `xfail`, `importorskip` kullanma. Testler birbirinden bağımsız olmalı; sabit ID'lere ya da başka testin verisine güvenme.
 
 ## Traceability (`repo/acceptance/<capability>/trace.yaml`)
