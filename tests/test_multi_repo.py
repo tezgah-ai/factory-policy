@@ -419,8 +419,9 @@ def test_conflict_with_main_goes_to_coder_and_is_reviewed_again(world, tmp_path)
     o.advance(wi)
     wi = o.store.get(wi.id)
     assert (wi.state, wi.step, wi.data["todo"]) == ("build", "", [API]) and "src/new.py" in wi.data["feedback"]
+    assert wi.data["merging_main"] and o.near(wi) == 0      # conflict çözülürken merge sırasındaki yerini korur (conduit-hub#530)
     wi = drive(o, wi, {"merged_test", "parked"})
-    assert wi.state == "merged_test", wi.parked_reason
+    assert wi.state == "merged_test" and "merging_main" not in wi.data, wi.parked_reason
     assert [n for r, n, _ in seen if r == "coder"] .count("conduit-api") == 2
 
 

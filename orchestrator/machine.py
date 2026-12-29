@@ -1346,26 +1346,34 @@ class Orchestrator:
 
     NEAR = (("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "gate"))   # bitmeye yakın adımlar, sırasıyla
 
+    RESOLVING = (("build", ""), ("verify", "test_fix"))   # main'i aldı, conflict'i agent çözüyor (`merging_main`)
+
+    def near(self, wi: WorkItem) -> int:
+        """İşin bitmeye yakınlığı: `NEAR` içindeki yeri; değilse -1. Main alırken çıkan conflict'i çözülen iş, ci'daki iş gibi sırasını korur:
+        yoksa sıradan düşer ve arkasındaki de main alır (conduit-hub#530, #529 ve #533: 71 saniyede üçü de aldı)."""
+        at = (wi.state, wi.step)
+        return self.NEAR.index(at) if at in self.NEAR else 0 if at in self.RESOLVING and wi.data.get("merging_main") else -1
+
     def turn_of(self, wi: WorkItem) -> tuple:
         """Bitmeye yakın işin merge sırasındaki yeri; büyük olan önce geçer: çok iş bekleten, çok kez main almış, ileri adımda olan, önce onaylanan."""
         when, wid = self.place(wi)
-        at = self.NEAR.index((wi.state, wi.step)) if (wi.state, wi.step) in self.NEAR else -1
-        return self.holding(wi), wi.data.get("rounds", {}).get("refresh", 0), at, tuple(-ord(c) for c in f"{when} {wid or wi.id}")
+        return self.holding(wi), wi.data.get("rounds", {}).get("refresh", 0), self.near(wi), tuple(-ord(c) for c in f"{when} {wid or wi.id}")
 
     def yields(self, wi: WorkItem) -> bool:
         """Bu iş, bitmeye yakın başka bir işi bekler mi: her merge ötekileri yeniden test ettirir (conduit-hub#250, #494: altı kez main aldı).
         Main'in gerisindeyse yalnızca sırası gelince main alır; o ana kadar önündekiler merge olur ve main bir kez alınır.
-        Günceldiyse hemen merge olur; daha çok iş bekleten ya da `merge_turns_after` kez main almış güncel bir iş varsa ona yol verir.
+        Günceldiyse hemen merge olur; ci'ı geçmiş ve daha çok iş bekleten ya da `merge_turns_after` kez main almış güncel bir iş varsa ona yol verir.
         Bir işi en çok `merge_yield_minutes` bekler; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
         lim = self.policy.limits["orchestrator"]
         limit, tired = lim.get("merge_yield_minutes", 0) * 60, lim.get("merge_turns_after", 0)
         if not limit:
             return False
         mine = self.turn_of(wi)
-        ahead = sorted(((t, w) for w in self.siblings(wi) if (w.state, w.step) in self.NEAR and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
+        ahead = sorted(((t, w) for w in self.siblings(wi) if self.near(w) >= 0 and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
         late = bool(ahead and self.behind(wi))
-        for (n, rounds, *_), w in ahead:
-            if not late and (not (n > mine[0] or tired and rounds >= tired and rounds > mine[1]) or self.behind(w)):
+        for (n, rounds, at, _), w in ahead:
+            # güncel ve hazır iş, ci'ı daha süren bir işi yalnızca iş beklettiği için beklemez (conduit-hub#533 ve #534, 10 dakika boşa bekledi)
+            if not late and (not (n > mine[0] and at > 0 or tired and rounds >= tired and rounds > mine[1]) or self.behind(w)):
                 continue   # bu iş güncel, öteki nasıl olsa main alıp yeniden koşacak: yol vermek kazandırmaz (conduit-hub#373, 16 dakika boşa bekledi)
             seen = wi.data.setdefault("yielded", {})
             if w.id not in seen:
@@ -2200,6 +2208,7 @@ class Orchestrator:
             res = self.results(wi, "build")
             if res is None:
                 return
+            wi.data.pop("merging_main", None)
             self.clear_wait(wi)
             red = [r for r, (run, _) in res.items() if run["conclusion"] != "success"]
             if not red:
@@ -2441,6 +2450,7 @@ class Orchestrator:
                                  + "\n".join(f"- {f.split('/')[1]}: {', '.join(files)}" for f, files in rows.items())}
             code, tests = work("code"), work("test")
             wi.data.update(tests or code)
+            wi.data["merging_main"] = True   # ci'ın sonucu gelene kadar merge sırasındaki yerini korur
             if tests:   # önce testler; kodda da conflict varsa sonra coder
                 wi.data["after_tests"] = code or None
                 self.store.transition(wi, "verify", "test_fix", "main ile birleştirildi, testlerdeki conflict test writer'da")
