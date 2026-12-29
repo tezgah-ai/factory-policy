@@ -98,9 +98,36 @@ def export_sessions(o, rows: list[dict], dest: Path) -> int:
     return n
 
 
+def drop_copies(o, rows: list[dict]) -> int:
+    """Kaydı yayımlanan işin session'larındaki repo kopyaları (`repo/`, `context/`) silinir; aynı içerik git'tedir.
+    Görev, girdi, çıktı ve döküm kalır. Dönen değer: boşalan MB."""
+    if not o.policy.limits["orchestrator"].get("drop_session_copies"):
+        return 0
+    root, size = (o.home / "sessions").resolve(), 0
+    for name in {r["detail"].get("session") for r in rows if r["event"] in ("session.finished", "diagnosis.finished")} - {None, ""}:
+        ws = (root / name).resolve()
+        if ws.parent != root:
+            continue
+        for d in (ws / "repo", ws / "context"):
+            if d.is_dir() and not d.is_symlink() and not d.is_junction():
+                size += sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+                shutil.rmtree(d, ignore_errors=True)
+    return size // 1_000_000
+
+
 class Records:
     def __init__(self, o, gh: GitHub | None = None):
-        self.o, self._gh, self._next, self._error = o, gh, 0.0, ""
+        self.o, self._gh, self._next, self._error, self._disk = o, gh, 0.0, "", 0.0
+
+    def watch_disk(self) -> None:
+        """Kayıtların durduğu diskte yer azaldıysa saatte bir yazılır; işi durdurmaz."""
+        least = self.o.policy.limits["orchestrator"].get("disk_free_gb", 0)
+        if not least or time.time() < self._disk:
+            return
+        free = shutil.disk_usage(self.o.home).free / 1e9
+        if free < least:
+            self._disk = time.time() + 3600
+            self.o.store.audit(None, "orchestrator", "disk.low", {"free_gb": round(free, 2), "limit_gb": least})
 
     @property
     def gh(self) -> GitHub:
@@ -167,4 +194,6 @@ class Records:
             w.data["records"] = {"commit": sha, "at": now()}
             self.o.store.save(w)
             self.o.store.audit(w.id, "orchestrator", "records.published", {"repo": full, "commit": sha, "path": job_dir(w)} | done[w.id])
+            if freed := drop_copies(self.o, self.o.store.audit_rows(w.id, 1_000_000)):
+                self.o.store.audit(w.id, "orchestrator", "session.copies_dropped", {"mb": freed})
         return len(todo)

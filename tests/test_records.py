@@ -126,3 +126,34 @@ def test_batch_limit_cancelled_jobs_and_switch(world):
         assert o.records.publish() == 0
     finally:
         o.policy.limits["orchestrator"]["records_repo"] = keep
+
+
+def test_repo_copies_go_after_the_record_is_published_and_evidence_stays(world):
+    """conduit-hub#470: 2.873 session'ın repo kopyaları diski doldurdu, kayıt yayımlanamadı."""
+    o, _ = world
+    wi, other = job(o, 7, 11), job(o, 8, state="build", step="ci")
+    for w in (wi, other):
+        for d in ("repo/a", "context/b", "input", "outbox"):
+            (o.home / "sessions" / f"{w.id}-coder-1" / d).mkdir(parents=True)
+            (o.home / "sessions" / f"{w.id}-coder-1" / d / "x.txt").write_bytes(b"x" * 600_000)
+        o.store.audit(w.id, "coder", "session.finished", {"session": f"{w.id}-coder-1", "ok": True})
+    o.store.audit(wi.id, "coder", "session.finished", {"session": "../..", "ok": True})   # sessions klasörünün dışına çıkılmaz
+    (o.home / "repo").mkdir()
+    assert o.records.publish() == 1
+    assert sorted(p.name for p in (o.home / "sessions" / f"{wi.id}-coder-1").iterdir()) == ["input", "outbox"]
+    assert sorted(p.name for p in (o.home / "sessions" / f"{other.id}-coder-1").iterdir()) == ["context", "input", "outbox", "repo"]
+    assert (o.home / "repo").is_dir()
+    assert [r["detail"] for r in o.store.audit_rows(wi.id) if r["event"] == "session.copies_dropped"] == [{"mb": 1}]
+
+
+def test_low_disk_is_written_once_an_hour(world, monkeypatch):
+    o, _ = world
+    free = [9e9]
+    monkeypatch.setattr(records.shutil, "disk_usage", lambda p: type("D", (), {"free": free[0]}))
+    o.records.watch_disk()
+    assert not o.store.last_event("disk.low")
+    free[0] = 1.5e9
+    o.records.watch_disk()
+    o.records.watch_disk()
+    rows = [r["detail"] for r in o.store.audit_rows() if r["event"] == "disk.low"]
+    assert rows == [{"free_gb": 1.5, "limit_gb": 5}]

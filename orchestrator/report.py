@@ -207,12 +207,13 @@ def markdown(items: list[dict], states: dict[tuple, bool] | None = None) -> str:
 
 def watch(store: Store, since: str = "") -> str:
     """Uyarılar ve teşhis agent'ı: kaç uyarı çıktı, kaçı araştırıldı, teşhis doğru muydu ve işe yaradı mı (`rate` komutu)."""
-    rows = [r for r in store.audit_rows(None, 1_000_000) if r["ts"] >= since and r["event"] in ("signal.raised", "diagnosis.finished", "diagnosis.failed", "diagnosis.rated", "chain.checked")]
+    rows = [r for r in store.audit_rows(None, 1_000_000) if r["ts"] >= since and r["event"] in ("signal.raised", "diagnosis.finished", "diagnosis.failed", "diagnosis.rated", "chain.checked", "disk.low")]
+    disk = [r for r in rows if r["event"] == "disk.low"]
     raised = Counter(r["detail"].get("rule") for r in rows if r["event"] == "signal.raised")
     done = {r["seq"]: r for r in rows if r["event"] == "diagnosis.finished"}
     rated = {r["detail"].get("diagnosis"): r["detail"] for r in rows if r["event"] == "diagnosis.rated"}   # son değerlendirme geçerlidir
     chain = [r["detail"].get("ok") for r in rows if r["event"] == "chain.checked"]
-    if not raised and not done and not chain:
+    if not raised and not done and not chain and not disk:
         return ""
     good = [r for r in done.values() if r["detail"].get("ok")]
     known = Counter(rated[s]["verdict"] for s in done if s in rated)
@@ -221,6 +222,8 @@ def watch(store: Store, since: str = "") -> str:
              f"- Teşhis: {len(done)}; nedeni bulan: {len(good)}; maliyet: {cost:.2f} USD" + (f"; süre medyanı: {median(r['detail'].get('seconds') or 0 for r in good):.0f} sn" if good else ""),
              f"- Değerlendirilen: {sum(known.values())} (" + (", ".join(f"{k} {v}" for k, v in known.items()) or "yok") + f"); önerisi düzeltmeye götüren: {sum(bool(d.get('used')) for s, d in rated.items() if s in done)}",
              f"- Sorunun yeri: " + (", ".join(f"{k} {v}" for k, v in Counter(r["detail"].get("where") for r in good).most_common()) or "—")]
+    if disk:
+        lines.append(f"- Disk azaldı: {len(disk)} kez; son {disk[-1]['detail']['free_gb']} GB boş ({disk[-1]['ts'][:16]})")
     if chain:
         lines.append(f"- Karar zinciri denetlenen iş: {len(chain)}; tam: {sum(map(bool, chain))}")
     for s, r in done.items():

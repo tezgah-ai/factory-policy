@@ -950,6 +950,7 @@ class Orchestrator:
         with self.turn:
             self.board.sync()
             self.records.publish()   # kendi hatasını yakalar
+            self.records.watch_disk()
             self.evidence.publish()
             self.signals.tick()   # kendi hatasını yakalar
 
