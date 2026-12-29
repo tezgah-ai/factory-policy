@@ -552,7 +552,7 @@ class Orchestrator:
             else:
                 self.store.save(wi)
             return None
-        dest = Path(tempfile.mkdtemp(prefix="factory-acceptance-"))
+        dest = self.scratch("factory-acceptance-")
         self.reports(wi.repo, run["id"], dest)
         if run["conclusion"] != "success" and not self.preview_ran(dest) and wi.data.get("acceptance_env", {}).get("digest") != digest:
             wi.data["acceptance_env"] = {"digest": digest}   # testler hiç koşmadı: aynı head'lerle bir kez daha istenir
@@ -696,6 +696,27 @@ class Orchestrator:
 
     def factory_yaml(self, repo: Repo) -> dict:
         return yaml.safe_load(repo.git("show", "origin/main:factory.yaml"))
+
+    def scratch(self, prefix: str) -> Path:
+        """Geçici klasör. İş adımı (`cleaning`) bitince silinir: raporlar kayıt reposunda, repo kopyaları git'tedir."""
+        d = Path(tempfile.mkdtemp(prefix=prefix))
+        if (dirs := getattr(self._mine, "scratch", None)) is not None:
+            dirs.append(d)
+        return d
+
+    @contextmanager
+    def cleaning(self):
+        """Bu thread'in blokta açtığı geçici klasörler çıkarken silinir (bir haftada 20 bin klasör diski doldurmuştu). İç içe çağrıda en dıştaki siler."""
+        if getattr(self._mine, "scratch", None) is not None:
+            yield
+            return
+        self._mine.scratch = []
+        try:
+            yield
+        finally:
+            dirs, self._mine.scratch = self._mine.scratch, None
+            for d in dirs:
+                shutil.rmtree(d, ignore_errors=True)
 
     @contextmanager
     def waiting(self):
@@ -958,7 +979,8 @@ class Orchestrator:
         """Yeni intent'ler ve işe ait olmayan PR'lar. False: GitHub'a erişilemedi, bu tick atlanır."""
         self._mine.paused = threading.Event()   # issue ve PR listeleri okunurken süren işler ilerler
         try:
-            return self._look_around()
+            with self.cleaning():
+                return self._look_around()
         finally:
             self._mine.paused = None
 
@@ -1004,6 +1026,10 @@ class Orchestrator:
             running[0].join()
 
     def advance(self, wi: WorkItem) -> None:
+        with self.cleaning():
+            self._advance(wi)
+
+    def _advance(self, wi: WorkItem) -> None:
         issue = self.gh.get(f"repos/{wi.repo}/issues/{wi.issue}")
         labels = {lb["name"] for lb in issue["labels"]}
         if wi.state == "deployed_test" and wi.step == "done":
@@ -1830,7 +1856,7 @@ class Orchestrator:
     # --- tests_red ---------------------------------------------------------------------------
     def change(self, wi: WorkItem, ref: str = "origin/main") -> tuple[Path, Change]:
         """ref'in dosyalarını geçici bir klasöre çıkarır ve işin change'ini döndürür."""
-        tmp = Path(tempfile.mkdtemp(prefix="factory-"))
+        tmp = self.scratch("factory-")
         self.repo(wi.repo).export(ref, tmp)
         ch = find_change_by_work_item(tmp, wi.id) or Change(tmp, wi.data["change_id"])
         return tmp, ch
@@ -1879,7 +1905,7 @@ class Orchestrator:
             return None
         if ":" not in key:   # multi-repo'da öteki beklemelerin süresi sıfırlanmaz
             self.clear_wait(wi)
-        dest = Path(tempfile.mkdtemp(prefix="factory-reports-"))
+        dest = self.scratch("factory-reports-")
         self.reports(full, run["id"], dest)
         if self.pr_field(wi, full, "ci_audited") != f"{run['id']}/{run.get('run_attempt')}":   # her koşu bir kez yazılır (M6: flaky oranı)
             flaky = []
@@ -1904,7 +1930,7 @@ class Orchestrator:
         hub_dir, ch = self.change(wi, wi.data["work_head"])
         head_dir = hub_dir
         if full != wi.repo:
-            head_dir = Path(tempfile.mkdtemp(prefix="factory-"))
+            head_dir = self.scratch("factory-")
             repo.export(sha, head_dir)
         multi, service = self.multi(wi), full != wi.repo
         own = [] if service else self.effect(wi).own   # MODIFIED bloğunda değişmeden taşınan senaryo işin testi değildir
@@ -2127,7 +2153,7 @@ class Orchestrator:
                 h["run_sha"] = None
                 self.store.save(wi)
             return waited
-        dest = Path(tempfile.mkdtemp(prefix="factory-holdout-"))
+        dest = self.scratch("factory-holdout-")
         summary = {}
         try:
             self.reports(h["repo"], run["id"], dest, name="holdout-reports")

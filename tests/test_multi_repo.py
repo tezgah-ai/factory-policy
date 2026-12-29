@@ -1230,3 +1230,21 @@ def test_settled_conflicts_skip_the_agents(world, tmp_path):
     assert log == [("coder", ["migrations/versions/0002_is.py", "migrations/versions/0003_is.py", "src/m.py"]), ("test-writer", ["tests/liste.py"])]
     row = [r for r in o.store.audit_rows(wi.id, 500) if r["event"] == "branch.refreshed"][-1]
     assert "renumbered" in str(row["detail"]) and "0003_is.py" in str(row["detail"])
+
+
+def test_no_temporary_folder_outlives_its_step(world, scratch, monkeypatch):
+    """Diski dolduran buydu: her adım bir repo kopyası ve bir rapor klasörü bırakıyordu. Hata alan adım da temizlenir."""
+    o, gh, wi, seen = world
+    made, real = [], o.scratch
+    monkeypatch.setattr(o, "scratch", lambda prefix: made.append(real(prefix)) or made[-1])
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert len(made) > 5 and not [p.name for p in scratch.iterdir() if p.name.startswith("factory-")]
+
+    def broken(w):
+        real("factory-")
+        raise RuntimeError("yarıda kaldı")
+    monkeypatch.setattr(o, "_advance", broken)
+    with pytest.raises(RuntimeError):
+        o.advance(wi)
+    assert not list(scratch.glob("factory-*"))
