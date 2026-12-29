@@ -24,7 +24,10 @@ def _projects(self):
 _pp = cached_property(_projects)
 _pp.__set_name__(Policy, "projects")
 Policy.projects = _pp
-"""Testler Docker'a ve ağa dokunmaz; bunları sınayan test kendi sahtesini kurar."""
+"""Testler Docker'a ve ağa dokunmaz; bunları sınayan test kendi sahtesini kurar. Geçici klasörleri test bitince silinir."""
+import shutil
+import tempfile
+
 import pytest
 
 from orchestrator import container, dependencies, records
@@ -34,6 +37,14 @@ ANCHOR_DUE = records.Records.anchor_due
 
 def no_network(*a, **k):
     raise AssertionError("test gerçek GitHub istemcisi kurdu")
+
+
+@pytest.fixture(autouse=True)
+def scratch(tmp_path_factory, monkeypatch):
+    d = tmp_path_factory.mktemp("scratch")
+    monkeypatch.setattr(tempfile, "tempdir", str(d))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
