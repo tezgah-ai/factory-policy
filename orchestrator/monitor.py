@@ -20,7 +20,7 @@ from .store import Store
 HEARTBEAT = "heartbeat.json"
 QUIET = {"gate_policy.dispatched", "acceptance.dispatched", "holdout.dispatched", "screens.shown", "backup.written", "audit.anchored", "audit.verified", "records.published",
          "session.copies_dropped", "session.started", "runner.available"}
-PROBLEMS = {"error", "signal.raised", "diagnosis.finished", "diagnosis.failed", "merge.refused", "gate.foreign", "runner.unavailable", "usage.limited", "disk.low", "chain.gap"}
+PROBLEMS = {"error", "signal.raised", "runner.started", "diagnosis.finished", "diagnosis.failed", "merge.refused", "gate.foreign", "runner.unavailable", "usage.limited", "disk.low", "chain.gap"}
 WAITS = {"spec/": "onayını", "spec/gate": "gate-policy'yi", "intent/lint": "intent-lint'i", "intent/waiting_answer": "cevabını", "tests_red/ci": "CI'ı", "build/ci": "CI'ı", "verify/gate": "merge'i",
          "merged_test/": "test deploy'unu", "parked/": "kararını (park)"}
 
@@ -131,11 +131,11 @@ def log(home: Path, ref: str = "", start: str = "", problems: bool = False, ever
 
 
 # --- sağlık ------------------------------------------------------------------------------------------
-def beat(home: Path, running: list[str], started: float, policy_sha: str | None) -> None:
+def beat(home: Path, running: list[str], started: float, policy_sha: str | None, runner_down: str = "") -> None:
     """Her tick'in sonunda yazılır: süreç açık ama takılmışsa dosya eskir."""
     f = Path(home) / HEARTBEAT
     tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "tick_seconds": round(time.time() - started, 1), "running": running, "policy_sha": policy_sha}), encoding="utf-8")
+    tmp.write_text(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "tick_seconds": round(time.time() - started, 1), "running": running, "policy_sha": policy_sha, "runner_down": runner_down}), encoding="utf-8")
     try:
         tmp.replace(f)
     except OSError:   # Windows: dosya o anda okunuyorsa bir sonraki tick yazar
@@ -148,6 +148,8 @@ def health(store: Store, limits: dict, now: datetime, free_gb: float | None = No
     hb = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
     age = ago(hb["ts"], now) if hb else None
     out.append((age is not None and age <= h.get("heartbeat_minutes", 5), "orchestrator: " + ("hiç kalp atışı yok" if age is None else f"son tick {span(age)} önce, sürdü {hb['tick_seconds']:g} sn; çalışan adım: {len(hb['running'])}")))
+    down = (hb or {}).get("runner_down")
+    out.append((not down, "agent'ların çalıştığı Docker: " + (f"{span(ago(down, now))} önceden beri kapalı, işler bekliyor" if down else "sorun yok")))
     stuck = [j for j in overview(store, now) if ago(j["last"], now) > h.get("silent_minutes", 45) and j["at"] not in ("spec/", "intent/waiting_answer", "parked/") and not j["at"].endswith("queued")]
     out.append((not stuck, "sessiz kalan iş: " + (", ".join(f"{j['issue']} ({j['at']}, {span(ago(j['last'], now))})" for j in stuck) or "yok")))
     n = store.db.execute("SELECT COUNT(*) FROM audit WHERE event = 'error' AND ts >= ?", (since("60m", now),)).fetchone()[0]

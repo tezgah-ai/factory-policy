@@ -52,5 +52,6 @@ def offline(monkeypatch):
     monkeypatch.setattr(records, "GitHub", no_network)   # kayıt reposuna operator'ın kimliği yazar: testten ulaşılmamalıdır
     monkeypatch.setattr(records.Records, "anchor_due", lambda self, minutes: False)
     monkeypatch.setattr(container, "available", lambda: True)
+    monkeypatch.setattr(container, "start", lambda *a: False)   # test, makinenin Docker'ını başlatmaz
     monkeypatch.setattr(dependencies, "npm_advisories", lambda *a: {})
     monkeypatch.setattr(dependencies, "pypi_advisories", lambda *a: [])

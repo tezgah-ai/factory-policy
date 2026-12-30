@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -87,6 +88,8 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
                 hit("error_repeated", r, hashlib.sha256(k[1].encode()).hexdigest()[:12], f"Aynı hata {cfg.get('minutes', 10)} dakikada {len(errors[k])} kez tekrarlandı: {text[:300]}", cause=cause(text))
         elif e == "code.unchanged" and d.get("red"):
             hit("red_not_code", r, r["seq"], f"Kodu yazan agent sorunun kodda olmadığını söyledi, ama bu commit'in `ci`'ı kırmızı: {', '.join(d['red'])}.")
+        elif e == "runner.unavailable" and not d.get("role"):
+            hit("runner_down", r, r["seq"], "Docker kapalı ve başlatılamadı; hiçbir agent çalışamıyor. Docker açılınca işler kendiliğinden sürer.")
         elif e == "chain.checked" and not d.get("ok"):
             hit("chain_gap", r, r["seq"], "Karar zinciri eksik: " + "; ".join(d.get("gaps") or [])[:400])
         elif e == "transition" and d.get("to") == "parked/":
@@ -262,9 +265,20 @@ class Signals:
         return dict(policy=o.policy, home=o.home, repo=hub, table=o.policy.path_table(o.factory_yaml(hub)), role_name=ROLE, work_item=wi.id, task=task,
                     inputs=self.inputs(wi, sig), branch=f"wi/{wi.id}/work", context=context)
 
+    def machine(self, sig: dict) -> dict:
+        """Uyarıdan önceki yarım saatte aynı anda koşan session'lar: yavaşlığın nedeni kod değil makinenin yükü olabilir."""
+        end = when(sig["ts"])
+        rows = self.o.store.db.execute("SELECT event FROM audit WHERE event IN ('session.started', 'session.finished') AND ts >= ? AND ts <= ? ORDER BY seq",
+                                       ((end - timedelta(minutes=30)).isoformat(timespec="seconds"), end.isoformat(timespec="seconds"))).fetchall()
+        now = most = 0
+        for (event,) in rows:
+            now = max(0, now + (1 if event == "session.started" else -1))
+            most = max(most, now)
+        return {"cpus": os.cpu_count(), "cpus_per_session": self.o.policy.limits["session"]["container"].get("cpus"), "most_sessions_at_once": most}
+
     def inputs(self, wi: WorkItem, sig: dict) -> dict[str, str]:
         rows = [r for r in self.o.store.audit_rows(wi.id, 1_000_000) if r["actor"] != ROLE and not HIDDEN.search(json.dumps([r["actor"], r["event"], r["detail"]]))]
-        out = {"signal.json": json.dumps({"ts": sig["ts"], **{k: v for k, v in sig["detail"].items() if k != "key"}}, ensure_ascii=False, indent=2),
+        out = {"signal.json": json.dumps({"ts": sig["ts"], **{k: v for k, v in sig["detail"].items() if k != "key"}, "machine": self.machine(sig)}, ensure_ascii=False, indent=2),
                "events.jsonl": "\n".join(json.dumps({"ts": r["ts"], "actor": r["actor"], "event": r["event"], "detail": r["detail"]}, ensure_ascii=False)[:3000] for r in rows) + "\n"}
         if fb := wi.data.get("feedback"):
             out["feedback.md"] = "" if HIDDEN.search(fb) else fb[:20_000]

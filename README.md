@@ -51,7 +51,7 @@ python -m orchestrator log '#444' -f      # bir işin okunur günlüğü; REF'si
 python -m orchestrator health             # orchestrator yaşıyor mu, takılan iş, hata, yedek, disk (sorun varsa çıkış kodu 1)
 python -m orchestrator trace '#444'       # karar zinciri: kim, neye dayanarak
 python -m orchestrator revert '#444'      # geri alma planı; --open --reason "..." insan PR'larını açar
-python -m orchestrator kill-switch on     # bütün session'ları ve merge'leri durdurur; açık PR'ların gate-policy sonucu yenilenir
+python -m orchestrator kill-switch on     # yeni session'ları ve merge'leri durdurur (çalışan session adımını bitirir); açık PR'ların gate-policy sonucu yenilenir
 python -m orchestrator report             # M6 ölçümleri: iş başına süre, maliyet, müdahale, bulgu (audit log'dan, Markdown)
 ```
 

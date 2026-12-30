@@ -9,6 +9,7 @@ session:
   runner: docker                # docker: egress'i sınırlı container; local: doğrudan operator makinesi (izolasyon yok, komut çalıştırma kapalı)
   run_tests: [coder]            # `factory-test` komutunu alan roller; yalnızca docker'da ve projects.yaml'da agent_tests yazılı repolarda
   runner_retry_seconds: 60      # container hazırlanamazsa (Docker sorunu) yeni session bu kadar bekler; iş başarısız sayılmaz
+  runner_start: {command: [docker, desktop, start], wait_seconds: 120, retry_minutes: 10}   # Docker kapalıysa orchestrator'ın denediği komut; command: [] kapatır
   usage_limit_recheck_minutes: 60   # Claude kullanım sınırı dolunca yenilenme saatine kadar, ama en çok bu kadar beklenir; iş başarısız sayılmaz
   total: 6                      # bütün işlerde aynı anda koşan en çok session; işler yan yana ilerler. 1: aynı anda tek session
   container:
@@ -54,6 +55,7 @@ signals:                          # fabrikanın kendi aksamalarını fark etmesi
     red_not_code: {mode: observe, diagnose: true}                           # agent "sorun kodda değil" dedi, o commit'in ci'ı kırmızı
     approval_waiting: {mode: observe, diagnose: false, minutes: 60}         # spec onay bekliyor
     parked: {mode: observe, diagnose: true}                                 # iş durdu ve son 15 dakikada nedenini söyleyen başka uyarı yok
+    runner_down: {mode: observe, diagnose: false}                           # Docker kapalı ve başlatılamadı: hiçbir agent çalışamıyor
     chain_gap: {mode: observe, diagnose: false}                             # biten işin karar zincirinde eksik kayıt var
     queue_waiting: {mode: observe, diagnose: false, minutes: 30}            # aynı konuda sırada bekliyor; insanın onayladığı `depends_on` sayılmaz
   diagnosis:                      # sınır dolunca uyarı yine yazılır, agent çalışmaz; 0: teşhis kapalı

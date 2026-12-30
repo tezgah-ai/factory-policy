@@ -111,6 +111,25 @@ def test_docker_down_waits_without_counting_a_failure(world, monkeypatch):  # no
     assert [r["event"] for r in o.store.audit_rows(wi.id, 1000)].count("runner.unavailable") == 1
 
 
+def test_docker_is_started_once_and_the_session_runs(world, monkeypatch):  # noqa: F811
+    """Makine yeniden açıldı, motor kapalı kaldı: işler 3,5 saat bekledi, kimseye haber gitmedi."""
+    o, gh, wi, seen = world
+    up, tried = [False], []
+
+    def start(command, wait):
+        tried.append(command)
+        up[0] = len(tried) == 2
+        return up[0]
+    monkeypatch.setattr(container, "available", lambda: up[0])
+    monkeypatch.setattr(container, "start", start)
+    assert o.session(wi, "coder", "görev", {}) is None and o.session(wi, "coder", "görev", {}) is None
+    assert len(tried) == 1 and o._runner_since   # sık sık denenmez
+    o._runner_next = 0
+    n = len(seen)
+    assert o.session(wi, "coder", "görev", {}) is not None and len(seen) == n + 1 and not o._runner_since
+    assert [r["detail"]["ok"] for r in o.store.audit_rows(wi.id, 1000) if r["event"] == "runner.started"] == [False, True]
+
+
 def test_test_command_comes_from_project_manifest(world):  # noqa: F811
     o, gh, wi, seen = world
     fy = {"spec_home": "h", "services": {"web": {"repo": "conduit-web", "test": {"command": "npm test"}}}}

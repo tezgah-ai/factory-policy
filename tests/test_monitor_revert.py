@@ -169,11 +169,14 @@ def test_overview_and_log_are_read_only(tmp_path):
 def test_health_sees_a_dead_orchestrator_and_a_silent_job(tmp_path):
     o = orch(tmp_path, FakeGH())
     now = datetime.now(timezone.utc)
-    check = lambda at: dict(zip(("beat", "stuck", "errors", "backup", "anchor", "disk"), (g for g, _ in monitor.health(monitor.readonly(tmp_path), P.limits, at, 100))))  # noqa: E731
+    check = lambda at: dict(zip(("beat", "docker", "stuck", "errors", "backup", "anchor", "disk"), (g for g, _ in monitor.health(monitor.readonly(tmp_path), P.limits, at, 100))))  # noqa: E731
     assert not check(now)["beat"]
     o._tick = lambda: None
     o.tick()
     assert all(check(datetime.now(timezone.utc)).values())
+    o._runner_since = now.isoformat(timespec="seconds")
+    o.tick()
+    assert not check(datetime.now(timezone.utc))["docker"]
     wi = o.store.create("p", REPO, 12, "s")
     o.store.transition(wi, "build", "ci", "x")
     late = check(now + timedelta(hours=1))
