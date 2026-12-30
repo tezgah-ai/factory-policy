@@ -425,9 +425,10 @@ def test_job_that_holds_most_others_merges_first(world, monkeypatch):  # noqa: F
     assert not o.yields(plain)
     o.store.transition(lead, "verify", "holdout")
     assert o.yields(plain)
-    plain.data["yielded"][lead.id] -= 31 * 60
+    plain.data["yield_spent"] = 31 * 60
     assert not o.yields(plain)
     plain.data.pop("yielded")
+    plain.data.pop("yield_spent")
     late["web"] = ["src/App.tsx"]                             # öncelikli iş main'in gerisinde: nasıl olsa yeniden koşacak (conduit-hub#373)
     assert not o.yields(plain) and "yielded" not in plain.data
     late.clear()
@@ -493,8 +494,68 @@ def test_only_the_job_whose_turn_it_is_takes_main(world, monkeypatch):  # noqa: 
     late[b.id] = {"web": ["x"]}                                           # o da main'in gerisindeyse beklemek kazandırmaz
     assert not o.yields(a)
     late[a.id] = {"web": ["x"]}
-    a.data["yielded"][b.id] -= 31 * 60
+    a.data["yield_spent"] = 31 * 60
     assert not o.yields(a)                                                # süre dolunca iş kendiliğinden sürer
+
+
+def test_total_wait_is_limited_and_then_the_job_goes_first(world, monkeypatch):  # noqa: F811
+    """conduit-hub#571: her işi ayrı ayrı 30 dakikaya kadar bekleyebiliyordu; sırada toplam 45 dakika durdu."""
+    o = world[0]
+    (a, b, c), _ = jobs(o, monkeypatch, (2, "verify", "", {"first_approved": "2026-01-03"}), (3, "verify", "gate", {"first_approved": "2026-01-01"}), (4, "verify", "gate", {"first_approved": "2026-01-02"}))
+    monkeypatch.setattr(o, "behind", lambda w: {"web": ["x"]})
+    clock = [1_000_000.0]
+    monkeypatch.setattr("orchestrator.machine.time.time", lambda: clock[0])
+    for n in range(100):
+        if not o.yields(a):
+            break
+        clock[0] += 60
+        if n == 15:
+            o.store.transition(b, "deployed_test", "done")               # önündeki değişir, süre baştan başlamaz
+    assert 30 <= n <= 32 and set(a.data["yielded"]) == {b.id, c.id}
+    o.store.save(a)
+    assert o.yields(c) and not o.yields(a)                                # artık ötekiler onu bekler
+    c.data["yield_spent"] = 0
+    clock[0] += 5 * 3600                                                  # orchestrator kapalıydı: beklenmiş sayılmaz
+    assert o.yields(c) and c.data["yield_spent"] == 120
+
+
+def test_job_keeps_its_turn_while_its_spec_is_checked_against_a_finished_job(world, monkeypatch):  # noqa: F811
+    """conduit-hub#570: önündeki üç iş birkaç dakikalığına spec gözden geçirmesindeydi; öne geçip boşa main aldı."""
+    o = world[0]
+    amend = {"from": "verify", "head": "x", "new": True}
+    (first, other, ready, _), _ = jobs(o, monkeypatch, (2, "intent", "", {"first_approved": "2026-01-01", "amend": amend}), (3, "verify", "", {"first_approved": "2026-01-02"}),
+                                       (4, "verify", "gate", {"first_approved": "2026-01-03"}), (5, "intent", "queued", {"waits_for": ["c2"]}))
+    late = {other.id: {"web": ["x"]}}
+    monkeypatch.setattr(o, "behind", lambda w: late.get(w.id, {}))
+    assert o.yields(other) and not o.yields(ready)                        # güncel ve hazır iş gözden geçirmeyi beklemez
+    o.store.transition(first, "intent", "lint", "spec değişti")           # insan onayı isteyecek: bitmeye yakın değil
+    assert o.near(first) == -1
+    first.data["amend"] = {**amend, "from": "build"}
+    o.store.transition(first, "intent", "")
+    assert o.near(first) == -1
+
+
+def test_job_is_reviewed_while_it_waits_for_its_turn(world, tmp_path, monkeypatch):  # noqa: F811
+    """Koşu 9: işler sırada toplam 119 dakika incelenmeden bekledi; sırası gelen iş incelemeye ancak o zaman başladı."""
+    o, gh, wi, _ = world
+    wi = drive(o, wi, {"verify"})
+    (lead, _), _ = jobs(o, monkeypatch, (2, "verify", "gate", {}), (3, "intent", "queued", {"waits_for": ["c2"]}))
+    real = o.behind
+    monkeypatch.setattr(o, "behind", lambda w: {} if w.id == lead.id else real(w))
+    advance_main(o, tmp_path, API, {"src/other.py": "2\n"})
+    head = o.pr_field(wi, API, "work_head")
+
+    def count(event: str) -> int:
+        return len([r for r in o.store.audit_rows(wi.id, 500) if r["event"] == event])
+    for _ in range(8):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    assert (wi.state, wi.step) == ("verify", "gate") and wi.data["reviewed"] and o.pr_field(wi, API, "work_head") == head
+    assert (count("verdict"), count("branch.refreshed"), count("pr.merged")) == (2, 0, 0)   # incelendi; ne main aldı ne merge oldu
+    o.store.transition(lead, "parked")
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+    assert (count("verdict"), count("branch.refreshed"), count("verdict.carried")) == (2, 1, 1)   # main bir kez alındı, inceleme taşındı
 
 
 def test_merge_turns_never_wait_in_a_circle(world, monkeypatch):  # noqa: F811
@@ -512,7 +573,7 @@ def test_merge_turns_never_wait_in_a_circle(world, monkeypatch):  # noqa: F811
                 late.clear()
                 for w, (state, step), n, b in zip(ws, steps, rounds, old):
                     w.state, w.step = state, step
-                    w.data.update(rounds={"refresh": n}, yielded={}, merging_main=True)
+                    w.data.update(rounds={"refresh": n}, yielded={}, yield_spent=0, merging_main=True)
                     late.update({w.id: {"web": ["x"]}} if b else {})
                 assert not all([o.yields(w) for w in ws]), (steps, rounds, old)
 
