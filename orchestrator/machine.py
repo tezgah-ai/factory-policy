@@ -1352,38 +1352,47 @@ class Orchestrator:
         """İşin bitmeye yakınlığı: `NEAR` içindeki yeri; değilse -1. Main alırken çıkan conflict'i çözülen iş, ci'daki iş gibi sırasını korur:
         yoksa sıradan düşer ve arkasındaki de main alır (conduit-hub#530, #529 ve #533: 71 saniyede üçü de aldı)."""
         at = (wi.state, wi.step)
+        if at == ("intent", "") and (a := wi.data.get("amend") or {}).get("from") == "verify" and "head" in a:
+            # biten işe göre spec'i gözden geçiriliyor (`notes_due`), birkaç dakikada verify'a döner: arkasındaki öne geçmez (conduit-hub#570 bu arada boşa main aldı)
+            return self.NEAR.index(("verify", ""))
         return self.NEAR.index(at) if at in self.NEAR else 0 if at in self.RESOLVING and wi.data.get("merging_main") else -1
 
     def turn_of(self, wi: WorkItem) -> tuple:
-        """Bitmeye yakın işin merge sırasındaki yeri; büyük olan önce geçer: çok iş bekleten, çok kez main almış, ileri adımda olan, önce onaylanan."""
+        """Bitmeye yakın işin merge sırasındaki yeri; büyük olan önce geçer: sırada bekleme süresi dolan, çok iş bekleten, çok kez main almış, ileri adımda olan, önce onaylanan."""
         when, wid = self.place(wi)
-        return self.holding(wi), wi.data.get("rounds", {}).get("refresh", 0), self.near(wi), tuple(-ord(c) for c in f"{when} {wid or wi.id}")
+        limit = self.policy.limits["orchestrator"].get("merge_yield_minutes", 0) * 60
+        return wi.data.get("yield_spent", 0) > limit, self.holding(wi), wi.data.get("rounds", {}).get("refresh", 0), self.near(wi), tuple(-ord(c) for c in f"{when} {wid or wi.id}")
 
     def yields(self, wi: WorkItem) -> bool:
         """Bu iş, bitmeye yakın başka bir işi bekler mi: her merge ötekileri yeniden test ettirir (conduit-hub#250, #494: altı kez main aldı).
         Main'in gerisindeyse yalnızca sırası gelince main alır; o ana kadar önündekiler merge olur ve main bir kez alınır.
         Günceldiyse hemen merge olur; ci'ı geçmiş ve daha çok iş bekleten ya da `merge_turns_after` kez main almış güncel bir iş varsa ona yol verir.
-        Bir işi en çok `merge_yield_minutes` bekler; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
+        Sırada toplam en çok `merge_yield_minutes` bekler (conduit-hub#571, her işi ayrı ayrı bekleyip 45 dakika durdu), sonra öne geçer; 0 kapatır. Yalnızca PR set'ten hiçbir PR merge olmamışken çağrılır."""
         lim = self.policy.limits["orchestrator"]
         limit, tired = lim.get("merge_yield_minutes", 0) * 60, lim.get("merge_turns_after", 0)
+        last, now = wi.data.pop("yield_at", None), time.time()
         if not limit:
             return False
+        if last:   # yalnızca beklenen süre sayılır: arada koşan inceleme ya da kapalı kalan orchestrator değil
+            wi.data["yield_spent"] = wi.data.get("yield_spent", 0) + min(now - last, 120)
         mine = self.turn_of(wi)
+        if mine[0]:
+            return False
         ahead = sorted(((t, w) for w in self.siblings(wi) if self.near(w) >= 0 and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
         late = bool(ahead and self.behind(wi))
-        for (n, rounds, at, _), w in ahead:
+        for (_, n, rounds, at, _), w in ahead:
             # güncel ve hazır iş, ci'ı daha süren bir işi yalnızca iş beklettiği için beklemez (conduit-hub#533 ve #534, 10 dakika boşa bekledi)
-            if not late and (not (n > mine[0] and at > 0 or tired and rounds >= tired and rounds > mine[1]) or self.behind(w)):
+            if not late and (not (n > mine[1] and at > 0 and w.state == "verify" or tired and rounds >= tired and rounds > mine[2]) or self.behind(w)):
                 continue   # bu iş güncel, öteki nasıl olsa main alıp yeniden koşacak: yol vermek kazandırmaz (conduit-hub#373, 16 dakika boşa bekledi)
             seen = wi.data.setdefault("yielded", {})
             if w.id not in seen:
-                seen[w.id] = time.time()
-                self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": w.issue, "holding": n, "mine": mine[0], "behind": late, "refreshes": [rounds, mine[1]]})
-                why = f"{n} işi bekletiyor" if n > mine[0] else f"main'i {rounds} kez aldı" if rounds > mine[1] else "merge sırasında önde"
-                self.comment(wi.repo, wi.issue, f"⏳ #{w.issue} bitmeye yakın ve {why}; önce o merge olacak. Bu iş onu en çok {limit // 60} dakika bekler, sonra kendiliğinden sürer.")
-            if time.time() - seen[w.id] <= limit:
-                self.store.save(wi)
-                return True
+                seen[w.id] = now
+                self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": w.issue, "holding": n, "mine": mine[1], "behind": late, "refreshes": [rounds, mine[2]], "waited": round(wi.data.get("yield_spent", 0))})
+                why = f"{n} işi bekletiyor" if n > mine[1] else f"main'i {rounds} kez aldı" if rounds > mine[2] else "merge sırasında önde"
+                self.comment(wi.repo, wi.issue, f"⏳ #{w.issue} bitmeye yakın ve {why}; önce o merge olacak. Bu iş sırada toplam en çok {limit // 60} dakika bekler, sonra kendiliğinden sürer.")
+            wi.data["yield_at"] = now
+            self.store.save(wi)
+            return True
         return False
 
     def siblings(self, wi: WorkItem) -> list[WorkItem]:
@@ -2654,7 +2663,9 @@ class Orchestrator:
         repo.sync()
         fy = self.factory_yaml(repo)
         table = self.policy.path_table(fy)
-        if self.refresh(wi, polite=True):   # reviewer'lar eskimiş bir branch'i incelemez
+        # Main'i sırası gelince alır, ama incelenmek için onu beklemez: diff işin kendi değişikliğidir, main alınınca değişmezse inceleme geçerli kalır
+        # (`verdict.carried`). Koşu 9'da işler sırada toplam 119 dakika incelenmeden bekledi.
+        if not (self.behind(wi) and self.yields(wi)) and self.refresh(wi):
             return
         mark = self.fingerprint(wi)
         if wi.data.get("reviewed") == mark:   # main ile birleştirme işin değişikliğini değiştirmedi
