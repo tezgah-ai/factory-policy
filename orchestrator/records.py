@@ -181,7 +181,8 @@ class Records:
                     f.write(json.dumps({"seq": seq, "hash": head, "ts": now()}) + "\n")
             seq, head = self.o.store.head()
             sha = repo.commit_and_push("main", "origin/main", apply, ("kayıt: " + ", ".join(f"{w.repo.split('/')[1]}#{w.issue}" for w in todo) if todo else f"audit zinciri: seq {seq}") + "\n",
-                                       ("factory records", self.o.policy.identity["bootstrap_commit_email"]))
+                                       ("factory records", self.o.policy.identity["bootstrap_commit_email"]),
+                                       only=[HEADS, "db/", *(f"{job_dir(w)}/" for w in todo)])   # repo büyüdükçe bütün dosyaları açmak dakikalar alır
         except Exception as e:
             self._next, err = time.time() + RETRY_SECONDS, f"{type(e).__name__}: {e}"[:300]
             if err != self._error:   # aynı hata ardı ardına bir kez yazılır
