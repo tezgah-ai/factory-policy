@@ -48,6 +48,7 @@ signals:                          # fabrikanın kendi aksamalarını fark etmesi
   rules:                          # mode: off tek kuralı kapatır; diagnose: true ise nedeni bir agent araştırır
     session_timeout: {mode: observe, diagnose: true}                        # agent süre sınırına takıldı
     session_near_limit: {mode: observe, diagnose: true, minutes: 25}        # agent bu kadar dakikayı aştı
+    session_waiting: {mode: observe, diagnose: true, minutes: 5}            # agent tek bir komutu bu kadar bekledi (geçmişte 16 session'da oldu)
     session_failed: {mode: observe, diagnose: true}                         # agent hatayla bitti
     error_repeated: {mode: observe, diagnose: true, times: 3, minutes: 10}  # aynı işte aynı hata tekrarlanıyor
     red_not_code: {mode: observe, diagnose: true}                           # agent "sorun kodda değil" dedi, o commit'in ci'ı kırmızı
@@ -58,6 +59,10 @@ signals:                          # fabrikanın kendi aksamalarını fark etmesi
   diagnosis:                      # sınır dolunca uyarı yine yazılır, agent çalışmaz; 0: teşhis kapalı
     per_work_item: 3
     per_day: 10
+health:                           # `python -m orchestrator health` ne zaman sorun der
+  heartbeat_minutes: 5            # son tick bundan eskiyse orchestrator durmuş ya da takılmıştır
+  silent_minutes: 45              # insan ya da sıra beklemeyen iş bu kadar süre hiçbir olay yazmadı
+  errors_per_hour: 5
 orchestrator:
   poll_seconds: 10                # değişmemiş cevaplar ETag ile okunur ve GitHub kotasından düşmez
   github_parallel: 4              # aynı anda yapılan en çok GitHub çağrısı; işler cevap beklerken birbirini tutmaz

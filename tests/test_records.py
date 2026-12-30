@@ -157,3 +157,25 @@ def test_low_disk_is_written_once_an_hour(world, monkeypatch):
     o.records.watch_disk()
     rows = [r["detail"] for r in o.store.audit_rows() if r["event"] == "disk.low"]
     assert rows == [{"free_gb": 1.5, "limit_gb": 5}]
+
+
+def test_only_the_written_paths_are_checked_out_and_the_rest_stays(world, monkeypatch):
+    """Kayıt reposu büyür: tek satır için bütün dosyaları açmak orchestrator'ı dakikalarca durdurur."""
+    o, remote = world
+    job(o, 7, 11)
+    assert o.records.publish() == 1
+    before = files(remote)
+    seen = []
+    real = records.export
+
+    def export(o_, wi, dest):
+        wt = dest.parents[2]
+        seen.extend(p.relative_to(wt).as_posix() for p in wt.rglob("*") if p.is_file() and p.name != ".git")
+        return real(o_, wi, dest)
+    monkeypatch.setattr(records, "export", export)
+    job(o, 8, 13)
+    assert o.records.publish() == 1
+    assert sorted(seen) == ["chain/heads.jsonl", "db/factory.db"]
+    after = files(remote)
+    assert set(before) < set(after) and "README.md" in after and any(f.startswith("jobs/factory-drill-fixture/0008") for f in after)
+    assert len(git("show", "main:chain/heads.jsonl", cwd=remote).splitlines()) == 2

@@ -46,7 +46,11 @@ python -m venv .venv && .venv/Scripts/python -m pip install -e .[dev]     # Linu
 python -m pytest tests -q                 # kontrollerin unit test'leri
 python -m orchestrator doctor             # kurulum kontrolü
 python -m orchestrator run                # poll döngüsü; Ctrl+C ile durur
-python -m orchestrator status [WI-...]    # işler ya da bir işin audit log'u
+python -m orchestrator status             # açık işler: nerede, ne kadardır, neyi bekliyor
+python -m orchestrator log '#444' -f      # bir işin okunur günlüğü; REF'siz bütün fabrika, --problems yalnızca sorunlar
+python -m orchestrator health             # orchestrator yaşıyor mu, takılan iş, hata, yedek, disk (sorun varsa çıkış kodu 1)
+python -m orchestrator trace '#444'       # karar zinciri: kim, neye dayanarak
+python -m orchestrator revert '#444'      # geri alma planı; --open --reason "..." insan PR'larını açar
 python -m orchestrator kill-switch on     # bütün session'ları ve merge'leri durdurur; açık PR'ların gate-policy sonucu yenilenir
 python -m orchestrator report             # M6 ölçümleri: iş başına süre, maliyet, müdahale, bulgu (audit log'dan, Markdown)
 ```
@@ -56,6 +60,10 @@ Kayıtlar `FACTORY_HOME` klasöründe durur (varsayılan `~/.factory`): `factory
 Agent'lar varsayılan olarak bu makinede oturum açılmış `claude` hesabıyla çalışır. Console API anahtarıyla çalıştırmak için `FACTORY_HOME/secrets.env` dosyasına `ANTHROPIC_API_KEY=...` satırı yazılır (dosya repoda durmaz); `doctor` hangisinin kullanıldığını gösterir.
 
 Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'ını onaylamak için PR'da *Review changes → Comment* ile `/approve`, düzeltme istemek için `/revise <istek>` yazılır.
+
+## Geri alma
+
+`revert` işin bütün merge'lerini audit log'dan bulur, ters sırayla geri almayı dener ve conflict'leri gösterir; `--open` olmadan hiçbir şey yazmaz. PR'lar insan PR'ıdır ve merge'i insan yapar. Sıra önce hub, sonra son merge olandan başlayarak servislerdir. Plan "üstüne iş binmiş" diyorsa davranış yeni bir intent'le düzeltilir. Sonuç işin karar zincirine yazılır.
 
 ## Holdout (observe)
 

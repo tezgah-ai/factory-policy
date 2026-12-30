@@ -77,6 +77,8 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
                 hit("session_failed", r, hashlib.sha256(f"{r['actor']}{repo}{same(err)}".encode()).hexdigest()[:12], f"{who} hatayla bitti: {err[:300]}", session=session, cause=cause(err))
             elif minutes > rules.get("session_near_limit", {}).get("minutes", 25):
                 hit("session_near_limit", r, r["seq"], f"{who} {minutes:.0f} dakika sürdü; sınır {timeout_minutes:g} dakika.", session=session)
+            elif (w := d.get("waited") or {}).get("longest", 0) > 60 * rules.get("session_waiting", {}).get("minutes", 5):
+                hit("session_waiting", r, r["seq"], f"{who} tek bir komutu {w['longest'] / 60:.0f} dakika bekledi: `{w.get('command')}`. Session'ın {minutes:.0f} dakikasının {w['seconds'] / 60:.0f} dakikası komut beklemeyle geçti.", session=session)
         elif e == "error":
             cfg, text = rules.get("error_repeated", {}), str(d.get("error"))
             k = (r["work_item"], same(text))
@@ -103,6 +105,29 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
     for s in out:
         first.setdefault((s["work_item"], s["key"]), s)
     return list(first.values())
+
+
+def waited(state: Path) -> dict:
+    """Session'ın komut beklediği süre: toplamı, en uzunu ve o komut. Agent'ın boşuna beklediği yalnızca buradan görünür."""
+    total, longest, command = 0.0, 0.0, ""
+    for f in sorted(state.rglob("*.jsonl")) if state.is_dir() else []:
+        calls: dict[str, tuple[datetime, str]] = {}
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+                content, ts = rec["message"]["content"], when(rec["timestamp"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Bash":
+                    calls[c["id"]] = (ts, str((c.get("input") or {}).get("command") or ""))
+                elif isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id") in calls:
+                    t0, cmd = calls.pop(c["tool_use_id"])
+                    s = (ts - t0).total_seconds()
+                    total += s
+                    if s > longest:
+                        longest, command = s, cmd
+    return {"seconds": round(total), "longest": round(longest), "command": " ".join(command.split())[:160]} if longest else {}
 
 
 def digest(state: Path, limit: int) -> str:

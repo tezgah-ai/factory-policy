@@ -130,17 +130,21 @@ class Repo:
 
     @networked
     def commit_and_push(self, branch: str, base_ref: str, apply, message: str, author: tuple[str, str], token: str | None = None,
-                        refresh: bool = False) -> str | None:
+                        refresh: bool = False, only: list[str] | None = None) -> str | None:
         """branch'i (yoksa base_ref'ten) bir worktree'de açar, `apply(worktree)` ile değişikliği uygular,
-        commit'ler ve push eder. Değişiklik yoksa None döner. `refresh`: önce base_ref branch'e merge edilir. `token` verilirse push o kimlikle yapılır (apps modu: rolün App'i)."""
+        commit'ler ve push eder. Değişiklik yoksa None döner. `refresh`: önce base_ref branch'e merge edilir. `token` verilirse push o kimlikle yapılır (apps modu: rolün App'i).
+        `only`: worktree'ye yalnızca bu yollar açılır ve `apply` yalnızca onlara yazar; öteki dosyalar commit'te olduğu gibi kalır."""
         wt = self.dir.parent / (self.dir.name + "__wt")
         if wt.exists():
             self.git("worktree", "remove", "--force", str(wt), check=False)
             shutil.rmtree(wt, ignore_errors=True)
         self.git("worktree", "prune")
         start = f"origin/{branch}" if self.has_branch(branch) else base_ref
-        self.git("worktree", "add", "-q", "--detach", str(wt), start)
+        self.git("worktree", "add", "-q", "--detach", *(["--no-checkout"] if only else []), str(wt), start)
         try:
+            if only:
+                self.git("sparse-checkout", "set", "--no-cone", *(f"/{x}" for x in only), cwd=wt)
+                self.git("read-tree", "-m", "-u", "HEAD", cwd=wt)
             if refresh and start != base_ref:
                 self.git("-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}", "merge", "-q", "--no-ff", "--no-commit", base_ref, cwd=wt)
             apply(wt)

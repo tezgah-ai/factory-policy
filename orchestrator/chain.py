@@ -125,7 +125,7 @@ def find(store: Store, ref: str) -> WorkItem | None:
     if wi := store.get(ref):
         return wi
     jobs = list(reversed(store.all()))
-    if m := re.fullmatch(r"(?:(?:[\w.-]+/)?([\w.-]+))?#?(\d{1,6})", ref):
+    if m := re.fullmatch(r"(?:(?:(?:[\w.-]+/)?([\w.-]+))?#)?(\d{1,6})", ref):
         repo, n = m[1], int(m[2])
 
         def same(full: str) -> bool:
@@ -138,8 +138,11 @@ def find(store: Store, ref: str) -> WorkItem | None:
             if any(p == n and same(r) for r, p in prs):
                 return w
     if re.fullmatch(r"[0-9a-f]{7,40}", ref):
-        row = store.db.execute("SELECT work_item FROM audit WHERE work_item IS NOT NULL AND detail LIKE ? ORDER BY seq DESC LIMIT 1", (f'%"{ref}%',)).fetchone()
-        return store.get(row[0]) if row else None
+        own = "AND event = 'pr.merged' AND (json_extract(detail, '$.sha') LIKE ? OR json_extract(detail, '$.head') LIKE ?)", (f"{ref}%", f"{ref}%")
+        # Merge commit'i sonraki işlerin session'larında başlangıç commit'i olarak da geçer: önce commit'i merge eden iş aranır (conduit-hub#459)
+        for where, args in (own, ("AND event != 'session.started' AND detail LIKE ?", (f'%"{ref}%',)), ("AND detail LIKE ?", (f'%"{ref}%',))):
+            if row := store.db.execute(f"SELECT work_item FROM audit WHERE work_item IS NOT NULL {where} ORDER BY seq DESC LIMIT 1", args).fetchone():
+                return store.get(row[0])
     return None
 
 
@@ -178,6 +181,12 @@ def step(r: dict, wi: WorkItem, kind: dict[int, str]) -> tuple[str, str] | None:
             + (f"; dayanak: {on}" if on else ""), _url(repo, "pull", d["pr"])
     if e == "reconciled":
         return f"PR'ı orchestrator dışında biri merge etti: {short}#{d.get('pr')}", _url(repo, "pull", d.get("pr"))
+    if e == "revert.opened":
+        return "Geri alma PR'ları açıldı: " + ", ".join(f"{p['repo'].split('/')[-1]}#{p['pr']}" for p in d.get("prs") or []) + f" — {d.get('reason')}", ((d.get("prs") or [{}])[0]).get("url", "")
+    if e == "revert.pr":
+        return f"Geri alma {'merge oldu' if d.get('merged') else 'merge edilmeden kapandı'}: {short}#{d.get('pr')}", _url(repo, "pull", d.get("pr"))
+    if e == "revert.closed":
+        return "Geri alma " + ("tamamlandı" if d.get("ok") else "yarım kaldı"), ""
     if e == "signal.raised":
         return f"Uyarı `{d.get('rule')}`: {str(d.get('text'))[:300]}", ""
     if e == "diagnosis.finished":
