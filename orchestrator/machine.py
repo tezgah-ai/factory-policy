@@ -109,6 +109,7 @@ class Orchestrator:
         self._discover_error = ""
         self._project_error: dict[str, str] = {}
         self._runner_down = False
+        self._runner_since, self._runner_starting, self._runner_next = "", False, 0.0   # kapalı kaldığı an; başlatma denemesi
         self._runner_retry = 0.0
         self._limit_until = 0.0         # hesabın kullanım sınırı dolu: bu ana kadar session açılmaz
         self.draining = False   # güncelleme için duruluyor: yeni session başlatılmaz (`drain`)
@@ -825,12 +826,13 @@ class Orchestrator:
             return None
         if time.time() < self._runner_retry:   # az önce container hazırlanamadı; kısa bir ara verilir
             return None
-        if lim["runner"] == "docker" and not container.available():
+        if lim["runner"] == "docker" and not container.available() and not self.start_runner(wi):
             if not self._runner_down:   # Docker kapalı: iş hata saymadan bekler, bir kez yazılır
-                self._runner_down = True
+                self._runner_down, self._runner_since = True, datetime.now(timezone.utc).isoformat(timespec="seconds")
                 self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker"})
             return None
         self._runner_down = False
+        self._runner_since = ""
         if not optional:
             task += wi.data.get("resume_note", "")
         ref = f"origin/{branch}" if branch and self.policy.role(role)["sees"].get("ref") == "branch" and repo.has_branch(branch) else "origin/main"
@@ -838,6 +840,26 @@ class Orchestrator:
             "commit": repo.sha(ref), "factory_yaml": hub.sha("origin/main:factory.yaml"), "branch": branch, "model": self.policy.role(role)["models"][0], "effort": self.policy.role(role).get("effort"), "runner": lim["runner"], "auth": self.auth_kind()})
         return dict(policy=self.policy, home=self.home, repo=repo, table=table or self.policy.path_table(fy), role_name=role, work_item=wi.id, task=task,
                     inputs=inputs, branch=branch, context=context or [], tests=self.agent_tests(wi, fy, repo.full_name))
+
+    def start_runner(self, wi: WorkItem) -> bool:
+        """Docker kapalıysa başlatır (`session.runner_start`): makine yeniden açılınca motor kapalı kalabiliyor (30 Aralık: 3,5 saat). True: hazır."""
+        cfg = self.policy.limits["session"].get("runner_start") or {}
+        if self._runner_starting:   # başka bir iş başlatıyor: sonucu beklenir
+            with self.waiting():
+                while self._runner_starting:
+                    time.sleep(1)
+            return container.available()
+        if not cfg.get("command") or time.time() < self._runner_next:
+            return False
+        self._runner_starting, self._runner_next = True, time.time() + 60 * cfg.get("retry_minutes", 10)
+        t0 = time.time()
+        try:
+            with self.waiting():
+                ok = container.start(cfg["command"], cfg.get("wait_seconds", 120))
+        finally:
+            self._runner_starting = False
+        self.store.audit(wi.id, "orchestrator", "runner.started", {"runner": "docker", "ok": ok, "seconds": round(time.time() - t0)})
+        return ok
 
     def session_end(self, wi: WorkItem, res: sessions.SessionResult, optional: bool) -> sessions.SessionResult | None:
         role = res.role
@@ -968,7 +990,7 @@ class Orchestrator:
         try:
             self._tick()
         finally:
-            monitor.beat(self.home, sorted(self._running), started, self.policy_sha)
+            monitor.beat(self.home, sorted(self._running), started, self.policy_sha, self._runner_since)
 
     def _tick(self) -> None:
         with self.turn:

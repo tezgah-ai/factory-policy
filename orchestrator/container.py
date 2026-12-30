@@ -55,6 +55,18 @@ def available() -> bool:
         return False
 
 
+def start(command: list[str], wait: float) -> bool:
+    """Docker'ı başlatır ve motor cevap verene kadar en çok `wait` saniye bekler."""
+    until = time.time() + wait
+    try:
+        subprocess.run([shutil.which(command[0]) or command[0], *command[1:]], timeout=wait, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    while not (up := available()) and time.time() < until:
+        time.sleep(3)
+    return up
+
+
 def image(policy: Policy) -> str:
     """İmajın adı; yoksa kurulur. Ad, `agent/` klasörünün içeriğinden ve Claude Code sürümünden türer."""
     src, version = policy.root / "agent", str(policy.versions["claude_code"])

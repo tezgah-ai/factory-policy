@@ -6,7 +6,7 @@ Request type'ların: `done`, `blocked`.
 
 ## Girdiler
 
-- `input/signal.json`: uyarı
+- `input/signal.json`: uyarı. `machine`: makinenin çekirdek sayısı ve uyarıdan önceki yarım saatte aynı anda koşan en çok session; yavaşlığın nedeni kod değil makinenin yükü olabilir
 - `input/events.jsonl`: işin audit log'u, zaman sırasıyla (transition'lar, session'lar, CI sonuçları, hatalar)
 - `input/sessions/*.txt`: agent session'larının özeti: ne söyledi, hangi aracı çağırdı, kaç saniye sürdü. Bütün session'lar yoktur
 - `input/feedback.md` (varsa): işin son CI ya da inceleme geri bildirimi

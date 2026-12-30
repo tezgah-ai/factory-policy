@@ -175,7 +175,11 @@ def test_agent_gets_the_record_without_holdout(tmp_path, monkeypatch):
     o.store.audit(wi.id, "orchestrator", "holdout.result", {"failed": ["gizli senaryo"]})
     for role in ("coder-1798452901", "holdout-writer-1798452902", "test-writer-1798452903"):
         transcript(o.home / "sessions" / f"{wi.id}-{role}.state", (0, "assistant", {"type": "text", "text": role}))
-    got = o.signals.inputs(wi, {"ts": "x", "detail": {"rule": "session_timeout", "session": f"{wi.id}-coder-1798452901"}})
+    for _ in range(2):
+        o.store.audit(wi.id, "coder", "session.started", {})
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    got = o.signals.inputs(wi, {"ts": now, "detail": {"rule": "session_timeout", "session": f"{wi.id}-coder-1798452901"}})
+    assert json.loads(got["signal.json"])["machine"]["most_sessions_at_once"] == 2
     assert "gizli senaryo" not in json.dumps(got, ensure_ascii=False) and "session timeout" in got["events.jsonl"]
     assert {k for k in got if k.startswith("sessions/")} == {f"sessions/{wi.id}-coder-1798452901.txt", f"sessions/{wi.id}-test-writer-1798452903.txt"}
     assert "factory/orchestrator/machine.py" in got and "factory/defaults/limits.yaml" in got
