@@ -54,7 +54,8 @@ def since(text: str, now: datetime) -> str:
 # --- açık işler -----------------------------------------------------------------------------
 def overview(store: Store, now: datetime) -> list[dict]:
     out = []
-    for w in store.all(active_only=True):
+    active = store.all(active_only=True)
+    for w in active:
         rows = store.audit_rows(w.id, 1_000_000)
         moved = next((r for r in reversed(rows) if r["event"] == "transition"), rows[0] if rows else None)
         running = {}
@@ -66,6 +67,9 @@ def overview(store: Store, now: datetime) -> list[dict]:
         busy = [(k[0], span(ago(r["ts"], now))) for k, r in running.items() if r["seq"] > (moved["seq"] if moved else 0)]
         at = f"{w.state}/{w.step}"
         reason = (moved or {"detail": {}})["detail"].get("reason") or ""
+        if w.step == "queued" and (ids := w.data.get("waits_for")):   # geçişin nedeni sıraya girdiği andandır; beklenen iş sonra değişebilir (conduit-hub#606)
+            jobs = {j.data.get("change_id"): f"#{j.issue}" for j in active if j.repo == w.repo}
+            reason = "beklediği iş: " + ", ".join(jobs.get(i, i) for i in ids)
         doing = " + ".join(f"{a} çalışıyor ({t})" for a, t in busy) or (f"sırada: {reason}" if w.step == "queued" else f"{WAITS[at]} bekliyor" if at in WAITS else "ilerliyor")
         warn = [r["detail"].get("rule") for r in rows if r["event"] == "signal.raised"]
         out.append({"issue": f"{w.repo.split('/')[1]}#{w.issue}", "change": w.data.get("change_id") or "", "at": at, "minutes": ago(moved["ts"], now) if moved else 0, "doing": doing, "cost": w.cost_usd,

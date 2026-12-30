@@ -14,7 +14,7 @@ projects:
         services: [postgres]
         env: {DATABASE_URL: "postgresql+psycopg://postgres@localhost:5432/test"}
         setup: ["python -m alembic upgrade head"]
-        single: "python -m pytest"   # argüman verilince `command` yerine koşar
+        single: "python -m pytest -n 3 --dist loadfile"   # argüman verilince `command` yerine koşar; 3: container'ın CPU payı (ölçüm: 483 test 100 → 45 sn, tek dosyada fark yok)
         own_dir: tests               # argümansız `factory-test` yalnızca işin bu klasördeki testlerini koşar; satır silinirse bütün paket koşar
       conduit-web:
         env: {VITEST_MAX_WORKERS: "3"}   # container'ın CPU payı (limits.yaml, session.cpus); vitest makinenin bütün çekirdeklerini sayar

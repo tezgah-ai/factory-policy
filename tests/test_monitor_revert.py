@@ -166,6 +166,17 @@ def test_overview_and_log_are_read_only(tmp_path):
     assert o.store.head() == top
 
 
+def test_overview_names_the_job_that_is_waited_for_now(tmp_path):
+    """conduit-hub#606: beklenen iş değişti, liste biten işi göstermeyi sürdürdü."""
+    o = orch(tmp_path, FakeGH())
+    first, wi = o.store.create("p", REPO, 11, "s"), o.store.create("p", REPO, 12, "s")
+    first.data["change_id"], wi.data["waits_for"] = "add-new", ["add-new", "add-gone"]
+    o.store.save(first)
+    o.store.transition(wi, "spec", "queued", "aynı capability'de süren iş: add-old")
+    j = next(j for j in monitor.overview(monitor.readonly(tmp_path), datetime.now(timezone.utc)) if j["issue"].endswith("#12"))
+    assert j["doing"] == "sırada: beklediği iş: #11, add-gone"
+
+
 def test_health_sees_a_dead_orchestrator_and_a_silent_job(tmp_path):
     o = orch(tmp_path, FakeGH())
     now = datetime.now(timezone.utc)
