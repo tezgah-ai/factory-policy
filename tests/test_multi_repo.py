@@ -547,7 +547,7 @@ def test_flaky_unit_test_of_a_service_is_rerun_in_its_own_repo(world, monkeypatc
     assert len(reruns) == 1 and API in reruns[0]
 
 
-def test_red_after_main_moved_is_retested_before_any_coder_runs(world, tmp_path):
+def test_coder_is_told_what_entered_main_when_ci_is_red(world, tmp_path):
     o, gh, wi, seen = world
     wi = drive(o, wi, {"build"})
     while wi.step != "ci":
@@ -558,7 +558,8 @@ def test_red_after_main_moved_is_retested_before_any_coder_runs(world, tmp_path)
     advance_main(o, tmp_path, HUB, {"acceptance/baska/test_baska.py": "x\n"})
     o.advance(o.store.get(wi.id))
     wi = o.store.get(wi.id)
-    assert (wi.state, wi.step, len(seen)) == ("build", "ci", before) and wi.data["rounds"] == {"refresh": 1}
+    assert (wi.state, wi.step, len(seen)) == ("build", "", before) and wi.data["rounds"] == {"build": 1}
+    assert "acceptance/baska/test_baska.py" in wi.data["feedback"]      # PR'ın koşusu main ile birleşik hâli sınar: neden bu olabilir
 
 
 def test_resume_after_build_loop_retests_before_coding(world):
@@ -1112,28 +1113,39 @@ def test_blocked_coder_keeps_its_code_and_asks_the_whole_question(world, monkeyp
     assert len(asked) == 1 and wi.data["round_changed"] and o.resume_step(wi, "build") == "ci"
 
 
-def test_same_red_test_after_taking_main_is_fixed_even_if_main_moves_again(world, tmp_path):
-    """conduit-hub#248: test hatası üç koşuda aynı kaldı; her kırmızıda main ilerlemişti ve hata kimseye gitmedi."""
+def test_red_ci_is_fixed_before_main_is_taken(world, tmp_path):
+    """Koşu 9: kırmızıda önce main alınan dört koşunun dördü de yine kırmızıydı. Main ancak aynı test düzeltmeden sonra da kırmızıysa alınır."""
     o, gh, wi, seen = world
     wi = drive(o, wi, {"build"})
     while wi.step != "ci":
         o.advance(wi)
         wi = o.store.get(wi.id)
-    gh.fail_acceptance = 2
     real, n = o.refresh, []
 
-    def refresh(w):
+    def red(before: tuple) -> None:
+        """Bir kırmızı koşuyu işler; `before`: önceki kırmızıdan kalan testler."""
+        gh.fail_acceptance = 1
+        o.store.transition(wi, "build", "ci")
+        wi.data.pop("acceptance", None)
+        wi.data["red_before"] = list(before)
+        for _ in range(40):
+            o.advance(wi)
+            if wi.step == "" or n:
+                return
+
+    def refresh(w, **k):
         n.append(1)
         advance_main(o, tmp_path, API, {f"src/other{len(n)}.py": "2\n"})   # her bakışta main ilerlemiş
-        return real(w) if len(n) == 1 else (_ for _ in ()).throw(AssertionError("ikinci kez main alındı"))
+        return real(w, **k)
     o.refresh = refresh
-    for _ in range(40):
-        o.advance(wi)
-        wi = o.store.get(wi.id)
-        if wi.step == "" and wi.state == "build":
-            break
-    assert wi.state == "build" and wi.step == "" and len(n) == 1 and "red_before" not in wi.data
-    assert "test_v" in wi.data["feedback"]
+    red(())
+    assert (wi.state, wi.step, n) == ("build", "", []) and "test_v" in wi.data["feedback"]
+    same = wi.data["red_before"]
+    assert same
+    red(("başka bir test",))                                    # düzeltme işe yaradı, başka test kırmızı: yine coder
+    assert (wi.step, n, wi.data["red_before"]) == ("", [], same)
+    red(tuple(same))                                            # aynı test düzeltmeden sonra da kırmızı: main bir kez alınır
+    assert (wi.state, wi.step, n) == ("build", "ci", [1]) and "red_before" not in wi.data
 
 
 def test_repo_without_tests_to_change_does_not_park_the_amendment(world, tmp_path, monkeypatch):
