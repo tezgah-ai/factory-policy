@@ -65,12 +65,14 @@ Projenin `factory.yaml`'ında `holdout_repo` yazıyorsa ve `holdout` kuralı `of
 
 `defaults/identity.yaml`, `mode`:
 
-*   `bootstrap` (şimdiki): GitHub App'ler kurulana kadar. Bütün yazmalar operator hesabının token'ıyla yapılır; rol, commit'in `Factory-Role` trailer'ından okunur. Kimlik **doğrulanmaz**: görev ayrımı gateway'in ön kontrolüne ve workspace görünürlüğüne dayanır. `identity-verified` kuralı bunu her PR'da raporlar.
-*   `apps` (hedef): her rol kendi GitHub App'iyle yazar ve `gate-policy` push eden App'e bakar. Gateway rolün installation token'ını `orchestrator/apptoken.py` ile üretir: `roles/agents.yaml`'da `app_id`, orchestrator host'unda `FACTORY_HOME/keys/<rol>.pem` (`pip install -e .[apps]`). Canlıda denenmedi; App'ler açılmadı.
+*   `bootstrap`: GitHub App'ler kurulmadan önceki düzen; geri alma yolu olarak durur. Bütün yazmalar operator hesabının token'ıyla yapılır; rol, commit'in `Factory-Role` trailer'ından okunur. Kimlik **doğrulanmaz**: görev ayrımı gateway'in ön kontrolüne ve workspace görünürlüğüne dayanır. `identity-verified` kuralı bunu her PR'da raporlar.
+*   `apps` (şimdiki): her rol kendi GitHub App'iyle yazar ve `gate-policy` push eden App'e bakar. Gateway rolün installation token'ını `orchestrator/apptoken.py` ile üretir: `roles/agents.yaml`'da `app_id`, orchestrator host'unda `FACTORY_HOME/keys/<rol>.pem` (`pip install -e .[apps]`).
+
+**Claude'un kimliği.** Yazarın adına çalışan Claude, `tezgah-claude` App'iyle yazar: `python tools/as_claude.py tezgah-ai/<repo> -- gh ...`. Onay yetkisi `roles/humans.yaml`'daki `delegates` satırıdır; `decides: false` onayı kapatır, satırın silinmesi bütün yetkiyi kaldırır. Audit log'da `human:` yerine `delegate:tezgah-claude[bot]` ve kimin adına çalıştığı yazar. Bu App proje repolarında merge edemez ve insan PR'ı açamaz. App açma: `python tools/create_apps.py serve`.
 
 ## Kurallar
 
-1.  **Yalnızca insanlar yazar.** Hiçbir agent'ın bu repoya yazma izni yoktur. Buradaki her değişiklik bir 3a değişikliğidir.
+1.  **Yalnızca insanlar karar verir.** Hiçbir agent rolünün bu repoya yazma izni yoktur; Claude'un App'i PR açabilir, merge insanındır. Buradaki her değişiklik bir 3a değişikliğidir.
 2.  **Her değişiklik PR ile gelir** ve `technical` rolünün onayını ister.
 3.  **Yeni kural observe modunda başlar**; enforce'a gözlenen bir sorun üzerine geçer.
 4.  **Agent'ların ne yapacağı koddan değil veriden gelir.** Orchestrator iş akışı mantığı taşır; rol, izin ve prompt kararı taşımaz.
