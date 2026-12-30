@@ -30,6 +30,11 @@ apps:
   archive:
     permissions: {contents: write, pull_requests: write}
     install: [project]
+  claude:
+    # Claude'un kendi kimliği: yazarın adına onay, `resume`, issue ve PR. Yetkisi roles/humans.yaml'daki `delegates` satırıdır.
+    # Proje repolarında main'e yazamaz (factory-merge) ve agent yollarına push edemez (gate-policy onu tanımaz).
+    permissions: {contents: write, pull_requests: write, issues: write, actions: read, checks: read, statuses: read}
+    install: [project, policy]
   orchestrator:
     # orchestrator'ın kendi kimliği (identity.yaml, orchestrator_identity: app)
     # organization_actions_variables: read = kill switch variable'ını okumak için (yazamaz; K4)

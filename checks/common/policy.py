@@ -113,7 +113,13 @@ class Policy:
                 same = (user_id is not None and m["id"] == user_id) or (user_id is None and login and m["login"].lower() == login.lower())
                 if same and (m["decides"] or not decides_only):
                     out.add(role)
+        if (d := self.delegate(user_id)) and (d["decides"] or not decides_only):
+            out |= set(d["roles"])
         return out
+
+    def delegate(self, user_id: int | None) -> dict | None:
+        """Bir insanın adına işlem yapan araç (roles/humans.yaml, `delegates`); insan sayılmaz, kayıtta `delegate:` diye ayrılır."""
+        return next((d for d in self.humans.get("delegates") or [] if user_id is not None and d["id"] == user_id), None)
 
     def validate_agents(self) -> list[str]:
         """Görev ayrımı değişmezleri (F3): schema'nın yazamadığı kurallar."""
@@ -145,4 +151,10 @@ class Policy:
                     errors.append(f"{role}: login {m.get('login')} iki kez yazılmış")
                 ids.add(m.get("id"))
                 logins.add(str(m.get("login", "")).lower())
+        members = {role: spec.get("members", []) for role, spec in (data.get("roles") or {}).items()}
+        for d in data.get("delegates") or []:   # araç yetkiyi yalnızca karar veren bir insandan alır
+            if any(m.get("id") == d.get("id") for ms in members.values() for m in ms):
+                errors.append(f"delegates: {d.get('login')} aynı zamanda insan üye")
+            errors += [f"delegates: {d.get('login')} adına çalıştığı {d.get('for')} `{role}` rolünde karar vermiyor" for role in d.get("roles") or []
+                       if not any(m.get("login") == d.get("for") and m.get("decides") for m in members.get(role, []))]
         return errors
