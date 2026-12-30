@@ -78,7 +78,7 @@ class Store:
     def __init__(self, home: Path):
         self.home = Path(home)
         self.home.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.home / "factory.db", check_same_thread=False)   # erişimi Orchestrator.turn sıralar
+        self.db = sqlite3.connect(self.home / "factory.db", check_same_thread=False, timeout=30)   # erişimi Orchestrator.turn sıralar; CLI aynı anda okuyup yazabilir
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         old = self.db.execute("SELECT sql FROM sqlite_master WHERE name = 'work_items'").fetchone()[0]

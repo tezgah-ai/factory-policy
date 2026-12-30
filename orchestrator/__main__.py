@@ -1,7 +1,10 @@
 """Orchestrator CLI (yerel profil).
 
   python -m orchestrator run [--once] [--until-idle]   poll döngüsü
-  python -m orchestrator status [WI]                   işlerin durumu / bir işin audit log'u
+  python -m orchestrator status [REF] [--all]          açık işler: nerede, ne kadardır, neyi bekliyor / bir işin günlüğü
+  python -m orchestrator log [REF] [--since 2h] [-f]   okunur olay günlüğü (--problems: yalnızca sorunlar)
+  python -m orchestrator health                        orchestrator yaşıyor mu, takılan iş, hata, yedek, disk
+  python -m orchestrator revert REF [--open --reason]  biten işin geri alma planı; --open insan PR'larını açar
   python -m orchestrator kill-switch on|off|show       organization variable'ı
   python -m orchestrator drain                         süren session'lar bitince orchestrator durur (güncelleme öncesi)
   python -m orchestrator resume WI                     park edilmiş işe `resume` label'ı ekler
@@ -80,11 +83,6 @@ def cmd_drain(o: Orchestrator, a) -> int:
 
 
 def cmd_status(o: Orchestrator, a) -> int:
-    wid = getattr(a, "work_item", None)
-    if wid:
-        for r in o.store.audit_rows(wid, 500):
-            print(f"{r['ts']}  {r['actor']:14} {r['event']:24} {r['detail']}")
-        return 0
     print(f"{'WORK ITEM':30} {'STATE':24} {'USD':>6}  ISSUE")
     for w in o.store.all():
         print(f"{w.id:30} {w.state + ('/' + w.step if w.step else ''):24} {w.cost_usd:6.2f}  {w.repo}#{w.issue}" + (f"  [{w.parked_reason[:80]}]" if w.state == "parked" else ""))
@@ -142,6 +140,35 @@ def cmd_trace(o: Orchestrator, a) -> int:
     t = chain.trace(o.store, wi, o.approvers())
     print(json.dumps(t, ensure_ascii=False, indent=2) if a.json else chain.markdown(t))
     return 1 if t["gaps"] else 0
+
+
+def cmd_revert(o: Orchestrator, a) -> int:
+    from . import chain, revert
+    if not (wi := chain.find(o.store, a.ref)):
+        print("bu numaraya ya da SHA'ya uyan iş yok")
+        return 1
+    if a.open and not a.reason:
+        print("--open için --reason gerekir: neden audit log'a ve PR'a yazılır")
+        return 2
+    p = revert.plan(o, wi, a.reason)
+    print(json.dumps(p, ensure_ascii=False, indent=2) if a.json else revert.markdown(p))
+    if not a.open or not p["clean"]:
+        return 0 if p["clean"] else 1
+    op = GitHub()   # revert insan PR'ıdır: operator token'ı
+    prs = revert.open_prs(o, wi, p, a.reason, op)
+    o.store.audit(wi.id, f"human:{op.get('user')['login']}", "revert.opened", {"prs": prs, "reason": a.reason})
+    print("\n".join(f"{i}. {x['url']}" for i, x in enumerate(prs, 1)))
+    return 0
+
+
+def cmd_health(a) -> int:
+    from datetime import datetime, timezone
+
+    from . import monitor
+    rows = monitor.health(monitor.readonly(home()), Policy().limits, datetime.now(timezone.utc))
+    for good, text in rows:
+        print(f"{'✅' if good else '❌'} {text}")
+    return 0 if all(good for good, _ in rows) else 1
 
 
 def cmd_audit(o: Orchestrator, a) -> int:
@@ -250,7 +277,20 @@ def main(argv=None) -> int:
     r.add_argument("--once", action="store_true")
     r.add_argument("--until-idle", action="store_true", help="bütün işler insan bekleyene ya da bitene kadar")
     s = sub.add_parser("status")
-    s.add_argument("work_item", nargs="?")
+    s.add_argument("ref", nargs="?")
+    s.add_argument("--all", action="store_true", help="biten işler de")
+    lg = sub.add_parser("log", help="okunur olay günlüğü")
+    lg.add_argument("ref", nargs="?")
+    lg.add_argument("--since", default="", help="30m, 2h, 3d ya da ISO tarih (varsayılan: 24h; bir iş verilince işin tamamı)")
+    lg.add_argument("--problems", action="store_true", help="yalnızca hata, uyarı, kırmızı sonuç, red ve park")
+    lg.add_argument("--all", action="store_true", help="gürültülü satırlar da")
+    lg.add_argument("-f", "--follow", action="store_true")
+    sub.add_parser("health")
+    rv = sub.add_parser("revert", help="biten işi geri alma")
+    rv.add_argument("ref")
+    rv.add_argument("--open", action="store_true", help="plan temizse insan PR'larını açar")
+    rv.add_argument("--reason", default="")
+    rv.add_argument("--json", action="store_true")
     k = sub.add_parser("kill-switch")
     k.add_argument("value", choices=["on", "off", "show"])
     rs = sub.add_parser("resume")
@@ -277,8 +317,21 @@ def main(argv=None) -> int:
         from . import report
         from .store import Store
         return report.main(Store(home()), a.since, a.json)
+    if a.cmd == "health":
+        return cmd_health(a)
+    if a.cmd == "log" or a.cmd == "status" and not a.all:   # salt okunur: koşan orchestrator'a dokunmaz
+        from datetime import datetime, timezone
+
+        from . import monitor
+        if a.cmd == "log" or a.ref:
+            try:
+                return monitor.log(home(), a.ref or "", getattr(a, "since", ""), getattr(a, "problems", False), a.all, getattr(a, "follow", False))
+            except KeyboardInterrupt:
+                return 0
+        print(monitor.show_overview(monitor.overview(monitor.readonly(home()), datetime.now(timezone.utc))))
+        return 0
     o = Orchestrator(home(), Policy())
-    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "drain": cmd_drain, "doctor": cmd_doctor, "trace": cmd_trace, "audit": cmd_audit, "rate": cmd_rate}[a.cmd](o, a)
+    return {"run": cmd_run, "status": cmd_status, "kill-switch": cmd_kill, "resume": cmd_resume, "drain": cmd_drain, "doctor": cmd_doctor, "trace": cmd_trace, "audit": cmd_audit, "revert": cmd_revert, "rate": cmd_rate}[a.cmd](o, a)
 
 
 if __name__ == "__main__":

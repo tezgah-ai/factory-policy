@@ -44,12 +44,12 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import chain, container, dependencies, evidence, findings, interactions, merges, sessions
+from . import chain, container, dependencies, evidence, findings, interactions, merges, monitor, revert, sessions
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
 from .records import Records, job_dir
-from .signals import DEPENDS, Signals
+from .signals import DEPENDS, Signals, waited
 from .store import Store, WorkItem, broken
 
 MARK = "<!-- factory:orchestrator -->"
@@ -839,7 +839,8 @@ class Orchestrator:
         self.store.audit(wi.id, role, "session.finished", {"ok": res.ok, "request": res.request.get("type"), "changed": res.changed, "deleted": res.deleted,
                                                            "violations": res.violations, "cost_usd": round(res.cost_usd, 4), "turns": res.turns,
                                                            "seconds": res.seconds, "error": res.error, "session": res.workspace.name if res.workspace else "", "total_cost_usd": round(wi.cost_usd, 4),
-                                                           "model": self.policy.role(role)["models"][0], "evidence": chain.evidence(res.workspace)})
+                                                           "model": self.policy.role(role)["models"][0], "evidence": chain.evidence(res.workspace)}
+                         | ({"waited": w} if res.workspace and (w := waited(res.workspace.with_name(res.workspace.name + ".state"))) else {}))
         if res.infra:   # agent hiç çalışamadı ya da çıktısı alınamadı: iş hata saymadan bekler ve yeniden dener
             self._runner_down, self._runner_retry = True, time.time() + self.policy.limits["session"].get("runner_retry_seconds", 60)
             self.store.audit(wi.id, "orchestrator", "runner.unavailable", {"runner": "docker", "role": role, "error": res.error})
@@ -956,6 +957,13 @@ class Orchestrator:
 
     # --- tick --------------------------------------------------------------------------
     def tick(self) -> None:
+        started = time.time()
+        try:
+            self._tick()
+        finally:
+            monitor.beat(self.home, sorted(self._running), started, self.policy_sha)
+
+    def _tick(self) -> None:
         with self.turn:
             if not self.look_around():
                 return
@@ -1004,6 +1012,10 @@ class Orchestrator:
             self.watch_untracked_prs()
         except Exception as e:
             self.store.audit(None, "orchestrator", "error", {"where": "watch_untracked_prs", "error": f"{type(e).__name__}: {e}"[:500]})
+        try:
+            revert.watch(self)
+        except Exception as e:
+            self.store.audit(None, "orchestrator", "error", {"where": "revert.watch", "error": f"{type(e).__name__}: {e}"[:300]})
         return True
 
     def step_job(self, wid: str, paused: threading.Event) -> None:
