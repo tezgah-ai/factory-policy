@@ -631,6 +631,34 @@ def test_revision_before_the_first_test_still_gets_tests_in_every_repo(world):
     assert all(o.pr_field(wi, r, "work_head") for r in (API, WEB, HUB)) and [n for n, *_ in seen].count("test writer") == 3
 
 
+def test_amended_spec_in_tests_red_takes_main_before_the_tests_are_rewritten(world, tmp_path):
+    """conduit-hub#604: branch, biten işten önce açılmıştı; coder o işin kodunu bulamadı ve iş park edildi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    o.store.transition(wi, "tests_red", "")
+    wi.data.update(amend={"from": "tests_red", "why": "w", "pr": 99, "after": None, "new": True}, spec_pr=98)
+    advance_main(o, tmp_path, HUB, {f"openspec/changes/{CH}/specs/version/spec.md": DELTA.replace("footer sürümü gösterir", "footer sürümü 10 karakterle gösterir")})
+    advance_main(o, tmp_path, API, {"src/history.py": "2\n"})
+    before = len(seen)
+    o.amended(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step) == ("tests_red", "")
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    head = o.pr_field(wi, API, "work_head")
+    assert "src/history.py" in gh.tree(API, head) and "tests/test_v.py" in gh.tree(API, head)
+    rows = [r for r in o.store.audit_rows(wi.id) if r["event"] == "branch.refreshed"]
+    assert len(rows) == 1 and len(seen) > before
+    wi = drive(o, wi, {"merged_test", "parked"})
+    assert wi.state == "merged_test", wi.parked_reason
+
+
+def test_first_tests_do_not_look_for_a_branch(world, monkeypatch):
+    o, gh, wi, seen = world
+    monkeypatch.setattr(o, "behind", lambda *a: (_ for _ in ()).throw(AssertionError("branch henüz yok")))
+    assert o.tests_take_main(wi) is False
+
+
 def test_code_repos_take_main_before_ci_after_an_amendment(world, tmp_path):
     """conduit-hub#188: hub biten işin testlerini aldı, web kodunu almadı; koşu 13 dakika boşa kırmızı koştu."""
     o, gh, wi, seen = world
