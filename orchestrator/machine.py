@@ -1418,7 +1418,7 @@ class Orchestrator:
             wi.data["yield_spent"] = wi.data.get("yield_spent", 0) + min(now - last, 120)
         mine = self.turn_of(wi)
         if mine[0]:
-            return False
+            return self.waits_for_running(wi, now)
         ahead = sorted(((t, w) for w in self.siblings(wi) if self.near(w) >= 0 and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
         late = bool(ahead and self.behind(wi))
         for (_, n, rounds, at, _), w in ahead:
@@ -1435,6 +1435,21 @@ class Orchestrator:
             self.store.save(wi)
             return True
         return False
+
+    def waits_for_running(self, wi: WorkItem, now: float) -> bool:
+        """Bekleme süresi dolmuş iş sırada ilk olur, ama güncel main'i almış ve daha önce incelemeden geçmiş bir iş yeniden sınanırken main almaz: o merge olunca
+        nasıl olsa bir daha alacaktı (conduit-hub#646, #648'den iki dakika sonra). Yalnızca o tur beklenir: süresi dolana öteki işler yol verir."""
+        if not (run := [w for w in self.siblings(wi) if self.near(w) >= 0 and w.data.get("reviewed") and w.data.get("rounds", {}).get("refresh")]) or not self.behind(wi):
+            return False
+        if not (run := [w for w in run if not self.behind(w)]):
+            return False
+        seen = wi.data.setdefault("yielded", {})
+        if (key := f"{run[0].id}:running") not in seen:
+            seen[key] = now
+            self.store.audit(wi.id, "orchestrator", "merge.yielded", {"to": run[0].issue, "running": True, "waited": round(wi.data.get("yield_spent", 0))})
+        wi.data["yield_at"] = now
+        self.store.save(wi)
+        return True
 
     def siblings(self, wi: WorkItem) -> list[WorkItem]:
         """Aynı hub'da süren öteki işler; park edilenler de sayılır."""
