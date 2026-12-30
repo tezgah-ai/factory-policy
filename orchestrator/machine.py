@@ -2232,14 +2232,14 @@ class Orchestrator:
             # etkileşimi yazılmış bir iş bittiyse kırmızının sebebi eskiyen spec olabilir: coder'dan ve merge'den önce gözden geçirilir (conduit-hub#245)
             if not interactions.closing(self, wi) and self.notes_due(wi):
                 return
-            # main ilerlediyse kırmızı bu işin olmayabilir: önce main alınır ve yeniden koşulur, coder uğraşmaz. Aynı test main alındıktan
-            # sonra da kırmızıysa sebep main değildir: main ne kadar hızlı ilerlerse ilerlesin hata düzeltilir (conduit-hub#248)
-            bad = {t for _, d in res.values() for f in Path(d).rglob("*.xml") for t in failed_tests(f) or ()}
-            if self.multi(wi) and not bad & set(wi.data.pop("red_before", [])):
+            # kırmızı önce düzeltilir: önce main alınınca 4 koşu yeşil, en az 15'i yine kırmızı çıktı (24–30 Aralık). Aynı test düzeltmeden sonra da kırmızıysa
+            # sebep main'e girenler olabilir: main bir kez alınır, sonraki kırmızı yine düzeltmeye gider (conduit-hub#248)
+            bad = {t for _, d in res.values() for f in Path(d).rglob("*.xml") for t in failed_tests(f) or ()} or {"(rapor yok)"}
+            if self.multi(wi) and bad & set(wi.data.pop("red_before", [])):
                 with self.exclusive():
                     if self.refresh(wi):
-                        wi.data["red_before"] = sorted(bad)[:200]
                         return self.store.save(wi)
+            wi.data["red_before"] = sorted(bad)[:200]
             wi.data["only_acceptance"] = red == [wi.repo] and self.multi(wi)
             hub.sync()
             heads = ", ".join((f"{r.split('/')[1]} " if self.multi(wi) else "") + (self.pr_field(wi, r, "work_head") or "")[:7] for r in red)
@@ -2255,6 +2255,8 @@ class Orchestrator:
                 fb += "\n\n(ci-summary.json okunamadı; CI job'ı raporlardan önce başarısız olmuş olabilir.)"
             if wi.data.get("refreshed"):
                 fb = wi.data["refreshed"] + "\n\n" + fb
+            if self.multi(wi) and (new := self.behind(wi)):   # PR'ın koşusu main ile birleşik hâli sınar
+                fb += "\n\nMain'e bu branch'te olmayan dosyalar girdi: " + "; ".join(f"{r.split('/')[1]}: {', '.join(fs[:10])}" for r, fs in new.items()) + ". Hata bunlardan geliyorsa `summary`'de söyle."
             # unit test'i kırmızı olan repolar düzeltilir; yalnızca acceptance kırmızıysa hangi repo olduğu bilinmez
             wi.data["todo"] = [r for r in red if r in self.code_repos(wi) and r != wi.repo] or list(self.code_repos(wi))
             if self.bump(wi, "build", fb):
