@@ -61,6 +61,31 @@ def test_finished_job_is_checked_before_merge_and_fitting_spec_continues_without
     assert not o.notes_due(wi)      # aynı iş ikinci kez sorulmaz
 
 
+@pytest.mark.parametrize("other_at", [("merged_test", ""), ("deployed_test", "done")])
+def test_job_whose_turn_it_is_takes_main_before_the_archive_and_the_review(world, monkeypatch, other_at):  # noqa: F811
+    """conduit-hub#643: merge'den sonra arşiv ve gözden geçirme beklenirken hiçbir ci koşmadı."""
+    o, gh, wi, seen = world
+    wi.data.update(spec_head="s" * 40, interactions={"50": "uymalı"})
+    o.store.save(wi)
+    wi = drive(o, wi, {"verify"})
+    w = other(o, wi, {}, *other_at)
+    behind, took, waits = {"r": ["src/a.py"]}, [], [True]
+    monkeypatch.setattr(o, "behind", lambda wi, repos=None: behind)
+    monkeypatch.setattr(o, "yields", lambda wi: waits[0])
+    monkeypatch.setattr(o, "refresh", lambda wi, polite=False: took.append(wi.step) or o.store.transition(wi, "build", "ci", "main") or True)
+    assert not o.main_before_notes(wi) and not took          # sırası gelmedi: eskisi gibi bekler ya da gözden geçirilir
+    waits[0] = False
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step, len(took)) == ("build", "ci", 1) and "amend" not in wi.data
+    behind.clear()                                            # ci bitti, main alınmış: merge'den önce spec yine gözden geçirilir
+    o.store.transition(w, "deployed_test", "done")
+    o.store.transition(wi, "verify", "", "ci yeşil")
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert wi.state == "intent" and wi.data["amend"]["from"] == "verify" and len(took) == 1
+
+
 def test_changed_spec_goes_to_a_new_approval(world, monkeypatch):  # noqa: F811
     o, gh, wi, seen = world
     wi.data.update(spec_head="s" * 40, interactions={"50": "uymalı"})

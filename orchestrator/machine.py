@@ -1641,6 +1641,17 @@ class Orchestrator:
         self.label(wi.repo, wi.issue, add=["needs:product"])
         self.store.transition(wi, "spec", "", "biten iş spec'i değiştirmiyor")
 
+    def main_before_notes(self, wi: WorkItem) -> bool:
+        """Merge sırası gelen iş, biten işin arşivini ve spec gözden geçirmesini beklemeden main'i alır: ci o sırada koşar, spec'e ci'dan sonra ve yine merge'den
+        önce bakılır (conduit-hub#643 merge olduktan sonra sırada bekleyen beş iş 3 dakika boş durdu). Gözden geçirme spec'i değiştirirse bu ci yinelenir:
+        kod yazıldıktan sonraki 71 gözden geçirmenin 10'unda değişti (27–30 Aralık). Sırası gelmeyen iş beklerken gözden geçirilir. True: iş başka adıma geçti."""
+        if not (self.policy.limits["rounds"].get("interactions") and (interactions.closing(self, wi) or interactions.due(self, wi))):
+            return False
+        with self.exclusive():
+            if self.others_merging(wi) or not self.behind(wi) or self.yields(wi):
+                return False
+            return self.refresh(wi)
+
     def notes_due(self, wi: WorkItem) -> bool:
         """Merge'den önce: etkileşimi yazılmış bir iş bu arada bittiyse onaylı spec bir kez gözden geçirilir. True: iş bekliyor ya da başka adımda."""
         if not (cap := self.policy.limits["rounds"].get("interactions", 0)):
@@ -2612,7 +2623,7 @@ class Orchestrator:
             self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
             self.clear_wait(wi)
             return self.store.transition(wi, "verify", "gate", "PR set'in kalanı merge ediliyor")
-        if len(left) == len(order) and wi.step in ("", "gate") and self.notes_due(wi):
+        if len(left) == len(order) and wi.step in ("", "gate") and (self.main_before_notes(wi) or self.notes_due(wi)):
             return
         if wi.step == "gate":
             full = left[0]   # merge order: önceki merge olmadan sıradakinde gate-policy istenmez
