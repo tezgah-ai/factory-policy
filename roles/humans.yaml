@@ -13,3 +13,10 @@ roles:
       - login: sahinaksoy
         id: 34480726
         decides: true
+# İnsanın adına çalışan araç. Kayıtta `delegate:` diye ayrılır. `decides: false` onay yetkisini kapatır; satırın silinmesi bütün yetkiyi kaldırır.
+delegates:
+  - login: "tezgah-claude[bot]"
+    id: 375505535
+    for: sahinaksoy
+    roles: [product]        # spec onayı, `/revise`, yorum ve intent açma
+    decides: true

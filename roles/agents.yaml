@@ -89,6 +89,6 @@ components:
     actor: "tezgah-orchestrator[bot]"
     path_class: null
   claude:                            # insanın adına çalışan araç (roles/humans.yaml, delegates); agent session'ı değildir
-    app_id: 0
+    app_id: 6462809
     actor: "tezgah-claude[bot]"
     path_class: null
