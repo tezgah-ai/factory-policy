@@ -60,7 +60,7 @@ def basis(rows: list[dict], kind: str, repo: str, head: str, hub: str) -> dict[s
         e, d = r["event"], r["detail"]
         if e == "point1.approved":   # spec PR'ında yalnızca merge edilen commit'in onayı sayılır; sonraki merge'ler son onaya dayanır
             if kind != "spec" or not head or d.get("sha") == head:
-                put("approval", r, r["actor"].startswith("human:"))
+                put("approval", r, r["actor"].startswith(("human:", "delegate:")))
         elif e == "pr.merged":
             out[d.get("kind") or "work"] = r["seq"]
         elif e in ("tests_red.classified", "tests_red.accepted"):
@@ -112,7 +112,7 @@ def check(rows: list[dict], wi: WorkItem, approvers: set[str] | None = None) -> 
                 gaps.append(f"{name}: gate-policy sonucu merge edilen commit'te yok ya da GitHub Actions yazmamış ({gate.get('by') or 'yazar yok'})")
     for r in rows:
         d = r["detail"]
-        if r["event"] == "point1.approved" and approvers is not None and r["actor"].removeprefix("human:") not in approvers:
+        if r["event"] == "point1.approved" and approvers is not None and r["actor"].split(":", 1)[-1] not in approvers:
             gaps.append(f"nokta 1 onayını yetkisi olmayan bir hesap vermiş: {r['actor']}")
         if r["event"] == "verdict" and d.get("session") and d["session"] in writers:
             gaps.append(f"{r['actor']} verdict'i yazan rolün session'ından gelmiş: {d['session']}")
@@ -157,9 +157,9 @@ def step(r: dict, wi: WorkItem, kind: dict[int, str]) -> tuple[str, str] | None:
     if e == "intent.received":
         return f"Intent: {d.get('title')}", d.get("url", "")
     if e == "point1.approved":
-        return f"Nokta 1 onayı, spec `{str(d.get('sha'))[:7]}`" + (f"; onayı veren araç: {d['via']}" if d.get("via") else ""), d.get("url") or _url(wi.repo, "pull", d.get("pr"))
+        return f"Nokta 1 onayı, spec `{str(d.get('sha'))[:7]}`" + (f"; onayı veren araç: {d['via']}" if d.get("via") else "") + (f"; {d['for']} adına" if d.get("for") else ""), d.get("url") or _url(wi.repo, "pull", d.get("pr"))
     if e == "intervention":
-        return f"İnsan müdahalesi: {d.get('kind')}", _url(wi.repo, "issues", wi.issue)
+        return f"{'İnsan' if r['actor'].startswith('human:') else 'Araç'} müdahalesi: {d.get('kind')}", _url(wi.repo, "issues", wi.issue)
     if e == "tests_red.classified":
         return f"tests-red ({short}): {d.get('value')}" + (f" — {d['reason']}" if d.get("reason") else ""), _url(repo, "commit", d.get("sha"))
     if e == "tests_red.accepted":

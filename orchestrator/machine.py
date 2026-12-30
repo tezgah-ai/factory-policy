@@ -216,8 +216,13 @@ class Orchestrator:
 
     def intervention(self, wi: WorkItem, kind: str, user: dict | None, at: str = "") -> None:
         """Nokta 1 onayı dışındaki insan adımı: kimin yaptığı audit log'a yazılır."""
-        login = (user or {}).get("login") or "bilinmiyor"
-        self.store.audit(wi.id, f"{'bot' if (user or {}).get('type') == 'Bot' else 'human'}:{login}", "intervention", {"kind": kind, "at": at})
+        self.store.audit(wi.id, self.actor(user), "intervention", {"kind": kind, "at": at})
+
+    def actor(self, user: dict | None) -> str:
+        """Audit log'daki kimlik: `human:`, insanın adına çalışan araç için `delegate:`, başka App için `bot:`."""
+        user = user or {}
+        kind = "delegate" if self.policy.delegate(user.get("id")) else "bot" if user.get("type") == "Bot" else "human"
+        return f"{kind}:{user.get('login') or 'bilinmiyor'}"
 
     def label_event(self, wi: WorkItem, name: str) -> dict:
         """Label'ı en son ekleyen GitHub event'i. Okunamazsa boş döner: kayıt eksik kalır, iş durmaz."""
@@ -362,7 +367,9 @@ class Orchestrator:
             self.store.audit(wi.id, "orchestrator", "error", {"where": "check_chain", "error": f"{type(e).__name__}: {e}"[:300]})
 
     def approvers(self) -> set[str]:
-        return {m["login"] for m in self.policy.humans["roles"]["product"]["members"] if m.get("decides")}
+        humans = self.policy.humans
+        return {m["login"] for m in humans["roles"]["product"]["members"] if m.get("decides")} | {
+            d["login"] for d in humans.get("delegates") or [] if d["decides"] and "product" in d["roles"]}
 
     def merged_elsewhere(self, wi: WorkItem, pr: int, full: str | None = None) -> str | None:
         """PR merge olmuşsa merge commit'inin SHA'sı; değilse ya da okunamadıysa None."""
@@ -914,7 +921,7 @@ class Orchestrator:
                 if not self.policy.human_roles(user_id=issue["user"]["id"]):
                     continue  # yalnızca rol dosyasındaki insanlar intent açar
                 wi = self.store.create(project_name, full, issue["number"], self.policy_sha)
-                self.store.audit(wi.id, f"human:{issue['user'].get('login')}", "intent.received", {   # issue sonradan düzenlenebilir: işin neyle başladığı kalır
+                self.store.audit(wi.id, self.actor(issue["user"]), "intent.received", {   # issue sonradan düzenlenebilir: işin neyle başladığı kalır
                     "title": issue.get("title"), "url": issue.get("html_url"), "at": issue.get("created_at"), "body_sha256": hashlib.sha256((issue.get("body") or "").encode()).hexdigest(), "body": (issue.get("body") or "")[:20_000]})
                 self.comment(full, issue["number"], f"🏭 Work item açıldı: `{wi.id}`. " + ("Issue yeniden açıldığı için iş baştan başlıyor; iptalden sonra yazdıklarınız da okunur. " if last else "")
                              + "Intent agent spec'i hazırlıyor.")
@@ -1762,7 +1769,7 @@ class Orchestrator:
             self.clear_wait(wi)
             if ok and green:
                 if wi.data.get("approval_audited") != sha:   # merge yeniden denenirse onay bir kez yazılır
-                    self.store.audit(wi.id, f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha} | wi.data.get("approval", {}))
+                    self.store.audit(wi.id, wi.data.get("approved_actor") or f"human:{wi.data.get('approved_by')}", "point1.approved", {"pr": pr_no, "sha": sha} | wi.data.get("approval", {}))
                     wi.data["approval_audited"] = sha
                 with self.exclusive():   # aynı capability'deki iki spec art arda merge olmaz
                     if not self.queued(wi, "spec") and self.merge(wi, pr_no, f"spec: {wi.data['change_id']}", sha, "spec"):
@@ -1790,8 +1797,9 @@ class Orchestrator:
             approved = ev.get("state") == "APPROVED" or (body.startswith(cmd) and ev.get("commit_id"))
             if approved and ev.get("commit_id") == sha:
                 wi.data["spec_seen"], wi.data["approved_by"], wi.data["approved_sha"] = when, ev["user"]["login"], sha
+                wi.data["approved_actor"], tool = self.actor(ev["user"]), self.policy.delegate(ev["user"].get("id"))
                 via = VIA.search(body)
-                wi.data["approval"] = {"review": ev.get("id"), "url": ev.get("html_url"), "at": when} | ({"via": via[1]} if via else {})
+                wi.data["approval"] = {"review": ev.get("id"), "url": ev.get("html_url"), "at": when} | ({"via": via[1]} if via else {}) | ({"for": tool["for"]} if tool else {})
                 wi.data.setdefault("first_approved", when)
                 wi.data.pop("regate", None)
                 if self.queued(wi, "spec"):
