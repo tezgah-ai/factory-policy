@@ -2063,6 +2063,8 @@ class Orchestrator:
         _, ch = self.change(wi)
         self.start_pr_set(wi, ch, self.factory_yaml(hub))
         todo = wi.data["todo"] = wi.data.get("todo") or list(self.pr_set(wi))
+        if self.tests_take_main(wi):
+            return
         width = self.policy.limits["session"].get("parallel", 1)
         holdout = self.holdout_job(wi) if self.holdout_repo(wi) and "holdout" not in wi.data else None
         if holdout and width <= 1:   # sırayla: bir tick'te bir session
@@ -2115,6 +2117,35 @@ class Orchestrator:
         wi.data.pop("spec_amended", None)
         self.clear_wait(wi)
         self.store.transition(wi, "tests_red", "ci", f"testler push edildi ({(sha or wi.data['work_head'])[:7]})")
+
+    def tests_take_main(self, wi: WorkItem) -> bool:
+        """Testler yeniden yazılmadan önce, işin açılmış branch'lerine main alınır: düzeltilen spec bu arada biten bir işin koduna
+        dayanabilir (conduit-hub#604: coder o kodu bulamadı ve iş park edildi). Testler zaten yeniden koşacağı için ek CI turu açmaz.
+        True: başka bir işin PR set'i yarıda; bir sonraki tick beklenir."""
+        ready = [r for r in self.pr_set(wi) if self.pr_field(wi, r, "work_head")]
+        if not ready:
+            return False
+        if self.others_merging(wi):
+            self.store.save(wi)
+            return True
+        if not (behind := self.behind(wi, ready)):
+            return False
+        done, notes = {}, []
+        for full, new in behind.items():
+            got = self.take_main(wi, full)
+            if got["sha"] is None:   # agent'ın yazamadığı yolda conflict: merge'den önceki `refresh` yeniden dener ve gerekirse insana sorar
+                continue
+            done[full] = {**got, "from_main": new[:50]}
+            if got["conflicts"]:
+                notes.append(f"- {full.split('/')[1]}: {', '.join(got['conflicts'])}")
+                if full not in wi.data["todo"]:
+                    wi.data["todo"].append(full)
+        if done:
+            self.store.audit(wi.id, "orchestrator", "branch.refreshed", {"repos": done, "at": "tests_red"})
+        if notes:
+            wi.data["feedback"] = (wi.data.get("feedback") or "") + "\n\nBranch main ile birleştirildi. Conflict işaretlerini (`<<<<<<<`, `=======`, `>>>>>>>`) çöz; iki işin testini de koru:\n" + "\n".join(notes)
+        self.store.save(wi)
+        return False
 
     def tag(self, wi: WorkItem, full: str) -> str:
         """Birden çok reponun geri bildirimi tek metinde birleşir; multi-repo'da hangi repo olduğu yazılır."""
@@ -2429,10 +2460,10 @@ class Orchestrator:
         return wi.data.get("code_repos") or [wi.repo]
 
     # --- güncel main ----------------------------------------------------------------------------
-    def behind(self, wi: WorkItem) -> dict[str, list[str]]:
+    def behind(self, wi: WorkItem, repos: list[str] | None = None) -> dict[str, list[str]]:
         """İşin branch'inde olmayan, main'e girmiş dosyalar: {repo: dosyalar}. Boş değilse iş merge'den önce main alır ve yeniden sınanır."""
         table, skip, out = self.policy.path_table(self.factory_yaml(self.repo(wi.repo))), self.policy.limits["orchestrator"]["refresh_ignore"], {}
-        for full in self.pr_set(wi):
+        for full in repos or self.pr_set(wi):
             repo = self.repo(full)
             repo.sync()
             if new := [f for f in repo.changed_files(self.pr_field(wi, full, "work_head"), "origin/main") if not any(matches(g, f) for g in skip) and (table.classify(f) not in ("spec", "archive") or f.startswith(f"openspec/changes/{wi.data['change_id']}/"))]:
@@ -2446,7 +2477,7 @@ class Orchestrator:
         if self.others_merging(wi):   # başka işin PR set'i yarıda: kodu girmiş, testleri girmemiş bir main alınmaz
             self.store.save(wi)
             return True
-        branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
+        table = self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
         if not (behind := self.behind(wi)):
             return False
         if polite and self.yields(wi):
@@ -2455,19 +2486,13 @@ class Orchestrator:
             return True
         done, conflicts = {}, {}
         for full, new in behind.items():
-            role = "coder" if full in self.code_repos(wi) else "test-writer"
-            own, previous = self.policy.role(role)["path_class"], self.pr_field(wi, full, "work_head")
-            sha, files = self.repo(full).merge_base_into(
-                branch, "origin/main", f"main ile birleştir\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
-                (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f, own=own: table.classify(f) in ((own, "test") if own == "code" else (own,)), token=self.role_token(role, full))
-            if sha is None:
+            got = self.take_main(wi, full)
+            files = got["conflicts"]
+            if got["sha"] is None:
                 self.park(wi, f"{full} main'i ile conflict var ve dosyalar agent'ların yazabildiği yollar değil: {', '.join(files[:8])}. "
-                              f"`{branch}` branch'inde çözüp push edin, sonra `resume` verin.")
+                              f"`wi/{wi.id}/work` branch'inde çözüp push edin, sonra `resume` verin.")
                 return True
-            fixed = self.settle_merge(wi, full, branch, previous, sha, files, table)
-            sha, files = fixed.pop("sha"), fixed.pop("left")
-            self.set_pr_field(wi, full, "work_head", sha)
-            done[full] = {"sha": sha, "previous": previous, "from_main": new[:50], "conflicts": files, **fixed}
+            done[full] = {**got, "from_main": new[:50]}
             if files:
                 conflicts[full] = files
         self.store.audit(wi.id, "orchestrator", "branch.refreshed", {"repos": done})
@@ -2491,6 +2516,21 @@ class Orchestrator:
             wi.data["feedback"] = ""
             self.store.transition(wi, "build", "ci", "main ile birleştirildi")
         return True
+
+    def take_main(self, wi: WorkItem, full: str) -> dict:
+        """Main'i bir reponun branch'ine merge edip push eder. `sha` None: conflict agent'ların yazamadığı bir yolda, hiçbir şey push edilmedi."""
+        branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
+        role = "coder" if full in self.code_repos(wi) else "test-writer"
+        own, previous = self.policy.role(role)["path_class"], self.pr_field(wi, full, "work_head")
+        sha, files = self.repo(full).merge_base_into(
+            branch, "origin/main", f"main ile birleştir\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
+            (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f: table.classify(f) in ((own, "test") if own == "code" else (own,)), token=self.role_token(role, full))
+        if sha is None:
+            return {"sha": None, "previous": previous, "conflicts": files}
+        fixed = self.settle_merge(wi, full, branch, previous, sha, files, table)
+        sha, files = fixed.pop("sha"), fixed.pop("left")
+        self.set_pr_field(wi, full, "work_head", sha)
+        return {"sha": sha, "previous": previous, "conflicts": files, **fixed}
 
     def settle_merge(self, wi: WorkItem, full: str, branch: str, previous: str, sha: str, files: list[str], table) -> dict:
         """Main alındıktan sonra karar istemeyen işleri yapar: yalnızca ekleme olan conflict'ler ve migration numarası (`merges`). Merge commit'i
