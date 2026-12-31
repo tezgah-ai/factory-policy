@@ -44,7 +44,7 @@ from checks.common.policy import Policy
 from checks.common.spec import BRANCH, Change, find_change_by_work_item, is_multi_repo, list_changes, pr_set
 from checks.gate_policy import kill_switch_on
 
-from . import chain, container, dependencies, evidence, findings, interactions, merges, monitor, revert, sessions
+from . import chain, container, dependencies, evidence, findings, interactions, merges, monitor, revert, sessions, stack
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
@@ -538,13 +538,14 @@ class Orchestrator:
         """Birleşik preview koşusu: PR set'in güncel head'leriyle hub'ın `acceptance` workflow'unu ister, bitince sonucu
         her PR'ın head'ine `acceptance` status'ü olarak yazar. Head'ler değişirse yeni koşu istenir."""
         heads = {r: self.pr_field(wi, r, "work_head") for r in self.pr_set(wi)}
-        digest = hashlib.sha256(json.dumps(heads, sort_keys=True).encode()).hexdigest()[:12]
+        extra = more["refs"] if (more := wi.data.get("stack_refs") or {}).get("head") == heads[wi.repo] else {}
+        digest = hashlib.sha256(json.dumps(heads | extra, sort_keys=True).encode()).hexdigest()[:12]
         a = wi.data.get("acceptance") or {}
         wait = f"{key}:acceptance"
         if a.get("digest") != digest:
             n = wi.data["acceptance_n"] = wi.data.get("acceptance_n", 0) + 1
             run_key = f"{'red-' if wi.state == 'tests_red' else ''}{digest}-{n}"   # `red-`: hub'ın workflow'u ikinci koşuyu atlar
-            refs = {r.split("/")[1]: s for r, s in heads.items() if r != wi.repo}
+            refs = extra | {r.split("/")[1]: s for r, s in heads.items() if r != wi.repo}
             self.gh.post(f"repos/{wi.repo}/actions/workflows/acceptance.yml/dispatches",   # işin branch'inde koşar: agent kodu main'in cache'ine yazamaz
                          {"ref": f"wi/{wi.id}/work", "inputs": {"work_item": wi.id, "run_key": run_key, "sha": heads[wi.repo], "refs": json.dumps(refs)}})
             wi.data["acceptance"] = {"digest": digest, "run_key": run_key}
@@ -1386,7 +1387,7 @@ class Orchestrator:
             held |= new
         return len(held)
 
-    NEAR = (("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "gate"))   # bitmeye yakın adımlar, sırasıyla
+    NEAR = (("build", "ci"), ("verify", ""), ("verify", "holdout"), ("verify", "stack"), ("verify", "gate"))   # bitmeye yakın adımlar, sırasıyla
 
     RESOLVING = (("build", ""), ("verify", "test_fix"))   # main'i aldı, conflict'i agent çözüyor (`merging_main`)
 
@@ -1420,7 +1421,7 @@ class Orchestrator:
         mine = self.turn_of(wi)
         if mine[0]:
             return self.waits_for_running(wi, now)
-        ahead = sorted(((t, w) for w in self.siblings(wi) if self.near(w) >= 0 and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
+        ahead = sorted(((t, w) for w in self.siblings(wi) if self.near(w) >= 0 and (w.data.get("stack") or {}).get("on") != wi.id and (t := self.turn_of(w)) > mine), key=lambda x: x[0], reverse=True)
         late = bool(ahead and self.behind(wi))
         for (_, n, rounds, at, _), w in ahead:
             # güncel ve hazır iş, ci'ı daha süren bir işi yalnızca iş beklettiği için beklemez (conduit-hub#533 ve #534, 10 dakika boşa bekledi)
@@ -1574,7 +1575,7 @@ class Orchestrator:
                 + ("Bu change yazıldıktan sonra `repo/openspec/specs/` değişti. `MODIFIED` ve `REMOVED` bloklarını bugünkü spec metnine göre yeniden kur.\n" if stale else "")
                 + ("\nProjede süren öteki işler (spec'leri main'de olmayabilir; change adlarını kullanma). Yazılmış spec'leri `input/jobs/<issue>.md` dosyalarındadır; bu işle etkileşenleri oku:\n" + "\n".join(others) + "\n" if others else "")
                 + ("\nReviewer'ların açık bıraktığı bulgular `input/findings.md` dosyasındadır.\n" if (known := findings.listing(self, wi.repo)) else "")
-                + interactions.task(due)
+                + interactions.task(due, (wi.data.get("stack") or {}).get("on"))
                 + (f"\n## Product rolünün düzeltme isteği (onaya kadar geçerli)\n\n{wi.data['revise']}\n" if wi.data.get("revise") else "")
                 + (f"\n## Önceki turdan geri bildirim\n\n{wi.data['feedback']}\n" if wi.data.get("feedback") else ""))
         res = self.session(wi, "intent-agent", task, {"issue.md": issue_md, "proposal-template.md": self.policy.template("openspec/proposal.md"), **({"findings.md": known + "\n"} if known else {}), **jobs},
@@ -1609,6 +1610,9 @@ class Orchestrator:
                 self.store.save(wi)
             return
         wi.data["change_id"] = ids.pop()
+        if wi.data.get("stack"):   # değişen spec test ve kod ister; stack'teki branch'te agent yazmaz
+            with self.exclusive():
+                stack.drop(self, wi, "gözden geçirme spec'i değiştirdi", move=False)
         with self.exclusive():
             self.free_numbers(wi, repo, res)
         self.tidy_proposal(wi, res)
@@ -1643,7 +1647,7 @@ class Orchestrator:
         """Biten iş bu spec'i değiştirmiyor: iş, onay istemeden kaldığı yerden sürer."""
         self.notes_read(wi, due)
         wi.data["feedback"] = ""
-        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti; bu işin spec'i ona zaten uyuyor. İş kaldığı yerden sürüyor."
+        self.comment(wi.repo, wi.issue, "🔗 " + interactions.told(wi, due) + "; bu işin spec'i ona zaten uyuyor. İş kaldığı yerden sürüyor."
                      + ("\n\n> " + why[:800].replace("\n", "\n> ") if why else ""))
         if not wi.data.get("spec_head"):   # onaylı spec merge'den önce gözden geçirilmişti (`notes_due`)
             amend = wi.data.pop("amend")
@@ -1683,14 +1687,14 @@ class Orchestrator:
                          + "\n".join(f"- #{w.issue}: {t}" for w, t in due))
             return False
         wi.data["note_rounds"] = n + 1
-        why = "\n".join(f"#{w.issue} bitti: {t}" for w, t in due)
+        why = "\n".join(f"{interactions.told(wi, [(w, t)])}: {t}" for w, t in due)
         wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "head": wi.data["spec_head"], "after": None, "new": True}
         wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback="Bu change onaylanmıştı, main'dedir ve kodu yazıldı. Yalnızca aşağıdaki etkileşim için değiştir; repo listesine ve ilgisiz senaryolara "
                        "dokunma. Değiştirirsen `outbox/pr.md`'nin ilk bölümünde farkı kısaca yaz: insan yalnızca onu onaylayacak.")
         for k in ("regate", "gate_dispatched", "no_change"):
             wi.data.pop(k, None)
         self.clear_wait(wi)
-        self.comment(wi.repo, wi.issue, "🔗 " + ", ".join(f"#{w.issue}" for w, _ in due) + " bitti. Bu işin spec'i ona göre gözden geçiriliyor; değişiklik gerekmezse iş kendiliğinden sürer, gerekirse yalnızca farkı onaylarsınız.\n\n> "
+        self.comment(wi.repo, wi.issue, "🔗 " + interactions.told(wi, due) + ". Bu işin spec'i ona göre gözden geçiriliyor; değişiklik gerekmezse iş kendiliğinden sürer, gerekirse yalnızca farkı onaylarsınız.\n\n> "
                      + why.replace("\n", "\n> "))
         self.store.transition(wi, "intent", "", "etkileşimi olan iş bitti, spec gözden geçiriliyor")
         return True
@@ -1910,6 +1914,8 @@ class Orchestrator:
         if human:
             self.store.audit(wi.id, "orchestrator", "spec.amend_requested", {"from": f"{wi.state}/{wi.step}", "spec_pr": wi.data["spec_pr"], "request": {"type": "revise", "reason": why}})
             wi.data["rounds"] = {}
+        if wi.data.get("stack"):
+            stack.drop(self, wi, "spec yeniden açıldı", move=False)
         wi.data["amend"] = {"from": wi.state, "why": why, "pr": wi.data["spec_pr"], "after": after, "new": human}
         wi.data.update(spec_pr=None, spec_head="", revise="", todo=[], feedback=(
             f"Bu change onaylanmıştı ve main'dedir. İş yazılırken insan şunu istedi:\n\n{why}\n\n"
@@ -2262,8 +2268,11 @@ class Orchestrator:
         h = wi.data.get("holdout") or {}
         if not h.get("branch") or self.policy.mode("holdout") == "off":
             return
+        if h.pop("stacked", None) == sha:   # stack'te bu commit için istenmişti
+            return
         try:
-            refs = {"refs": json.dumps({r.split("/")[1]: self.pr_field(wi, r, "work_head") for r in self.pr_set(wi) if r != wi.repo})} if self.multi(wi) else {}
+            extra = more["refs"] if (more := wi.data.get("stack_refs") or {}).get("head") == sha else {}
+            refs = {"refs": json.dumps(extra | {r.split("/")[1]: self.pr_field(wi, r, "work_head") for r in self.pr_set(wi) if r != wi.repo})} if self.multi(wi) else {}
             self.gh.post(f"repos/{h['repo']}/actions/workflows/holdout.yml/dispatches",
                          {"ref": "main", "inputs": {"project_repo": wi.repo, "sha": sha, "branch": h["branch"], "tests": h["tests_dir"], "work_item": wi.id} | refs})
             h.update(run_sha=sha, dispatched=datetime.now(timezone.utc).isoformat())
@@ -2569,13 +2578,13 @@ class Orchestrator:
             self.store.transition(wi, "build", "ci", "main ile birleştirildi")
         return True
 
-    def take_main(self, wi: WorkItem, full: str) -> dict:
-        """Main'i bir reponun branch'ine merge edip push eder. `sha` None: conflict agent'ların yazamadığı bir yolda, hiçbir şey push edilmedi."""
+    def take_main(self, wi: WorkItem, full: str, ref: str = "origin/main", why: str = "main ile birleştir") -> dict:
+        """Main'i (ya da stack'te öndeki işin commit'ini) bir reponun branch'ine merge edip push eder. `sha` None: conflict agent'ların yazamadığı bir yolda, hiçbir şey push edilmedi."""
         branch, table = f"wi/{wi.id}/work", self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))
         role = "coder" if full in self.code_repos(wi) else "test-writer"
         own, previous = self.policy.role(role)["path_class"], self.pr_field(wi, full, "work_head")
         sha, files = self.repo(full).merge_base_into(
-            branch, "origin/main", f"main ile birleştir\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
+            branch, ref, f"{why}\n\nFactory-Work-Item: {wi.id}\nFactory-Role: {role}\n",
             (f"factory {role}", self.policy.identity["bootstrap_commit_email"]), lambda f: table.classify(f) in ((own, "test") if own == "code" else (own,)), token=self.role_token(role, full))
         if sha is None:
             return {"sha": None, "previous": previous, "conflicts": files}
@@ -2642,6 +2651,8 @@ class Orchestrator:
             self.dispatch_gate(wi, self.pr_field(wi, left[0], "work_pr"), left[0])
             self.clear_wait(wi)
             return self.store.transition(wi, "verify", "gate", "PR set'in kalanı merge ediliyor")
+        if wi.data.get("stack"):
+            return stack.step(self, wi)
         if len(left) == len(order) and wi.step in ("", "gate") and (self.main_before_notes(wi) or self.notes_due(wi)):
             return
         if wi.step == "gate":
@@ -2678,8 +2689,14 @@ class Orchestrator:
                 return self.park(wi, f"{'gate-policy' if not ok else 'ci'} başarısız ({self.pr_ref(wi, full)})" + (f"; merge olmuş PR'lar: {', '.join(done)}" if done else "")
                                  + f":\n\n{self.gate_comment(full, n)[:2500]}", resume_at=at)
             with self.exclusive():   # güncellik kontrolü ile merge arasına başka işin merge'ü giremez
-                if len(left) == len(order) and (self.notes_due(wi) or self.others_merging(wi) or self.yields(wi) or self.refresh(wi)):
-                    return
+                if len(left) == len(order):
+                    if self.notes_due(wi) or self.others_merging(wi):
+                        return
+                    if self.yields(wi):
+                        stack.take(self, wi)
+                        return
+                    if self.refresh(wi):
+                        return
                 merged = self.merge(wi, n, f"{wi.data['change_id']}: {issue['title']}", head, "work", full)
                 if merged:
                     self.set_pr_field(wi, full, "merge_sha", merged)

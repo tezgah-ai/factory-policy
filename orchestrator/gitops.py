@@ -100,6 +100,19 @@ class Repo:
     def changed_files(self, base: str, head: str) -> list[str]:
         return [f for f in self.git("diff", "--name-only", "-z", f"{base}...{head}").split("\0") if f]
 
+    def contains(self, rev: str, commit: str) -> bool:
+        """`commit`, `rev`'in geçmişinde mi. Okunamayan commit: hayır."""
+        return subprocess.run(["git", "merge-base", "--is-ancestor", commit, rev], cwd=self.dir, capture_output=True).returncode == 0
+
+    @networked
+    def move_back(self, branch: str, sha: str, expected: str | None = None, token: str | None = None) -> None:
+        """branch'i daha önceki bir commit'ine döndürür (merge stack'ten çıkan iş). Uzaktaki uç `expected` değilse push reddedilir."""
+        self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", auth=True)
+        if (now := self.sha(f"origin/{branch}")) == sha:
+            return
+        self.git("push", "-q", f"--force-with-lease=refs/heads/{branch}:{expected or now}", "origin", f"{sha}:refs/heads/{branch}", auth=True, token=token)
+        self.git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", auth=True)
+
     @networked
     def merge_base_into(self, branch: str, base_ref: str, message: str, author: tuple[str, str], may_conflict, token: str | None = None) -> tuple[str | None, list[str]]:
         """base_ref'i branch'e merge edip push eder -> (sha, conflict'li dosyalar). Conflict'li dosyaların hepsi `may_conflict`'ten

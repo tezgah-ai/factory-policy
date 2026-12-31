@@ -50,7 +50,14 @@ def related(o, wi) -> list[tuple[object, str]]:
 
 
 def due(o, wi) -> list[tuple[object, str]]:
-    return [(w, n) for w, n in related(o, wi) if w.state == "deployed_test" and w.step == "done"]
+    return [(w, n) for w, n in related(o, wi) if w.state == "deployed_test" and w.step == "done" or w.id == (wi.data.get("stack") or {}).get("on")]
+
+
+def told(wi, rows: list) -> str:
+    """"#1, #2 bitti"; işin üstüne konduğu iş henüz merge olmadı (stack)."""
+    on = (wi.data.get("stack") or {}).get("on")
+    done, soon = [f"#{w.issue}" for w, _ in rows if w.id != on], [f"#{w.issue}" for w, _ in rows if w.id == on]
+    return "; ".join(([", ".join(done) + " bitti"] if done else []) + ([soon[0] + " merge olmak üzere"] if soon else []))
 
 
 def closing(o, wi) -> bool:
@@ -58,13 +65,14 @@ def closing(o, wi) -> bool:
     return any(w.state in ("merged_test", "deployed_test") and w.step != "done" for w, _ in related(o, wi))
 
 
-def task(rows: list[tuple[object, str]]) -> str:
+def task(rows: list[tuple[object, str]], on: str | None = None) -> str:
     if not rows:
         return ""
     return ("\n## Etkileşimi olan iş bitti\n\nBu işin spec'i yazılırken aşağıdaki işler sürüyordu; artık bittiler ve spec'leri `repo/openspec/specs/`'tedir. Notları bugünkü spec ve kodla "
             "karşılaştır. Bu change'in ürüne bugün uyması için gerekiyorsa senaryoları ve görevleri değiştir ya da ekle (metin dili, yeni ekranın ortak kurala uyması, yeni kuralın bu özelliği de kapsaması gibi). "
             "İşin istediği davranışın kendisini değiştirme. Zaten uyuyorsa hiçbir dosyayı değiştirme, `done` gönder ve `summary`'ye neden uyduğunu bir iki cümleyle yaz; insan onu okur.\n\n"
-            + "\n".join(f"- #{w.issue} `{w.data.get('change_id')}` ({w.data.get('title', '')}): {n}" for w, n in rows) + "\n")
+            + "\n".join(f"- #{w.issue} `{w.data.get('change_id')}` ({w.data.get('title', '')}): {n}"
+                        + (f" Bu iş merge olmak üzeredir: onaylı change'i `repo/openspec/changes/{w.data.get('change_id')}/`'dedir, `specs/`'e daha girmedi." if w.id == on else "") for w, n in rows) + "\n")
 
 
 def specs(o, wi, repo) -> dict[str, str]:
