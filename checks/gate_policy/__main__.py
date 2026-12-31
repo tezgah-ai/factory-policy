@@ -100,6 +100,7 @@ def pushers(gh: GitHub, repo: str, branch: str, shas: list[str]) -> dict[str, di
     """PR commit'lerini, onları branch'e getiren push'un actor'ına eşler (repository activity; F2-D6).
 
     Pencere head ref'in son oluşturulma kaydından başlar. Kayıt gecikebilir; head SHA görünene kadar beklenir.
+    Zorla push daha önce branch'in ucu olmuş bir commit'e dönüyorsa yeni bir şey yazmaz: commit'ler ilk getirenindir (merge stack'ten çıkan iş).
     """
     index = {s: i for i, s in enumerate(shas)}
     for attempt in range(6):
@@ -112,16 +113,18 @@ def pushers(gh: GitHub, repo: str, branch: str, shas: list[str]) -> dict[str, di
     else:
         return {}
     out: dict[str, dict] = {}
+    tips: dict[str, dict] = {}
     for a in acts[start:]:
         if a["activity_type"] not in ("branch_creation", "push", "force_push"):
             continue
         if a["activity_type"] == "force_push":
-            out = {}  # geçmiş yeniden yazıldı; güncel commit'lerin hepsi bu push'a aittir
+            out = dict(tips.get(a["after"], {}))  # geçmiş yeniden yazıldı; güncel commit'lerin hepsi bu push'a aittir
         idx = index.get(a["after"])
         if idx is None:
             continue
         for s in shas[: idx + 1]:
             out.setdefault(s, a["actor"])
+        tips.setdefault(a["after"], dict(out))
     return out
 
 

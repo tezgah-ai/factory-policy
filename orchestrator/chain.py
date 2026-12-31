@@ -19,7 +19,7 @@ from .store import Store, WorkItem
 ACTIONS = "github-actions[bot]"
 WRITERS, REVIEWERS = ("intent-agent", "test-writer", "coder"), ("verifier", "code-reviewer")
 NAMES = {"approval": "nokta 1 onayı", "red": "valid red", "ci": "yeşil ci", "acceptance": "yeşil acceptance", "gate": "gate-policy", "spec": "merge olmuş spec",
-         "work": "merge olmuş kod", "deploy": "test deploy'u", "verifier": "verifier onayı", "code-reviewer": "code reviewer onayı"}
+         "work": "merge olmuş kod", "deploy": "test deploy'u", "verifier": "verifier onayı", "code-reviewer": "code reviewer onayı", "stack": "öndeki işin merge'ü (`stack.landed`)"}
 
 
 # --- kanıt özetleri ----------------------------------------------------------------------------
@@ -74,9 +74,11 @@ def basis(rows: list[dict], kind: str, repo: str, head: str, hub: str) -> dict[s
             put(r["actor"], r, d.get("pass") and (not d.get("heads") or at(d["heads"]) or kind != "work"))
         elif e == "verdict.carried" and at(d.get("heads")):
             out |= {role: r["seq"] for role in REVIEWERS}
+        elif e == "stack.landed" and at(d.get("heads")):
+            put("stack", r, d.get("fresh"))
         elif e == "transition" and d.get("to") == "deployed_test/archive":
             out["deploy"] = r["seq"]
-    need = {"spec": ("approval",), "work": ("approval", "spec", "red", "ci", "acceptance", *REVIEWERS), "archive": ("work", "deploy")}.get(kind, ())
+    need = {"spec": ("approval",), "work": ("approval", "spec", "red", "ci", "acceptance", "stack", *REVIEWERS), "archive": ("work", "deploy")}.get(kind, ())
     return {k: v for k, v in out.items() if k in need}
 
 
@@ -103,6 +105,8 @@ def check(rows: list[dict], wi: WorkItem, approvers: set[str] | None = None) -> 
         multi = any(x["event"] == "acceptance.result" for x in rows)
         need = {"spec": ["approval"], "archive": ["work", "deploy"], "work": ["approval", "spec", "red", *REVIEWERS, *(["acceptance"] if multi else ["ci"]),
                 *(["ci"] if multi and repo != wi.repo else [])]}.get(k, [])
+        if k == "work" and head and any(x["event"] == "stack.taken" and (x["detail"].get("heads") or {}).get(repo) == head for x in rows if x["seq"] < r["seq"]):
+            need.append("stack")   # başka işin commit'leriyle sınanan head, o iş merge olmadan merge olamaz
         if any(x["event"] == "reconciled" for x in merged):
             need = [n for n in need if n != "work"]
         gaps += [f"{name}: {NAMES[n]} kaydı yok" for n in need if n not in found]
@@ -197,6 +201,9 @@ def step(r: dict, wi: WorkItem, kind: dict[int, str]) -> tuple[str, str] | None:
         return "Zincir denetimi: " + ("tam" if d.get("ok") else "eksik — " + "; ".join(d.get("gaps") or [])), ""
     if e == "transition" and (str(d.get("to")).startswith(("parked", "cancelled", "deployed_test")) or str(d.get("from")).startswith("parked")):
         return f"State: {d.get('from')} → {d.get('to')}" + (f" ({str(d['reason'])[:200]})" if d.get("reason") else ""), str(wi.data.get("deploy_run") or "") if d.get("to") == "deployed_test/archive" else ""
+    if e in ("stack.taken", "stack.landed", "stack.dropped"):
+        return {"stack.taken": f"#{d.get('issue')} ile birlikte sınanmaya başladı", "stack.landed": f"#{d.get('issue')} merge oldu; birlikte koşunun sonucu " + ("geçerli" if d.get("fresh") else "geçersiz, main alınıyor"),
+                "stack.dropped": f"Stack'ten çıktı: {d.get('why')}"}[e], ""
     if e in ("spec.amend_requested", "tests.changed_after_red", "test_change.requested", "test_change.refused", "finding.disputed", "branch.refreshed", "merge.refused", "gate.foreign"):
         why = d.get("reason") or (d.get("request") or {}).get("reason") or d.get("error") or ""
         return f"{e}" + (f": {str(why)[:200]}" if why else ""), ""

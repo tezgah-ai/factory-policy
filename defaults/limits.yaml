@@ -80,6 +80,7 @@ orchestrator:
   queue_hold_minutes: 120         # sıradaki iş, spec'i onay beklerken yerini bu kadar korur; sonra aynı konudaki sonraki iş geçer
   parallel_additions: true   # aynı capability'ye yalnızca ayrı gereksinimler ekleyen işler birbirini beklemez; false: hepsi sıraya girer
   merge_yield_minutes: 30         # merge sırası: bitmeye yakın iş sırada toplam en çok bu kadar bekler, sonra öne geçer (main'i yalnızca sırası gelen alır; beklerken incelenir); 0: kapalı
+  merge_stack: 0                  # merge stack: sıradaki iş, öndeki merge olmadan onun commit'leriyle birlikte sınanır; 1: bir iş, 0: kapalı (factory-knowledge, birlikte-sinama.md)
   merge_turns_after: 2            # bu kadar kez main almış iş, merge'e hazır öteki işlerden de önce geçer; 0: yalnızca iş bekleten iş öne geçer
   ci_reruns: 1                    # spec ve arşiv PR'ında kırmızı ci aynı commit'te kaç kez yeniden koşulur (dış servis hatası); sonra iş park edilir
   merge_refusals: 15              # GitHub merge'ü art arda bu kadar reddederse iş park edilir
