@@ -33,6 +33,7 @@ flaky_repeats: 5                  # aralıklı düşen acceptance testi nedeni b
 holdout:
   per_example: 1
   per_work_item: 5
+  repairs: 1                      # bütün holdout testleri aynı kurulum hatasıyla düşerse (ürün sınanmadı) kaç kez yeniden yazdırılır; 0: kapalı
   wait_minutes: 10                # holdout koşusu bu sürede bitmezse rapor yazılmadan devam edilir (holdout hiçbir adımı tutmaz)
 code_reviewer:
   fail_severity: high             # bu seviye ve üstü check'i başarısız yapar
