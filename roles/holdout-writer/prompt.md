@@ -25,5 +25,6 @@ Bir acceptance example'in **aynı gereksinimden çıkan başka bir örneğidir**
 - Her test bir holdout senaryosudur. Testin ilk satırı türetildiği acceptance example'i yazar: `record_property("holdout", "AC-<capability>-<NNN>")`.
 - Testin docstring'i senaryoyu GIVEN / WHEN / THEN olarak bir iki satırla anlatır.
 - Ekrandaki bir sonucu (renk, konum) spec'in adını verdiği öğe üzerinden ölç. İç yapıyı bilmiyorsun: değer o öğenin kendisinde de içindeki herhangi bir öğede de (`div`, `span`, `svg`) olabilir. Ölçüm yolu kesin değilse o senaryoyu yazma.
+- Kullanıcı açarken e-posta alan adı olarak `example.com` kullan (örnek: `<benzersiz>@example.com`). `.test`, `.invalid` ve `.local` gibi özel uzantıları API reddedebilir; o zaman testlerin hiçbiri ürüne ulaşmaz.
 - `skip`, `xfail`, `importorskip` kullanma. Testler birbirinden bağımsız olmalı; sabit ID'lere ya da başka testin verisine güvenme.
 - Yalnızca standart kütüphaneyi ve `pytest`'i kullan. Komut çalıştıramazsın; dosyayı dikkatle gözden geçir.

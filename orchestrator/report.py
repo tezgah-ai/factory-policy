@@ -102,7 +102,7 @@ def collect(store: Store, since: str = "") -> list[dict]:
                 m["ci_runs"] += 1
                 m["flaky_runs"] += 1 if d.get("flaky") else 0
             elif e == "holdout.result":
-                m["holdout"] = f"{d.get('total', 0) - len(d.get('failed', []))}/{d.get('total', 0)}"
+                m["holdout"] = "sınanmadı" if d.get("broken") else f"{d.get('total', 0) - len(d.get('failed', []))}/{d.get('total', 0)}"
             elif e == "tests.changed_after_red":
                 m["tests_changed_after_red"] += 1
             elif e == "drill.injected":

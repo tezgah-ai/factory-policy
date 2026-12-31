@@ -178,7 +178,7 @@ def step(r: dict, wi: WorkItem, kind: dict[int, str]) -> tuple[str, str] | None:
     if e == "verdict.carried":
         return "Önceki inceleme geçerli: main alındı, değişiklik aynı", ""
     if e == "holdout.result":
-        return f"holdout: {d.get('total', 0) - len(d.get('failed') or [])}/{d.get('total', 0)}", str(d.get("run") or "")
+        return "holdout: testler kurulumda düştü, ürün sınanmadı" if d.get("broken") else f"holdout: {d.get('total', 0) - len(d.get('failed') or [])}/{d.get('total', 0)}", str(d.get("run") or "")
     if e == "pr.merged":
         on = ", ".join(f"{NAMES.get(k, k)} {v}" for k, v in (d.get("basis") or {}).items())
         return f"Merge ({kind.get(r['seq'])}): {short}#{d['pr']}" + (f", commit `{d['head'][:7]}`" if d.get("head") else "") + (f", merge eden {d['by']}" if d.get("by") else "") \

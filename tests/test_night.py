@@ -6,11 +6,14 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from checks import intent_lint
 from checks.common.policy import Policy
 from checks.common.result import Result
 from checks.common.spec import Change
 from orchestrator import apptoken, report, sessions
+from orchestrator.holdout import broken_setup
 from orchestrator.machine import Orchestrator
 
 from . import helpers as H
@@ -133,6 +136,87 @@ def test_holdout_result_writes_counts_only(tmp_path, monkeypatch):
     assert path.endswith(f"/statuses/{sha}") and body["context"] == "factory/holdout" and body["state"] == "failure"
     assert "2/3" in body["description"] and "test_gizli" not in json.dumps(body)   # senaryo adı public PR'a yazılmaz
     assert o.store.last_event("holdout.result")["detail"]["failed"][0]["test"] == "test_gizli"
+
+
+def junit(*cases: str) -> str:
+    return "<testsuites><testsuite>" + "".join(f'<testcase name="t{i}">{c}</testcase>' for i, c in enumerate(cases)) + "</testsuite></testsuites>"
+
+
+def fell(*lines: int, msg: str = "422 email is invalid") -> str:
+    return f'<failure message="{msg}">' + "".join(f"\n../holdout-src/holdout/c/test_holdout.py:{n}: AssertionError" for n in lines) + "</failure>"
+
+
+@pytest.mark.parametrize("cases, broken", [
+    ([fell(65, 17), fell(78, 17)], True),                         # aynı yardımcı satır: senaryoya varılmadı
+    (['<error message="setup"/>'] * 2, True),                     # aynı fixture hatası
+    ([fell(65), fell(65)], False),                                # testin kendi satırı: ürün sınandı
+    ([fell(65, 17), fell(78, 30)], False), ([fell(65, 17), ""], False), ([fell(65, 17)], False), ([], False)])
+def test_broken_setup_is_told_from_a_product_failure(tmp_path, cases, broken):
+    (tmp_path / "holdout.xml").write_text(junit(*cases), encoding="utf-8")
+    assert bool(broken_setup(tmp_path / "holdout.xml")) == broken and broken_setup(tmp_path / "yok.xml") == ""
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_broken_holdout_is_rewritten_once(tmp_path, monkeypatch, fixed):
+    """conduit-hub#753: beş holdout testi de kullanıcı açarken düştü; fabrika "0/5" yazıp geçti, ürün hiç sınanmadı."""
+    sha, gh, jobs = "d" * 40, FakeGH(), []
+    o = orch(tmp_path, gh)
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    wi.data["holdout"] = {"repo": "tezgah-ai/h", "branch": "b", "tests_dir": "holdout/c", "sha": "eski", "run_sha": sha, "dispatched": iso()}
+    runs = [{"id": 9, "display_title": f"holdout {wi.id} {sha}", "status": "completed", "html_url": "u9"}]
+    gh.get = lambda path, **kw: {"workflow_runs": runs}
+
+    def reports(repo, run_id, dest, name="factory-reports"):
+        bad = run_id == 9 or not fixed
+        (dest / "holdout.xml").write_text(junit(*[fell(65, 17), fell(78, 17)] if bad else ["", ""]), encoding="utf-8")
+        (dest / "holdout-summary.json").write_text(json.dumps({"total": 2, "failed": [{"test": "t0"}, {"test": "t1"}] if bad else [], "preview": {"health": True}}), encoding="utf-8")
+        return True
+    monkeypatch.setattr(o, "reports", reports)
+    monkeypatch.setattr(o, "holdout_job", lambda wi, error="": jobs.append(error) or {"role": "holdout-writer"})
+    monkeypatch.setattr(o, "session", lambda wi, **k: None)
+    monkeypatch.setattr(o, "holdout_done", lambda wi, res: wi.data["holdout"].update(sha="yeni"))
+    asked = lambda: [p for p, _ in gh.posts if "holdout.yml" in p]
+    o.draining = True
+    assert o.holdout_result(wi, sha) is False and not jobs            # güncelleme öncesi session açılmaz, hak harcanmaz
+    o.draining = False
+    assert o.holdout_result(wi, sha) is False
+    assert len(jobs) == 1 and "email" in jobs[0] and len(asked()) == 1 and not o.store.last_event("holdout.result")
+    assert o.holdout_result(wi, sha) is False and len(jobs) == 1      # aynı adlı eski koşu yeni sonuç sayılmaz
+    runs.insert(0, runs[0] | {"id": 10, "html_url": "u10"})
+    assert o.holdout_result(wi, sha) is True and len(jobs) == 1 and len(asked()) == 1
+    got = o.store.last_event("holdout.result")["detail"]
+    assert got["run"] == "u10" and got["ok"] == fixed and ("broken" in got) != fixed
+    assert ("ürün sınanmadı" in gh.posts[-1][1]["description"]) != fixed and "email" not in json.dumps(gh.posts[-1])   # hata metni public PR'a yazılmaz
+
+
+def test_repair_task_gives_the_error_and_the_old_tests(tmp_path, monkeypatch):
+    o = orch(tmp_path, FakeGH())
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    wi.data["holdout"] = h = {"repo": "tezgah-ai/h", "branch": "b", "tests_dir": "holdout/c", "sha": "eski"}
+
+    class Old:
+        def sync(self): pass
+        def git(self, *a, **k): return "içerik:" + a[-1]
+    monkeypatch.setattr(o, "holdout_repo", lambda wi: "tezgah-ai/h")
+    monkeypatch.setattr(o, "repo", lambda full: Old())
+    monkeypatch.setattr(o, "change", lambda wi: (None, type("C", (), {"id": "c"})()))
+    monkeypatch.setattr(o, "behavior_note", lambda wi: "")
+    monkeypatch.setattr(o, "factory_yaml", lambda repo: {})
+    monkeypatch.setattr(o.policy, "path_table", lambda fy: None)
+    job = o.holdout_job(wi, "422 email is invalid")
+    assert "422 email is invalid" in job["task"] and job["inputs"]["holdout-previous.py"] == "içerik:eski:holdout/c/test_holdout.py" and wi.data["holdout"] is h
+    assert "kurulumu düştü" not in o.holdout_job(wi)["task"] and wi.data["holdout"] == {"repo": "tezgah-ai/h"}
+
+
+def test_failed_repair_does_not_hold_the_work(tmp_path, monkeypatch):
+    sha, gh = "d" * 40, FakeGH()
+    o = orch(tmp_path, gh)
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    wi.data["holdout"] = {"repo": "tezgah-ai/h", "branch": "b", "tests_dir": "holdout/c", "sha": "eski", "run_sha": sha}
+    monkeypatch.setattr(o, "holdout_job", lambda wi, error="": {"role": "holdout-writer"})
+    monkeypatch.setattr(o, "session", lambda wi, **k: None)
+    assert o.repair_holdout(wi, sha, "hata", {"id": 9, "html_url": "u"}) is False
+    assert wi.data["holdout"]["sha"] == "eski" and wi.state != "parked" and not [p for p, _ in gh.posts if "holdout.yml" in p]
 
 
 # --- behavior-change-suspect -------------------------------------------------------------------

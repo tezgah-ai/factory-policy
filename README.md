@@ -67,7 +67,7 @@ Bir iş başlatmak için proje reposunda **Intent** issue'su açılır. Spec PR'
 
 ## Holdout (observe)
 
-Projenin `factory.yaml`'ında `holdout_repo` yazıyorsa ve `holdout` kuralı `off` değilse: spec merge olunca holdout writer, yalnızca spec'i görerek private holdout reposunun `wi/<WI>/holdout` branch'ine ek senaryolar yazar. CI yeşil olunca orchestrator o repodaki `holdout` workflow'unu ister; workflow projenin commit'ini kurar ve senaryoları çalıştırır. Sonuç proje PR'ına `factory/holdout` status'ü olarak yalnızca sayılarla yazılır (hangi senaryonun kaldığı audit log'dadır; agent'lara verilmez). Holdout hiçbir adımı tutmaz: session ya da koşu başarısız olursa `holdout.skipped` yazılır ve iş devam eder. Örnek holdout reposu: `tezgah-ai/factory-drill-fixture-holdout`.
+Projenin `factory.yaml`'ında `holdout_repo` yazıyorsa ve `holdout` kuralı `off` değilse: spec merge olunca holdout writer, yalnızca spec'i görerek private holdout reposunun `wi/<WI>/holdout` branch'ine ek senaryolar yazar. CI yeşil olunca orchestrator o repodaki `holdout` workflow'unu ister; workflow projenin commit'ini kurar ve senaryoları çalıştırır. Sonuç proje PR'ına `factory/holdout` status'ü olarak yalnızca sayılarla yazılır (hangi senaryonun kaldığı audit log'dadır; agent'lara verilmez). Holdout hiçbir adımı tutmaz: session ya da koşu başarısız olursa `holdout.skipped` yazılır ve iş devam eder. Bütün testler aynı kurulum hatasıyla düşerse ürün sınanmamıştır: holdout writer testleri bir kez düzeltir (`holdout.repairs`), yine düşerse sonuç "ürün sınanmadı" diye yazılır. Örnek holdout reposu: `tezgah-ai/factory-drill-fixture-holdout`.
 
 ## Kimlik modu
 

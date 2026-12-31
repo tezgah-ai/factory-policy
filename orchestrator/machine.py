@@ -48,6 +48,7 @@ from . import chain, container, dependencies, evidence, findings, interactions, 
 from .board import Board
 from .evidence import Evidence
 from .gitops import Repo
+from .holdout import broken_setup
 from .records import Records, job_dir
 from .signals import DEPENDS, Signals, waited
 from .store import Store, WorkItem, broken
@@ -2223,11 +2224,12 @@ class Orchestrator:
         name = self.factory_yaml(self.repo(wi.repo)).get("holdout_repo")
         return f"{self.org}/{name}" if name else None
 
-    def holdout_job(self, wi: WorkItem) -> dict | None:
-        """Holdout writer'ın session'ı; hazırlanamazsa sebebi yazılır ve iş onsuz devam eder."""
+    def holdout_job(self, wi: WorkItem, error: str = "") -> dict | None:
+        """Holdout writer'ın session'ı; hazırlanamazsa sebebi yazılır ve iş onsuz devam eder. `error`: önceki testlerin kurulumu bu hatayla düştü, düzeltilir."""
         full = self.holdout_repo(wi)
         lim = self.policy.limits["holdout"]
-        wi.data["holdout"] = {"repo": full}
+        if not error:
+            wi.data["holdout"] = {"repo": full}
         try:
             hrepo = self.repo(full)
             hrepo.sync()
@@ -2237,6 +2239,11 @@ class Orchestrator:
                     f"Testlerini `repo/holdout/{ch.id}/` klasörüne yaz. Sınırlar: acceptance example başına en çok {lim['per_example']}, "
                     f"toplamda en çok {lim['per_work_item']} holdout senaryosu.\n"
                     "Holdout reposunun kuralları `input/holdout-README.md`, testlerin kullanacağı fixture'lar `input/holdout-conftest.py` dosyasında.\n" + self.behavior_note(wi))
+            if error:
+                old = wi.data["holdout"]
+                guide["holdout-previous.py"] = hrepo.git("show", f"{old['sha']}:{old['tests_dir']}/test_holdout.py")
+                task += ("\n## Önceki testlerin kurulumu düştü\n\nBu change'in holdout testlerini daha önce yazdın (`input/holdout-previous.py`). Hepsi, senaryoya varmadan aynı hatayla durdu; ürün sınanmadı:\n\n"
+                         f"```\n{error}\n```\n\nDosyayı yeniden yaz: yalnızca bu hatayı doğuran kurulumu düzelt. Senaryoları, girdilerini ve beklenen sonuçlarını değiştirme, assertion'ları gevşetme.\n")
             return dict(role="holdout-writer", task=task, inputs=guide, table=sessions.HoldoutTable(self.policy.path_table(self.factory_yaml(self.repo(wi.repo)))), optional=True)
         except Exception as e:
             self.holdout_skipped(wi, "orchestrator", f"{type(e).__name__}: {e}"[:300])
@@ -2286,7 +2293,7 @@ class Orchestrator:
         h = wi.data["holdout"]
         title = f"holdout {wi.id} {sha}"
         runs = self.gh.get(f"repos/{h['repo']}/actions/runs", params={"event": "workflow_dispatch", "per_page": 30})["workflow_runs"]
-        run = next((r for r in runs if r.get("display_title") == title), None)
+        run = next((r for r in runs if r.get("display_title") == title and r["id"] != h.get("broken_run")), None)   # düzeltmeden sonraki koşunun adı aynıdır
         if run is None or run["status"] != "completed":
             waited = time.time() - ts(h["dispatched"]).timestamp() > self.policy.limits["holdout"].get("wait_minutes", 10) * 60
             if waited:
@@ -2302,13 +2309,38 @@ class Orchestrator:
         except Exception:
             pass
         total, failed = summary.get("total", 0), summary.get("failed", [])
+        unset = broken_setup(dest / "holdout.xml") if total and len(failed) == total else ""
+        if unset and self.repair_holdout(wi, sha, unset, run):
+            return False
         ok = bool(summary) and summary.get("preview", {}).get("health", False) and total > 0 and not failed
-        desc = f"{total - len(failed)}/{total} holdout senaryosu geçti" if summary and total else "holdout çalıştırılamadı"
+        desc = "holdout testleri kurulumda düştü, ürün sınanmadı" if unset else f"{total - len(failed)}/{total} holdout senaryosu geçti" if summary and total else "holdout çalıştırılamadı"
         self.set_status(wi.repo, sha, self.policy.identity["status_contexts"]["holdout"], ok, desc + " (observe)")
         h.update(result={"sha": sha, "ok": ok, "total": total, "failed": len(failed)}, run_sha=None)
-        self.store.audit(wi.id, "orchestrator", "holdout.result", {"sha": sha, "ok": ok, "total": total, "failed": failed, "run": run["html_url"]})
+        self.store.audit(wi.id, "orchestrator", "holdout.result", {"sha": sha, "ok": ok, "total": total, "failed": failed, "run": run["html_url"]} | ({"broken": unset} if unset else {}))
         self.store.save(wi)
         return True
+
+    def repair_holdout(self, wi: WorkItem, sha: str, error: str, run: dict) -> bool:
+        """Kurulumda düşen holdout testlerini holdout writer'a bir kez düzelttirir (`holdout.repairs`) ve koşuyu yeniden ister. True: yeni sonuç beklenecek.
+        Düzeltilemezse iş beklemez; sonuç "ürün sınanmadı" diye yazılır."""
+        h = wi.data["holdout"]
+        if h.get("repairs", 0) >= self.policy.limits["holdout"].get("repairs", 0):
+            return False
+        if self.draining:   # yeni süreç aynı raporu yeniden okur ve düzeltmeyi o başlatır
+            return True
+        h.update(repairs=h.get("repairs", 0) + 1, broken_run=run["id"])
+        self.store.audit(wi.id, "orchestrator", "holdout.broken", {"sha": sha, "error": error, "run": run["html_url"]})
+        if (job := self.holdout_job(wi, error)) is None:
+            return False
+        was = h["sha"]
+        self.holdout_done(wi, self.session(wi, **job))
+        if (wi.data.get("holdout") or {}).get("sha") in (None, was):   # session başarısız ya da değişiklik yok
+            wi.data.setdefault("holdout", h)
+            return False
+        h["run_sha"] = None
+        self.dispatch_holdout(wi, sha)
+        self.store.save(wi)
+        return h["run_sha"] == sha   # koşu istenemediyse eski sonuç yazılır
 
     # --- build -----------------------------------------------------------------------------
     def s_build(self, wi: WorkItem, issue: dict) -> None:
