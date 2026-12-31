@@ -1020,6 +1020,79 @@ def test_conflict_that_keeps_ci_from_starting_is_not_waited_for(world, tmp_path,
     assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
 
 
+def test_waiting_for_a_merge_turn_is_not_waiting_for_ci(world, tmp_path, monkeypatch):
+    """conduit-hub#714: çakışan iş sırada beklerken CI süresi doldu; sırası gelmeden park edildi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    old, real = o.pr_field(wi, API, "work_head"), o.ci_run
+    advance_main(o, tmp_path, API, {"src/new.py": "başka\n"})
+    pr = gh.prs[API][o.pr_field(wi, API, "work_pr")]
+    pr["mergeable"] = False
+    monkeypatch.setattr(o, "ci_run", lambda repo, sha, *a, **k: None if sha == old else real(repo, sha, *a, **k))
+    turn = {"yields": True}
+    monkeypatch.setattr(o, "yields", lambda w: turn["yields"])
+    limit = o.policy.limits["orchestrator"]["ci_wait_minutes"] * 60
+
+    def later():
+        nonlocal wi
+        wi.data["waits"] = {k: t - limit - 1 for k, t in wi.data["waits"].items()}
+        o.store.save(wi)
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    for _ in range(3):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    later()
+    assert (wi.state, wi.step) == ("build", "ci")
+    pr["mergeable"] = None                    # main az önce değişti, GitHub çakışmayı daha hesaplamadı
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step) == ("build", "ci")
+    pr["mergeable"], turn["yields"] = False, False
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert (wi.state, wi.step, wi.data["todo"]) == ("build", "", [API])
+    assert drive(o, wi, {"merged_test", "parked"}).state == "merged_test"
+
+
+def test_ci_that_never_starts_still_parks_the_job(world, monkeypatch):
+    """Çakışma yoksa sınır geçerlidir: bekleyiş sonsuza uzamaz."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"build"})
+    while wi.step != "ci":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    old, real = o.pr_field(wi, API, "work_head"), o.ci_run
+    monkeypatch.setattr(o, "ci_run", lambda repo, sha, *a, **k: None if sha == old else real(repo, sha, *a, **k))
+    for _ in range(3):
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+    wi.data["waits"] = {k: 0 for k in wi.data["waits"]}
+    o.store.save(wi)
+    o.advance(wi)
+    assert o.store.get(wi.id).state == "parked"
+
+
+def test_late_gate_names_the_pr_whose_result_is_missing(world, monkeypatch):
+    """conduit-hub#710: beklenen sonuç web PR'ınındı, park metni hazır olan api PR'ını gösterdi."""
+    o, gh, wi, seen = world
+    wi = drive(o, wi, {"verify"})
+    while wi.step != "gate":
+        o.advance(wi)
+        wi = o.store.get(wi.id)
+        assert wi.state == "verify"
+    real, api = o.gate_ok, o.pr_field(wi, API, "work_pr")
+    monkeypatch.setattr(o, "gate_ok", lambda w, sha, pr=None, full=None: None if full != API else real(w, sha, pr, full))
+    wi.data["waits"] = {"gate": 0}
+    o.store.save(wi)
+    o.advance(wi)
+    wi = o.store.get(wi.id)
+    assert wi.state == "parked" and "gate-policy sonucu" in wi.parked_reason and f"{API}#{api}" not in wi.parked_reason
+
+
 @pytest.mark.parametrize("disputed", [False, True])
 def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(world, monkeypatch, disputed):
     """conduit-hub#203: ret kodu ve testi birlikte hedefledi; bulgu yalnızca coder'a gitti, sonraki inceleme onu görmedi, zayıf test merge oldu."""
