@@ -22,6 +22,7 @@ Request type'ların: `done`, `blocked`, `example_change` (bir acceptance example
 - THEN bir şeyin görünmesini istiyorsa görünürlüğü doğrula (`to_be_visible`). `to_contain_text` ve `to_have_text` gizli öğede de geçer.
 - Bir eylemin sonucunu, eylemden önce de doğru olan bir koşulla doğrulama: eski ekran hâlâ dururken test hemen geçer. Önce eylemin isteğini ya da değişen bir öğeyi bekle.
 - Bir inceleme bulgusunu giderirken aynı kalıbı bu change'in öteki testlerinde de düzelt.
+- Bir bulguyu giderirken de senaryonun GIVEN/WHEN/THEN akışında kal: senaryoda olmayan bir adım (örnek: sayfayı yenilemek, paneli kapatıp açmak) ekleme. Eski ekrandan kalan metni ayırt etmek için eylemin isteğini bekle ya da o durumu ayrı bir unit test'te doğrula.
 - `skip`, `xfail`, `importorskip` kullanma. Testler birbirinden bağımsız olmalı; sabit ID'lere ya da başka testin verisine güvenme.
 
 ## Traceability (`repo/acceptance/<capability>/trace.yaml`)

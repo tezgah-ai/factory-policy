@@ -1128,14 +1128,15 @@ def test_rejection_of_code_and_tests_reaches_both_writers_and_the_next_review(wo
     assert not {"rejected", "after_tests", "objection"} & set(wi.data)
 
 
-@pytest.mark.parametrize("severity", ["low", "medium"])
-def test_test_finding_is_fixed_in_its_own_repo(world, monkeypatch, severity):
-    """conduit-hub#341: hub'daki zayıf test için `low` notun geçtiği web'e session açıldı; "burada iş yok" cevabı hub'ın düzeltmesini iptal etti."""
+@pytest.mark.parametrize("severity, category, fixed", [("low", "green_on_main", False), ("low", "fidelity", True), ("medium", "green_on_main", True)])
+def test_test_finding_is_fixed_in_its_own_repo(world, monkeypatch, severity, category, fixed):
+    """conduit-hub#341: hub'daki zayıf test için `low` notun geçtiği web'e session açıldı; "burada iş yok" cevabı hub'ın düzeltmesini iptal etti.
+    conduit-hub#751: kabul notu olmayan `low` bulgunun reposuna session açılmadı, bulgu sonraki incelemede yeniden soruldu."""
     o, gh, wi, seen = world
     real, reviews, fixes = sessions.run_agent, [], []
     bad = {"schema": "factory/review-findings@1", "verdict": "fail", "summary": "zayıf", "findings": [
         {"id": "V1", "severity": "high", "category": "fidelity", "target": "test", "path": "acceptance/version/test_version.py", "summary": "zayıf test"},
-        {"id": "V2", "severity": severity, "category": "green_on_main", "target": "test", "path": "conduit-api/tests/test_v.py", "summary": "kabul edildi"}]}
+        {"id": "V2", "severity": severity, "category": category, "target": "test", "path": "conduit-api/tests/test_v.py", "summary": "kabul edildi"}]}
 
     def agent(ws, prompt, r, pol, home):
         out = real(ws, prompt, r, pol, home)
@@ -1154,7 +1155,7 @@ def test_test_finding_is_fixed_in_its_own_repo(world, monkeypatch, severity):
     monkeypatch.setattr(sessions, "run_agent", agent)
     wi = drive(o, wi, {"merged_test", "parked"})
     assert wi.state == "merged_test", wi.parked_reason
-    assert sorted(fixes) == ([True] if severity == "low" else [False, True]) and len(reviews) == 2
+    assert sorted(fixes) == ([False, True] if fixed else [True]) and len(reviews) == 2
     assert "güçlü" in o.repo(HUB).git("show", o.pr_field(wi, HUB, "work_head") + ":acceptance/version/test_version.py") and "tests_fixed" not in wi.data
 
 
