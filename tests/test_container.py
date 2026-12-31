@@ -1,6 +1,7 @@
 """Container runner'ı: komut satırı, kimlik bilgisinin sızmaması, factory-test izni ve Docker kapalıyken bekleme."""
 from __future__ import annotations
 
+import ast
 import io
 import re
 import subprocess
@@ -143,6 +144,16 @@ def test_test_command_comes_from_project_manifest(world):  # noqa: F811
     assert o.agent_tests(wi, fy, WEB)["own"] == {"dir": "tests", "change": "add-x"}
     out = " FAIL  tests/a.test.tsx > x\n FAIL  tests/a.test.tsx > y\n FAIL  tests/b.test.tsx > z\n"
     assert set(re.findall(got["retry"]["failed"], out, re.M)) == {"tests/a.test.tsx", "tests/b.test.tsx"}
+
+
+def test_own_tests_are_found_when_the_change_name_is_in_a_constant():
+    """Ad sabitte durunca dosya bulunamıyor, argümansız komut bütün paketi koşuyordu (conduit-hub#683: 8 dakika)."""
+    tree = ast.parse((P.root / "agent" / "factory-test").read_text(encoding="utf-8"))
+    ns = {"re": re}
+    exec(compile(ast.Module([n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "owns"], []), "factory-test", "exec"), ns)
+    owns = ns["owns"]
+    assert owns('it("[fix-limit#1.1] sayar")', "fix-limit") and owns('CHANGE = "fix-limit"', "fix-limit")
+    assert not owns('CHANGE = "fix-limit-and-self"', "fix-limit") and not owns('"[re-fix-limit#1.1]"', "fix-limit")
 
 
 def test_docker_trouble_is_not_the_agents_failure(world, monkeypatch, token):  # noqa: F811

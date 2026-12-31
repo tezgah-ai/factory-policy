@@ -34,6 +34,7 @@ Bu session'da tek bir komut çalıştırabilirsin: `factory-test`. `repo/` klas�
 
 - `factory-test`: bu işin testleri ve kontroller. `factory-test <argüman>`: yalnızca test komutu, argüman eklenerek (örnek: `factory-test tests/test_x.py`).
 - Değiştirdiğin dosyaların eski testlerini de argümanla koş; bütün paketi koşmaya çalışma, onu push'tan sonra CI birkaç dakikada koşar. Düşen dosyalar kendiliğinden tek başına yeniden koşulabilir; çıktının sonunda hangi hatanın gerçek olduğu yazar.
+- `factory-test` komutlarını aynı anda verme; birinin sonucunu bekle, sonra ötekini koş.
 - `done` göndermeden önce `factory-test`'i koş ve senin düzeltebileceğin hataları gider. Acceptance test'ler burada koşmaz; onları CI koşar.
 - Bir koşu süre sınırında bitmezse (`… saniyede bitmedi`) onu parça parça tamamlamaya çalışma: işin testleri ve değiştirdiğin dosyaların testleri geçince `done` gönder; CI'da düşen olursa sana döner. Session'ın süresi sınırlıdır; dolarsa yazdığın kod kaybolur.
 - Ağ kapalıdır: bu turda eklediğin yeni bir paket kurulu değildir ve onu import eden testler burada geçmez. Bunu düzeltmeye çalışma; CI kurar.
