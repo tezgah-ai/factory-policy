@@ -56,6 +56,7 @@ MARK = "<!-- factory:orchestrator -->"
 VIA = re.compile(r"<!-- factory:via ([\w.-]{1,40}) -->")   # onayı insanın hesabıyla bir araç verdiyse review'da bu işaret olur
 ASKED = "❓ **Intent agent'ın soruları var.**"
 SEVERITY = ["low", "medium", "high", "critical"]
+ACCEPTED = ("green_on_main", "out_of_scope_note")   # `low` ise not düşülmüştür, düzeltme beklenmez
 
 
 FLAKY_HEAD = "Aralıklı düşen test: "
@@ -2883,9 +2884,11 @@ class Orchestrator:
                 f"- [{f['severity']}/{f['category']}/{f.get('target', 'code')}] `{f.get('path', '')}`: {f['summary']}" for f in rows)
                 for role, v in failures if (rows := [f for f in v["findings"] if target in ("", f.get("target", "code"))]) or not target)
 
-        def blocking(findings) -> list[str]:   # `low` bulgu düzeltme istemez: yalnızca onun geçtiği repoya session açılmaz (conduit-hub#341)
+        def blocking(findings) -> list[str]:
+            """Session açılacak yerler. Kabul edilmiş not (`low` + ACCEPTED) düzeltme istemez (conduit-hub#341); öteki `low` test bulgusu ister: sonraki incelemede
+            "giderilmemiş" diye yeniden sorulur (conduit-hub#751, web'in testi hiç düzeltmeye gitmedi)."""
             rows = list(findings)
-            return [f.get("path", "") for f in rows if f["severity"] != "low"] or [f.get("path", "") for f in rows]
+            return [f.get("path", "") for f in rows if f["severity"] != "low" or f["category"] not in ACCEPTED] or [f.get("path", "") for f in rows]
         fb = wi.data["rejected"] = told()
         targets = {f.get("target", "code") for _, v in failures for f in v["findings"]}
         if targets == {"test"}:
