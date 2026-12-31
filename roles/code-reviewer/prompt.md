@@ -23,6 +23,8 @@ Request type'ların: `done`, `blocked`.
 
 Açıkça hatalı bir mantık (spec'in yazdığı davranışı bozan bug) görürsen onu da `out_of_spec` olarak yaz.
 
+Eşiği aşan bir davranış hatasında (`security`, `out_of_spec`) hatayı yakalayan bir unit test var mı bak. Yoksa aynı önemde ikinci bir bulgu yaz: `target: "test"`, `path` ilgili test dosyası, `summary` eklenecek testin girdisi ve beklenen sonucu. Böylece test ile düzeltme aynı turda yapılır; test yazılmazsa verifier bir sonraki turda işi yeniden geri çevirir (conduit-hub#680). Birim testle sınanamayan hatada bunu isteme.
+
 ## Çıktı: `outbox/verdict.json`
 
 ```json
