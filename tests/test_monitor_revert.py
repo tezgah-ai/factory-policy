@@ -194,3 +194,13 @@ def test_health_sees_a_dead_orchestrator_and_a_silent_job(tmp_path):
     assert not late["beat"] and not late["stuck"]
     o.store.transition(wi, "spec", "", "onay bekliyor")
     assert check(now + timedelta(hours=1))["stuck"]
+
+
+def test_overlapping_commands_are_counted_once(tmp_path):
+    """İki komut aynı anda beklenince toplam, session'ın süresini aşıyordu (conduit-hub#683)."""
+    t = NOW - timedelta(minutes=30)
+    (tmp_path / "s").mkdir()
+    rows = [(0, "tool_use", {"id": "1", "name": "Bash", "input": {"command": "a"}}), (10, "tool_use", {"id": "2", "name": "Bash", "input": {"command": "b"}}),
+            (100, "tool_result", {"tool_use_id": "1"}), (130, "tool_result", {"tool_use_id": "2"})]
+    (tmp_path / "s" / "x.jsonl").write_text("\n".join(json.dumps({"timestamp": (t + timedelta(seconds=s)).isoformat(), "message": {"content": [{"type": k} | c]}}) for s, k, c in rows), encoding="utf-8")
+    assert signals.waited(tmp_path / "s") == {"seconds": 130, "longest": 120, "command": "b"}

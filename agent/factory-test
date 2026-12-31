@@ -5,6 +5,7 @@ testin ürettiği dosyalar workspace'e karışmaz. Ayar input/tests.json'dadır 
   factory-test              # bu işin testleri ve kontroller (`own` ayarı varsa); yoksa bütün testler
   factory-test <argüman>    # yalnızca test komutu, argüman eklenerek (örnek: factory-test tests/test_x.py)
 """
+import fcntl
 import json
 import os
 import pathlib
@@ -16,6 +17,8 @@ import sys
 
 RUN, DEPS, PG = pathlib.Path("/tmp/run"), pathlib.Path("/deps"), pathlib.Path("/tmp/pg")
 PGBIN = "/usr/lib/postgresql/17/bin/"
+LOCK = open("/tmp/factory-test.lock", "w")   # koşular aynı klasörü ve veritabanını kullanır; aynı anda verilen ikinci komut sırasını bekler
+fcntl.flock(LOCK, fcntl.LOCK_EX)
 cfg = json.loads(pathlib.Path("/ws/input/tests.json").read_text("utf-8"))
 shutil.rmtree(RUN, ignore_errors=True)
 shutil.copytree("/ws/repo", RUN, ignore=shutil.ignore_patterns("node_modules", ".venv", "__pycache__"))
@@ -33,6 +36,11 @@ def sh(cmd, quiet=False, timeout=420):   # agent'ın komut sınırı 600 saniyed
     if rc or not quiet:
         print(f"$ {shlex.join(argv)}  (çıkış {rc})\n{out[-12000:]}", flush=True)
     return rc, out
+
+
+def owns(text, change):
+    """Dosya bu işin testini taşıyor mu? Ad `<change>#1.1` biçiminde ya da bir sabitte (`CHANGE = "<change>"`) durur (conduit-hub#683)."""
+    return re.search(rf"(?<![\w-]){re.escape(change)}(?![\w-])", text) is not None
 
 
 def need(cmd):
@@ -58,7 +66,7 @@ for c in cfg.get("setup", []):
     need(c)
 args = sys.argv[1:]
 own = cfg.get("own")   # {"dir", "change"}: işin testleri change adını taşır; bütün paketi push'tan sonra CI koşar (conduit-hub#456: burada süre sınırına takılıyordu)
-mine = sorted(str(p.relative_to(RUN)) for p in (RUN / own["dir"]).rglob("*") if p.is_file() and f"{own['change']}#" in p.read_text("utf-8", "ignore")) if own else []
+mine = sorted(str(p.relative_to(RUN)) for p in (RUN / own["dir"]).rglob("*") if p.is_file() and owns(p.read_text("utf-8", "ignore"), own["change"])) if own else []
 rc, whole = 0, not args
 if whole and mine:
     print(f"Yalnızca bu işin test dosyaları koşuyor: {', '.join(mine)}\nDeğiştirdiğin dosyaların eski testlerini `factory-test <dosya>` ile ayrıca koş; bütün paketi push'tan sonra CI koşar.", flush=True)

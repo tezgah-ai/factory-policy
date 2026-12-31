@@ -113,6 +113,7 @@ def find(rows: list[dict], waiting: list[tuple[WorkItem, dict]], rules: dict, no
 def waited(state: Path) -> dict:
     """Session'ın komut beklediği süre: toplamı, en uzunu ve o komut. Agent'ın boşuna beklediği yalnızca buradan görünür."""
     total, longest, command = 0.0, 0.0, ""
+    end: datetime | None = None   # üst üste binen komutların ortak süresi bir kez sayılır
     for f in sorted(state.rglob("*.jsonl")) if state.is_dir() else []:
         calls: dict[str, tuple[datetime, str]] = {}
         for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -127,7 +128,8 @@ def waited(state: Path) -> dict:
                 elif isinstance(c, dict) and c.get("type") == "tool_result" and c.get("tool_use_id") in calls:
                     t0, cmd = calls.pop(c["tool_use_id"])
                     s = (ts - t0).total_seconds()
-                    total += s
+                    total += max((ts - max(t0, end or t0)).total_seconds(), 0)
+                    end = max(ts, end or ts)
                     if s > longest:
                         longest, command = s, cmd
     return {"seconds": round(total), "longest": round(longest), "command": " ".join(command.split())[:160]} if longest else {}
