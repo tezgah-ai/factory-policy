@@ -278,8 +278,9 @@ class Orchestrator:
         return True
 
     def dispatch_gate(self, wi: WorkItem, pr: int, full: str | None = None) -> None:
+        asked = datetime.now(timezone.utc).isoformat()   # çağrıdan önce: geç dönen çağrının sonucu eski sayılmaz (conduit-hub#710, bilgisayar uykudaydı)
         self.gh.post(f"repos/{full or wi.repo}/actions/workflows/factory-checks.yml/dispatches", {"ref": "main", "inputs": {"pr": str(pr)}})
-        wi.data["gate_dispatched"] = datetime.now(timezone.utc).isoformat()
+        wi.data["gate_dispatched"] = asked
         wi.data.setdefault("gate_at", {})[f"{full or wi.repo}#{pr}"] = wi.data["gate_dispatched"]
         self.store.audit(wi.id, "orchestrator", "gate_policy.dispatched", {"pr": pr} | ({"repo": full} if full and full != wi.repo else {}))
 
@@ -1994,6 +1995,9 @@ class Orchestrator:
             if run is None and wi.state == "build" and time.time() - wi.data["waits"][key] > 60 and self.conflicts_with_main(wi, full):
                 with self.exclusive():   # GitHub çakışan PR'da koşu başlatmaz: beklemek yerine main alınır
                     if self.refresh(wi, polite=True):
+                        if wi.state == "build" and key in wi.data.get("waits", {}):   # sırada: bu süre CI bekleyişi değildir (conduit-hub#714)
+                            wi.data["waits"][key] = time.time() - 61   # çakışma her turda yeniden sorulur
+                            self.store.save(wi)
                         return None
             if late:
                 self.park(wi, f"ci sonucu beklenen sürede gelmedi ({full}, commit {sha[:7]})", resume_at=wi.step)
@@ -2656,6 +2660,8 @@ class Orchestrator:
                     full, n, head, ok = late, self.pr_field(wi, late, "work_pr"), self.pr_field(wi, late, "work_head"), False
             if ok is None or green is None:
                 if self.waited_too_long(wi, "gate"):
+                    if ok is None:   # set'te sonucu gelmeyen ilk PR: hazır olanın adı yazılmaz
+                        full = next((r for r in left if self.gate_ok(wi, self.pr_field(wi, r, "work_head"), self.pr_field(wi, r, "work_pr"), r) is None), full)
                     self.park(wi, f"gate-policy sonucu beklenen sürede gelmedi ({self.pr_ref(wi, full)})", resume_at="gate")
                 else:
                     self.store.save(wi)

@@ -74,6 +74,25 @@ def test_gate_ok_redispatches_stale_failure_for_work_item(tmp_path):
     assert o.gate_ok(wi, sha, 7) is None and dispatched(gh) == ["7"]   # yeni sonuç gelene kadar bir kez istenir
 
 
+def test_gate_result_written_before_the_request_returns_counts(tmp_path, monkeypatch):
+    """conduit-hub#710: çağrı bilgisayar uyandıktan sonra döndü; o arada yazılan sonuç eski sayıldı ve iş park edildi."""
+    sha = "d" * 40
+    gh = FakeGH(statuses={})
+    o = orch(tmp_path, gh)
+    wi = o.store.create("factory-drill-fixture", REPO, 1, "sha")
+    real = gh.post
+
+    def slow(path, *a, **k):
+        out = real(path, *a, **k)
+        if path.endswith("/dispatches"):
+            gh.statuses[sha] = [status("success", 0)]
+            time.sleep(1.2)
+        return out
+    monkeypatch.setattr(gh, "post", slow)
+    o.dispatch_gate(wi, 7)
+    assert o.gate_ok(wi, sha, 7) is True
+
+
 # --- holdout -----------------------------------------------------------------------------
 def test_holdout_table_and_role():
     t = sessions.HoldoutTable(P.path_table({}))
