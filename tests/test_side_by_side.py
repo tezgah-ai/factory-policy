@@ -456,6 +456,27 @@ def test_ready_job_does_not_wait_for_one_still_in_ci(world, monkeypatch):  # noq
     assert o.yields(plain)
 
 
+def test_job_past_its_wait_limit_lets_the_running_one_finish(world, monkeypatch):  # noqa: F811
+    """conduit-hub#646: süresi doldu ve main aldı; #648 iki dakika önce almıştı, o merge olunca bu tur boşa gitti."""
+    o = world[0]
+    (run, spent), said = jobs(o, monkeypatch, (2, "build", "ci", {"rounds": {"refresh": 1}, "reviewed": "x"}), (3, "verify", "gate", {"yield_spent": 31 * 60}))
+    late = {spent.id: {"web": ["x"]}}
+    monkeypatch.setattr(o, "behind", lambda w: late.get(w.id, {}))
+    assert o.yields(spent) and o.yields(spent) and not said
+    late[run.id] = {"web": ["x"]}                                         # o da geride kaldı: süresi dolan önce alır
+    assert not o.yields(spent) and o.yields(run)
+    late.pop(run.id)
+    run.data.pop("reviewed")                                              # ilk kez sınanıyor, ne zaman biteceği belli değil: beklenmez
+    o.store.save(run)
+    assert not o.yields(spent)
+    run.data["reviewed"] = "x"
+    o.store.transition(run, "build", "")                                  # koşu kırmızı çıktı, kodu düzeltiliyor: beklenmez
+    assert not o.yields(spent)
+    o.store.transition(run, "build", "ci")
+    late.clear()                                                          # süresi dolan iş güncel: hemen merge olur
+    assert not o.yields(spent)
+
+
 def test_job_resolving_a_merge_conflict_keeps_its_turn(world, monkeypatch):  # noqa: F811
     """conduit-hub#530: main'i aldı, conflict için coder'a döndü ve sıradan düştü; #529 ile #533 de hemen main aldı."""
     o = world[0]
